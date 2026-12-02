@@ -190,6 +190,10 @@ def gen_page(path):
 <footer><a href="/gen/1">Доставка</a> <a href="/gen/2">Контакты</a> <a href="https://external.example.org/">Партнёр</a></footer></body></html>"""
 
 class H(BaseHTTPRequestHandler):
+    # № 11: по HTTP/1.0 каждый ответ закрывал соединение, и на /gen/ за 30 с (TIME_WAIT в macOS)
+    # копилось около 5 000 сокетов: новые подключения висели 7,8 с и падали с «Тайм-аутом».
+    # С HTTP/1.1 обходчик держит по соединению на поток. send() всегда ставит Content-Length.
+    protocol_version = "HTTP/1.1"
     def log_message(self, *a): pass
     def send(self, code, body, ctype, headers=None):
         data = body if isinstance(body, bytes) else body.encode("utf-8")
