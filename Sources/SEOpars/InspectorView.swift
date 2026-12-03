@@ -120,7 +120,12 @@ struct SummaryPane: View {
         r.append(("Код ответа", page.state == .blockedByRobots ? "не загружалась (robots.txt)" : (page.error ?? "\(page.statusCode)")))
         let robotsRule = session.data.robotsRule(for: page)
         if !robotsRule.isEmpty { r.append(("Правило robots.txt", robotsRule)) }
-        if let red = page.redirectURL { r.append(("Редирект на", URLNormalizer.display(red))) }
+        let chain = CrawlAnalyzer.redirectChain(from: page.id, in: session.data)
+        if !chain.isEmpty {
+            r.append(("Цепочка редиректов", chain.map { "\($0.status.map(String.init) ?? "не загружался")  \(URLNormalizer.display($0.url))" }.joined(separator: "\n")))
+        } else if let red = page.redirectURL {
+            r.append(("Редирект на", URLNormalizer.display(red)))
+        }
         r.append(("Индексируемость", m?.indexability.title ?? "—"))
         var type = [page.contentType, page.charset].filter { !$0.isEmpty }.joined(separator: " · ")
         if page.sniffedHTML == true {
@@ -143,7 +148,10 @@ struct SummaryPane: View {
         r.append(("Title", lengthLabel(h.title, min: t.titleMin, max: t.titleMax) + (h.titles.count > 1 ? " · title на странице: \(h.titles.count)" : "")))
         r.append(("Description", lengthLabel(h.description, min: t.descriptionMin, max: t.descriptionMax)))
         r.append(("H1", h.h1s.isEmpty ? "нет" : h.h1s.map { $0.isEmpty ? "(пусто)" : $0 }.joined(separator: " | ")))
-        r.append(("Canonical", m?.canonicalTarget.map { session.displayURL($0) + ($0 == page.id ? " (на себя)" : " (на другой URL)") } ?? "нет"))
+        r.append(("Заголовков", (1...6).map { level in "H\(level): \(h.headings.filter { $0.level == level }.count)" }.joined(separator: " · ")))
+        r.append(("Canonical", m?.canonicalTarget.map { ct in
+            session.displayURL(ct) + (ct == page.id ? " (на себя" : " (на другой URL") + ", код цели: \(statusText(session.page(ct))))"
+        } ?? "нет"))
         if h.canonicals.count > 1 || h.canonicals.contains(where: { CrawlAnalyzer.isRelativeURL($0) }) {
             r.append(("Canonical в коде", h.canonicals.joined(separator: "\n")))
         }
@@ -162,12 +170,23 @@ struct SummaryPane: View {
         if let refresh = h.metaRefresh, let summary = h.metaRefreshSummary { r.append(("Meta refresh", "\(summary)\nв коде: \(refresh)")) }
         if let markup = h.headMarkupSummary { r.append(("Разметка head", markup)) }
         r.append(("Слов", "\(h.wordCount)"))
+        r.append(("Хеш текста", h.contentHash))
         r.append(("Картинки", "\(h.imagesCount), без alt: \(h.imagesWithoutAlt), пустой alt: \(h.imagesEmptyAlt), alt длиннее \(t.altMax): \(h.longAltCount(max: t.altMax))"))
         if !h.imagesWithoutAltSamples.isEmpty { r.append(("Без alt", h.imagesWithoutAltSamples.prefix(5).joined(separator: "\n"))) }
         if !h.imagesEmptyAltSamples.isEmpty { r.append(("Пустой alt", h.imagesEmptyAltSamples.prefix(5).joined(separator: "\n"))) }
         let longAlts = h.longestAlts.filter { $0.length > t.altMax }
         if !longAlts.isEmpty { r.append(("Длинный alt", longAlts.map { "\($0.src) — \($0.length) симв." }.joined(separator: "\n"))) }
         return r
+    }
+
+    /// Код ответа страницы для подписи: «200», «robots.txt», «ошибка» или «не загружалась».
+    func statusText(_ p: PageRecord?) -> String {
+        guard let p else { return "не загружалась" }
+        switch p.state {
+        case .fetched: return "\(p.statusCode)"
+        case .blockedByRobots: return "robots.txt"
+        case .failed: return "ошибка"
+        }
     }
 
     func lengthLabel(_ s: String?, min: Int, max: Int) -> String {

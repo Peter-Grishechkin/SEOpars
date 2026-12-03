@@ -108,6 +108,26 @@ import Testing
         #expect(a.redirects[4]?.finalId == 1)
     }
 
+    @Test func redirectChainSteps() {
+        var d = CrawlData(config: CrawlConfig())
+        d.urls = ["https://e.com/a", "http://e.com/a", "https://e.com/a/", "https://e.com/x", "https://e.com/y", "https://e.com/gone"]
+        func redirect(_ id: Int32, to: Int32, status: Int = 301) -> PageRecord {
+            var p = page(id, d.urls[Int(id)], status: status); p.redirectTo = to; p.redirectURL = d.urls[Int(to)]; return p
+        }
+        // 0 → 1 → 2 (200); 3 ↔ 4 петля; 5 ведёт на адрес, который не загружался.
+        let pages = [redirect(0, to: 1), redirect(1, to: 2, status: 302), page(2, d.urls[2]), redirect(3, to: 4), redirect(4, to: 3)]
+        for p in pages { d.pageIndex[p.id] = d.pages.count; d.pages.append(p) }
+        var gone = redirect(5, to: 0); gone.redirectTo = nil; gone.redirectURL = "https://other.test/"
+        d.pageIndex[5] = d.pages.count; d.pages.append(gone)
+
+        let chain = CrawlAnalyzer.redirectChain(from: 0, in: d)
+        #expect(chain.map(\.url) == [d.urls[0], d.urls[1], d.urls[2]])
+        #expect(chain.map(\.status) == [301, 302, 200])
+        #expect(CrawlAnalyzer.redirectChain(from: 3, in: d).map(\.url) == [d.urls[3], d.urls[4], d.urls[3]])
+        #expect(CrawlAnalyzer.redirectChain(from: 5, in: d) == [RedirectStep(url: d.urls[5], status: 301), RedirectStep(url: "https://other.test/", status: nil)])
+        #expect(CrawlAnalyzer.redirectChain(from: 2, in: d).isEmpty)
+    }
+
     @Test func skippedLevel() {
         #expect(CrawlAnalyzer.hasSkippedLevel([Heading(level: 1, text: ""), Heading(level: 3, text: "")]))
         #expect(!CrawlAnalyzer.hasSkippedLevel([Heading(level: 1, text: ""), Heading(level: 2, text: ""), Heading(level: 2, text: ""), Heading(level: 1, text: "")]))

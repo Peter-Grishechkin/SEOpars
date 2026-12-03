@@ -430,6 +430,39 @@ public struct RedirectInfo: Sendable, Equatable {
     public var loop: Bool
 }
 
+/// Шаг цепочки редиректов для инспектора (п. 1.3): адрес и код ответа, `nil` – адрес не загружался.
+public struct RedirectStep: Sendable, Equatable {
+    public var url: String
+    public var status: Int?
+}
+
+extension CrawlAnalyzer {
+    /// Цепочка от страницы-редиректа до конечной страницы, каждый шаг с кодом. Последний шаг – первая страница
+    /// не с кодом 3xx, адрес, который не загружался, или повтор адреса при петле. Для не-редиректа – пусто.
+    public static func redirectChain(from id: Int32, in data: CrawlData) -> [RedirectStep] {
+        guard var cur = data.page(id), cur.isRedirect else { return [] }
+        func step(_ p: PageRecord) -> RedirectStep {
+            RedirectStep(url: p.url, status: p.state == .fetched ? p.statusCode : nil)
+        }
+        var steps = [step(cur)]
+        var visited: Set<Int32> = [cur.id]
+        while cur.isRedirect {
+            guard let next = cur.redirectTo else {
+                if let url = cur.redirectURL { steps.append(RedirectStep(url: url, status: nil)) }
+                break
+            }
+            guard let np = data.page(next) else {
+                steps.append(RedirectStep(url: data.url(next), status: nil))
+                break
+            }
+            steps.append(step(np))
+            if !visited.insert(next).inserted { break }
+            cur = np
+        }
+        return steps
+    }
+}
+
 public struct CrawlAnalysis: Sendable {
     public var metrics: [Int32: PageMetrics] = [:]
     public var issues: [IssueID: [Int32]] = [:]
