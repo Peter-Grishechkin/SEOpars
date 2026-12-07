@@ -4,3 +4,6 @@ build/
 *.seocrawl
 .DS_Store
 *.csv
+
+# Вложения задач Pinok (MCP download_attachments)
+.pinok/
