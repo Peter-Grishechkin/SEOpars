@@ -12,13 +12,39 @@ final class SQLiteDB {
     private(set) var handle: OpaquePointer?
 
     init(path: String, readOnly: Bool) throws {
-        let flags = readOnly ? SQLITE_OPEN_READONLY : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
-        if sqlite3_open_v2(path, &handle, flags | SQLITE_OPEN_NOMUTEX, nil) != SQLITE_OK {
-            let msg = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "?"
-            sqlite3_close(handle)
-            throw StoreError(description: "Не открыть файл обхода: \(msg)")
+        var target = path
+        var flags = readOnly ? SQLITE_OPEN_READONLY : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+        // Только для чтения SQLite в macOS не открывает файл в режиме WAL, если рядом нет -wal
+        // («unable to open database file», P-7). Без -wal писателя нет и все данные уже в самом файле,
+        // поэтому его можно читать как неизменяемый. При живом -wal так нельзя: immutable не видит его страниц.
+        if readOnly, !FileManager.default.fileExists(atPath: path + "-wal") {
+            target = URL(fileURLWithPath: path).absoluteString + "?immutable=1"
+            flags |= SQLITE_OPEN_URI
         }
+        guard sqlite3_open_v2(target, &handle, flags | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else { throw openError(path) }
         sqlite3_busy_timeout(handle, 3000)
+        // SQLite читает файл лениво: проверяем сразу, чтобы ошибка была понятной, а не всплыла в первом запросе.
+        var st: OpaquePointer?
+        let rc = sqlite3_prepare_v2(handle, "SELECT count(*) FROM sqlite_master", -1, &st, nil) == SQLITE_OK ? sqlite3_step(st) : SQLITE_ERROR
+        sqlite3_finalize(st)
+        guard rc == SQLITE_ROW else { throw openError(path) }
+    }
+
+    /// Закрывает соединение (handle = nil, чтобы deinit не закрыл его второй раз) и описывает ошибку.
+    private func openError(_ path: String) -> StoreError {
+        let code = handle.map { sqlite3_errcode($0) } ?? SQLITE_CANTOPEN
+        let msg = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "?"
+        sqlite3_close_v2(handle)
+        handle = nil
+        let hint = code == SQLITE_NOTADB ? "файл повреждён или это не файл обхода SEOpars" : "не удалось прочитать файл"
+        return StoreError(description: "Не открыть файл обхода \(path): \(hint) (SQLite: \(msg))")
+    }
+
+    /// Переносит всё из -wal в сам файл и обнуляет -wal: после этого копия одного файла полная (P-7).
+    func checkpoint() throws {
+        guard sqlite3_wal_checkpoint_v2(handle, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil) == SQLITE_OK else {
+            throw StoreError(description: "SQLite: \(String(cString: sqlite3_errmsg(handle)))")
+        }
     }
 
     deinit { sqlite3_close_v2(handle) }
@@ -191,8 +217,8 @@ public final class CrawlStore: @unchecked Sendable {
         try db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)").bind(key, value).run()
     }
 
-    func meta(_ key: String) -> Data? {
-        guard let st = try? db.prepare("SELECT value FROM meta WHERE key = ?") else { return nil }
+    func meta(_ key: String) throws -> Data? {
+        let st = try db.prepare("SELECT value FROM meta WHERE key = ?")
         st.bind(key)
         return st.step() ? st.data(0) : nil
     }
@@ -240,15 +266,27 @@ public final class CrawlStore: @unchecked Sendable {
             }
             for (k, v) in w.meta { try setMeta(k, v) }
         }
+        // Обход встал (пауза, завершение): переносим всё из -wal в сам файл. Приложение держит соединение
+        // открытым, и без этого страницы лежат только в -wal, а копия одного .seocrawl пустая (P-7).
+        // Данные уже записаны, поэтому сбой переноса – не ошибка записи: -wal перенесётся при закрытии.
+        if let s = w.meta["state"].flatMap({ CrawlState(rawValue: String(decoding: $0, as: UTF8.self)) }), !s.isActive {
+            try? db.checkpoint()
+        }
     }
 
     public func load() throws -> StoredCrawl {
-        guard let cfgData = meta("config") else { throw StoreError(description: "В файле нет настроек обхода") }
+        let configData: Data?
+        do { configData = try meta("config") } catch {
+            // Так выглядит копия обхода до P-7, у которого данные остались в -wal.
+            throw StoreError(description: "В файле нет данных обхода. Возможно, это копия без файла «.seocrawl-wal», который лежит рядом "
+                + "с исходным обходом: скопируйте их вместе или откройте исходный обход в SEOpars и закройте приложение (\(error))")
+        }
+        guard let cfgData = configData else { throw StoreError(description: "В файле нет настроек обхода") }
         let config = try decoder.decode(CrawlConfig.self, from: cfgData)
-        let state = meta("state").flatMap { CrawlState(rawValue: String(decoding: $0, as: UTF8.self)) } ?? .idle
-        let created = meta("createdAt").flatMap { Double(String(decoding: $0, as: UTF8.self)) }.map { Date(timeIntervalSince1970: $0) } ?? Date()
-        let startId = meta("startId").flatMap { Int32(String(decoding: $0, as: UTF8.self)) }
-        let robots = meta("robots").map { String(decoding: $0, as: UTF8.self) }
+        let state = try meta("state").flatMap { CrawlState(rawValue: String(decoding: $0, as: UTF8.self)) } ?? .idle
+        let created = try meta("createdAt").flatMap { Double(String(decoding: $0, as: UTF8.self)) }.map { Date(timeIntervalSince1970: $0) } ?? Date()
+        let startId = try meta("startId").flatMap { Int32(String(decoding: $0, as: UTF8.self)) }
+        let robots = try meta("robots").map { String(decoding: $0, as: UTF8.self) }
 
         var urls: [String] = []
         let us = try db.prepare("SELECT id, url FROM urls ORDER BY id")
@@ -317,13 +355,17 @@ public final class CrawlStore: @unchecked Sendable {
         public var state: CrawlState
     }
 
+    /// Нечитаемый файл в список обходов не попадает.
     public static func summary(at url: URL) -> Summary? {
-        guard let store = try? CrawlStore(fileURL: url, readOnly: true),
-              let cfgData = store.meta("config"),
-              let cfg = try? store.decoder.decode(CrawlConfig.self, from: cfgData)
-        else { return nil }
-        let state = store.meta("state").flatMap { CrawlState(rawValue: String(decoding: $0, as: UTF8.self)) } ?? .idle
-        let created = store.meta("createdAt").flatMap { Double(String(decoding: $0, as: UTF8.self)) }.map { Date(timeIntervalSince1970: $0) } ?? Date()
+        try? readSummary(at: url)
+    }
+
+    private static func readSummary(at url: URL) throws -> Summary {
+        let store = try CrawlStore(fileURL: url, readOnly: true)
+        guard let cfgData = try store.meta("config") else { throw StoreError(description: "В файле нет настроек обхода") }
+        let cfg = try store.decoder.decode(CrawlConfig.self, from: cfgData)
+        let state = try store.meta("state").flatMap { CrawlState(rawValue: String(decoding: $0, as: UTF8.self)) } ?? .idle
+        let created = try store.meta("createdAt").flatMap { Double(String(decoding: $0, as: UTF8.self)) }.map { Date(timeIntervalSince1970: $0) } ?? Date()
         var count = 0
         if let st = try? store.db.prepare("SELECT COUNT(*) FROM pages"), st.step() { count = st.int(0) }
         let start = cfg.mode == .list ? (cfg.listURLs.first ?? "Список URL") : cfg.startURL

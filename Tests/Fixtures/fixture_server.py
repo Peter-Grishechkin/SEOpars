@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Тестовый сайт для SEOpars: редиректы, 404/500, robots.txt, sitemap из двух файлов, кириллица,
 windows-1251, utm, дубли по слэшу и регистру, сирота, глубокие страницы, петля, meta refresh,
-HTML с неверным Content-Type, ошибки разметки head и body.
+HTML с неверным Content-Type, ошибки разметки head и body, содержимое, которое рисует JavaScript.
 Запуск: python3 -I fixture_server.py [порт]"""
 import sys, time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -56,6 +56,7 @@ ROUTES = {
         <a href="/meta-refresh">Meta refresh</a> <a href="/plain-html">HTML как text/plain</a> <a href="/no-content-type">Без Content-Type</a>
         <a href="/head-img">Картинка в head</a> <a href="/head-noscript">Счётчик в head</a>
         <a href="/two-bodies">Два body</a> <a href="/no-head-body">Без head и body</a>
+        <a href="/js-catalog">Каталог на JavaScript</a> <a href="/js-shell">Приложение на JavaScript</a>
         """), "text/html; charset=utf-8"),
     "/about/": (200, page("О компании — тестовый сайт SEOpars для парсера", "О компании", LOREM), "text/html; charset=utf-8"),
     "/about": (200, page("О компании — тестовый сайт SEOpars для парсера", "О компании", LOREM), "text/html; charset=utf-8"),
@@ -128,6 +129,22 @@ ROUTES["/no-head-body"] = (200, f"""<!doctype html><html lang="ru"><meta charset
 <link rel="canonical" href="{BASE}/no-head-body">
 <header><a href="/">Главная</a></header>
 <main><h1>Без head и body</h1>{LOREM}<h2>Подробнее: без head и body</h2></main></html>""", "text/html; charset=utf-8")
+
+# 2026-12-02: содержимое рисует JavaScript. В /js-catalog H1 и 25 ссылок каталога лежат данными в скрипте
+# (адреса с экранированным слэшем, как в JSON), ссылок <a> – только шапка и подвал. /js-shell – пустая оболочка приложения.
+JS_ITEMS = ",".join('{"title":"Товар %d","link":"\\/js-catalog\\/item-%d\\/"}' % (i, i) for i in range(1, 26))
+ROUTES["/js-catalog"] = (200, f"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<title>Каталог, который рисует JavaScript, на тестовом сайте SEOpars</title>
+<meta name="description" content="Описание страницы тестового сайта SEOpars для проверки парсера, достаточно длинное.">
+<script>window.vueCatalog = {{"h1":"Каталог на JavaScript","products":[{JS_ITEMS}]}};</script></head>
+<body><header><a href="/">Главная</a></header><div id="catalog"></div>
+<script>document.getElementById("catalog").innerHTML = "<h1>" + window.vueCatalog.h1 + "</h1>";</script>
+<footer><a href="/about/">О компании</a></footer></body></html>""", "text/html; charset=utf-8")
+ROUTES["/js-shell"] = (200, """<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<title>Приложение на JavaScript на тестовом сайте SEOpars</title>
+<meta name="description" content="Описание страницы тестового сайта SEOpars для проверки парсера, достаточно длинное.">
+</head><body><noscript>Включите JavaScript</noscript><div id="root"></div><script src="/app.js"></script></body></html>""",
+    "text/html; charset=utf-8")
 
 # № 101: правильная пара ru/ ↔ en/ и по странице на каждую ошибку. en/, no-self-en и missing-en (404)
 # находятся только через hreflang — так проверяется, что обходчик ставит цели hreflang в очередь.

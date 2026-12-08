@@ -88,50 +88,55 @@ func report(_ file: URL, csvDir: String?) throws {
     print("CSV: \(out.path)")
 }
 
-switch command {
-case "crawl":
-    var cfg = CrawlConfig()
-    if let v = option("--max").flatMap(Int.init) { cfg.maxPages = v }
-    if let v = option("--threads").flatMap(Int.init) { cfg.concurrency = v }
-    if let v = option("--delay").flatMap(Int.init) { cfg.delayMs = v }
-    if let v = option("--depth").flatMap(Int.init) { cfg.maxDepth = v }
-    if let v = option("--ua").flatMap(UserAgentPreset.init(rawValue:)) { cfg.userAgentPreset = v }
-    if let v = option("--scope").flatMap(CrawlScopeKind.init(rawValue:)) { cfg.scope = v }
-    if flag("--no-robots") { cfg.respectRobots = false }
-    if flag("--no-sitemap") { cfg.useSitemap = false }
-    while let ex = option("--exclude") { cfg.excludePatterns.append(ex) }
-    if let listFile = option("--list") {
-        cfg.mode = .list
-        cfg.listURLs = (try? String(contentsOfFile: listFile, encoding: .utf8))?
-            .components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } ?? []
+// Ошибки – понятным текстом и кодом 1, а не «Fatal error» (P-7).
+do {
+    switch command {
+    case "crawl":
+        var cfg = CrawlConfig()
+        if let v = option("--max").flatMap(Int.init) { cfg.maxPages = v }
+        if let v = option("--threads").flatMap(Int.init) { cfg.concurrency = v }
+        if let v = option("--delay").flatMap(Int.init) { cfg.delayMs = v }
+        if let v = option("--depth").flatMap(Int.init) { cfg.maxDepth = v }
+        if let v = option("--ua").flatMap(UserAgentPreset.init(rawValue:)) { cfg.userAgentPreset = v }
+        if let v = option("--scope").flatMap(CrawlScopeKind.init(rawValue:)) { cfg.scope = v }
+        if flag("--no-robots") { cfg.respectRobots = false }
+        if flag("--no-sitemap") { cfg.useSitemap = false }
+        while let ex = option("--exclude") { cfg.excludePatterns.append(ex) }
+        if let listFile = option("--list") {
+            cfg.mode = .list
+            cfg.listURLs = (try? String(contentsOfFile: listFile, encoding: .utf8))?
+                .components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } ?? []
+        }
+        let outPath = option("--out")
+        let csv = option("--csv")
+        if cfg.mode == .spider {
+            guard let url = args.first else { fail("Не указан адрес") }
+            cfg.startURL = url
+        }
+        let file = outPath.map { URL(fileURLWithPath: $0) } ?? CrawlLibrary.newFileURL(for: cfg, in: URL(fileURLWithPath: FileManager.default.currentDirectoryPath))
+        if FileManager.default.fileExists(atPath: file.path) { fail("Файл уже существует: \(file.path)") }
+        let store = try CrawlStore.create(at: file, config: cfg)
+        await runCrawler(Crawler(config: cfg, store: store))
+        try report(file, csvDir: csv)
+
+    case "resume":
+        guard let path = args.first else { fail("Не указан файл") }
+        let csv = option("--csv")
+        let file = URL(fileURLWithPath: path)
+        let store = try CrawlStore.open(at: file)
+        let stored = try store.load()
+        print("Продолжаю: \(stored.pages.count) страниц уже обойдено, в очереди \(stored.queue.filter { !Set(stored.pages.map(\.id)).contains($0.id) }.count)")
+        await runCrawler(Crawler(config: stored.config, store: store, restored: stored))
+        try report(file, csvDir: csv)
+
+    case "report":
+        guard let path = args.first else { fail("Не указан файл") }
+        let csv = option("--csv")
+        try report(URL(fileURLWithPath: path), csvDir: csv)
+
+    default:
+        fail("Неизвестная команда: \(command)")
     }
-    let outPath = option("--out")
-    let csv = option("--csv")
-    if cfg.mode == .spider {
-        guard let url = args.first else { fail("Не указан адрес") }
-        cfg.startURL = url
-    }
-    let file = outPath.map { URL(fileURLWithPath: $0) } ?? CrawlLibrary.newFileURL(for: cfg, in: URL(fileURLWithPath: FileManager.default.currentDirectoryPath))
-    if FileManager.default.fileExists(atPath: file.path) { fail("Файл уже существует: \(file.path)") }
-    let store = try CrawlStore.create(at: file, config: cfg)
-    await runCrawler(Crawler(config: cfg, store: store))
-    try report(file, csvDir: csv)
-
-case "resume":
-    guard let path = args.first else { fail("Не указан файл") }
-    let csv = option("--csv")
-    let file = URL(fileURLWithPath: path)
-    let store = try CrawlStore.open(at: file)
-    let stored = try store.load()
-    print("Продолжаю: \(stored.pages.count) страниц уже обойдено, в очереди \(stored.queue.filter { !Set(stored.pages.map(\.id)).contains($0.id) }.count)")
-    await runCrawler(Crawler(config: stored.config, store: store, restored: stored))
-    try report(file, csvDir: csv)
-
-case "report":
-    guard let path = args.first else { fail("Не указан файл") }
-    let csv = option("--csv")
-    try report(URL(fileURLWithPath: path), csvDir: csv)
-
-default:
-    fail("Неизвестная команда: \(command)")
+} catch {
+    fail("Ошибка: \(error)")
 }

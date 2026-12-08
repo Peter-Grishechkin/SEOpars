@@ -537,6 +537,21 @@ public actor Crawler {
                     links.append(ResolvedLink(url: n, anchor: l.anchor, rel: l.rel, kind: l.kind, zone: l.zone))
                 }
             }
+            // Признаки отрисовки JavaScript (2026-12-02): адреса этого же сайта из скриптов, которых нет среди ссылок
+            // <a>/<area>. Обе стороны – после одной нормализации, «тот же сайт» – хост без www, как у CrawlScope.
+            let pageHost = CrawlScope.host(of: job.url).map(CrawlScope.baseHost)
+            func sameSite(_ u: String) -> Bool { CrawlScope.host(of: u).map(CrawlScope.baseHost) == pageHost }
+            let anchorTargets = Set(links.filter { ($0.kind == .anchor || $0.kind == .image) && sameSite($0.url) }.map(\.url))
+            var scriptOnly: [String] = []
+            var seenScript: Set<String> = []
+            for raw in parsed.scriptURLs {
+                guard let n = job.normalizer.normalize(raw, base: base), sameSite(n), !anchorTargets.contains(n),
+                      seenScript.insert(n).inserted else { continue }
+                scriptOnly.append(n)
+            }
+            rec.html?.anchorTargets = anchorTargets.count
+            rec.html?.scriptOnlyLinks = scriptOnly.count
+            rec.html?.scriptOnlyLinkSamples = Array(scriptOnly.prefix(5))
             var canonicals = parsed.info.canonicals
             if let header = res.headers["link"], let c = Self.canonicalFromLinkHeader(header) { canonicals.append(c) }
             for c in canonicals {

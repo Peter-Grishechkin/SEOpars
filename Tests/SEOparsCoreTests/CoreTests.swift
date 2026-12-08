@@ -375,4 +375,114 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         #expect(session.data.pages.count == 33)
         #expect(Set(session.data.pages.map(\.id)).count == 33)
     }
+
+    // MARK: P-7: один файл .seocrawl без -wal и -shm
+
+    /// Копирует только сам файл обхода, пока сессия держит его открытым на запись (как приложение).
+    @MainActor static func copyAlone(_ session: CrawlSession, to dir: URL) throws -> URL {
+        let src = try #require(session.fileURL)
+        let dst = dir.appendingPathComponent(src.lastPathComponent)
+        try withExtendedLifetime(session) { try FileManager.default.copyItem(at: src, to: dst) }
+        return dst
+    }
+
+    /// Копия читается только для чтения (отчёт CLI, список обходов) без -wal и -shm рядом и не мусорит ими,
+    /// а приложение открывает её со всеми страницами.
+    @MainActor static func checkLoneCopy(_ copy: URL, pages: Int) async throws {
+        let dir = copy.deletingLastPathComponent()
+        let stored = try CrawlStore.open(at: copy, readOnly: true).load()
+        #expect(stored.pages.count == pages)
+        #expect(CrawlStore.summary(at: copy)?.pages == pages)
+        #expect(CrawlLibrary.list(in: dir).map(\.pages) == [pages])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == [copy.lastPathComponent])
+        let reopened = try CrawlSession.open(copy, protocolClasses: [StubProtocol.self])
+        await reopened.waitUntilIdle()
+        #expect(reopened.data.pages.count == pages)
+        // Соединение инспектора открывается после писателя, когда -wal уже есть: значит, не как immutable
+        // и видит страницы, дописанные после продолжения обхода.
+        #expect(FileManager.default.fileExists(atPath: copy.path + "-wal"))
+        #expect(reopened.html(for: reopened.data.startId ?? 0) != nil)
+    }
+
+    @Test @MainActor func loneFileAfterFinish() async throws {
+        Self.site()
+        var cfg = CrawlConfig()
+        cfg.startURL = "http://stub.test/"
+        cfg.delayMs = 0
+        cfg.concurrency = 4
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-tests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        // Пробел, кириллица и # в пути – как в «Application Support» и папках Петра.
+        let copyDir = dir.appendingPathComponent("копия обхода #1", isDirectory: true)
+        try FileManager.default.createDirectory(at: copyDir, withIntermediateDirectories: true)
+
+        let session = CrawlSession(config: cfg, protocolClasses: [StubProtocol.self])
+        session.analysisInterval = .milliseconds(50)
+        try session.start(in: dir)
+        await session.waitUntilIdle()
+        #expect(session.state == .finished)
+        let copy = try Self.copyAlone(session, to: copyDir)
+        try await Self.checkLoneCopy(copy, pages: 33)
+    }
+
+    @Test @MainActor func loneFileAfterPause() async throws {
+        Self.site()
+        var cfg = CrawlConfig()
+        cfg.startURL = "http://stub.test/"
+        cfg.delayMs = 40
+        cfg.concurrency = 1
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-tests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let copyDir = dir.appendingPathComponent("копия", isDirectory: true)
+        try FileManager.default.createDirectory(at: copyDir, withIntermediateDirectories: true)
+
+        let session = CrawlSession(config: cfg, protocolClasses: [StubProtocol.self])
+        try session.start(in: dir)
+        try await Task.sleep(for: .milliseconds(400))
+        session.pause()
+        await session.waitUntilIdle()
+        #expect(session.state == .paused)
+        let partial = session.data.pages.count
+        #expect(partial > 0 && partial < 33)
+        let copy = try Self.copyAlone(session, to: copyDir)
+        try await Self.checkLoneCopy(copy, pages: partial)
+    }
+
+    /// Выход из приложения во время обхода: обход встаёт на паузу, копия одного файла полная.
+    @Test @MainActor func loneFileAfterQuitWhileRunning() async throws {
+        Self.site()
+        var cfg = CrawlConfig()
+        cfg.startURL = "http://stub.test/"
+        cfg.delayMs = 40
+        cfg.concurrency = 1
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-tests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let copyDir = dir.appendingPathComponent("копия", isDirectory: true)
+        try FileManager.default.createDirectory(at: copyDir, withIntermediateDirectories: true)
+
+        let session = CrawlSession(config: cfg, protocolClasses: [StubProtocol.self])
+        try session.start(in: dir)
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(session.isRunning)
+        await session.prepareForQuit()
+        #expect(session.state == .paused)
+        let partial = session.data.pages.count
+        #expect(partial > 0 && partial < 33)
+        let copy = try Self.copyAlone(session, to: copyDir)
+        try await Self.checkLoneCopy(copy, pages: partial)
+    }
+
+    /// Нечитаемый файл: настоящая ошибка SQLite вместо «нет настроек обхода», из списка обходов файл выпадает.
+    @Test func unreadableFileReportsSQLiteError() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-tests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let bad = dir.appendingPathComponent("bad.seocrawl")
+        try Data(String(repeating: "not a crawl file\n", count: 64).utf8).write(to: bad)
+
+        #expect(CrawlStore.summary(at: bad) == nil)
+        let error = #expect(throws: StoreError.self) { try CrawlStore.open(at: bad, readOnly: true).load() }
+        #expect(error?.description.contains("not a database") == true)
+        #expect(error?.description.contains("нет настроек") == false)
+    }
 }

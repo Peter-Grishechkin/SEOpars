@@ -335,6 +335,15 @@ public struct HTMLInfo: Codable, Sendable, Equatable {
     public var headings: [Heading] = []
     public var wordCount = 0
     public var contentHash = ""
+    /// Признаки отрисовки JavaScript (2026-12-02). `nil` – обход старше, не считалось.
+    /// Исполняемые `<script>`: с src и встроенные, кроме данных JSON-LD.
+    public var scriptCount: Int?
+    /// Внутренние адреса страниц, которые есть во встроенных скриптах, но не стоят ссылками `<a>`/`<area>`.
+    public var scriptOnlyLinks: Int?
+    /// Уникальные внутренние цели ссылок `<a>`/`<area>` на странице, посчитанные тем же способом.
+    public var anchorTargets: Int?
+    /// До 5 примеров адресов только из скриптов.
+    public var scriptOnlyLinkSamples: [String] = []
     public var imagesCount = 0
     /// Картинки без атрибута alt.
     public var imagesWithoutAlt = 0
@@ -376,6 +385,10 @@ public struct HTMLInfo: Codable, Sendable, Equatable {
         headings = try c.decodeIfPresent([Heading].self, forKey: .headings) ?? []
         wordCount = try c.decodeIfPresent(Int.self, forKey: .wordCount) ?? 0
         contentHash = try c.decodeIfPresent(String.self, forKey: .contentHash) ?? ""
+        scriptCount = try c.decodeIfPresent(Int.self, forKey: .scriptCount)
+        scriptOnlyLinks = try c.decodeIfPresent(Int.self, forKey: .scriptOnlyLinks)
+        anchorTargets = try c.decodeIfPresent(Int.self, forKey: .anchorTargets)
+        scriptOnlyLinkSamples = try c.decodeIfPresent([String].self, forKey: .scriptOnlyLinkSamples) ?? []
         imagesCount = try c.decodeIfPresent(Int.self, forKey: .imagesCount) ?? 0
         imagesWithoutAlt = try c.decodeIfPresent(Int.self, forKey: .imagesWithoutAlt) ?? 0
         imagesWithoutAltSamples = try c.decodeIfPresent([String].self, forKey: .imagesWithoutAltSamples) ?? []
@@ -403,6 +416,22 @@ public struct HTMLInfo: Codable, Sendable, Equatable {
         if let b = headBreaker { parts.append("<head> обрывается на \(b), после него: \(headHiddenTags.joined(separator: ", "))") }
         if let h = headCount, let b = bodyCount, h != 1 || b != 1 { parts.append("<head>: \(h), <body>: \(b)") }
         return parts.isEmpty ? nil : parts.joined(separator: "; ")
+    }
+
+    /// Признаки отрисовки JavaScript одной строкой: «адресов только в скриптах: 435, ссылок <a>: 20, например: e.ru/x/».
+    /// `nil` – обход старше 2026-12-02.
+    public var jsRenderingSummary: String? {
+        guard let scripts = scriptCount else { return nil }
+        var parts: [String] = []
+        if let only = scriptOnlyLinks, only > 0 {
+            var s = "адресов только в скриптах: \(only), ссылок <a>: \(anchorTargets ?? 0)"
+            if !scriptOnlyLinkSamples.isEmpty {
+                s += ", например: " + scriptOnlyLinkSamples.prefix(3).map(URLNormalizer.display).joined(separator: ", ")
+            }
+            parts.append(s)
+        }
+        parts.append("слов в HTML: \(wordCount), скриптов: \(scripts)")
+        return parts.joined(separator: "; ")
     }
 
     public var title: String? { titles.first }

@@ -98,6 +98,20 @@ public final class CrawlSession {
         Task { await crawler.stop() }
     }
 
+    /// Перед выходом из приложения: идущий обход ставится на паузу (ждём не дольше `timeout`),
+    /// всё из -wal переносится в сам файл обхода, чтобы копия одного .seocrawl была полной (P-7).
+    public func prepareForQuit(timeout: Duration = .seconds(5)) async {
+        if state.isActive {
+            pause()
+            let deadline = ContinuousClock.now + timeout
+            while state.isActive, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(50)) }
+        }
+        // Пока обходчик пишет, перенос из второго соединения блокирует его запись: тогда файл не трогаем,
+        // при следующем открытии обход будет «Прерван», а -wal рядом с файлом его дополнит.
+        guard !state.isActive, let url = fileURL else { return }
+        try? CrawlStore.open(at: url).db.checkpoint()
+    }
+
     /// Ждёт окончания текущего прогона обходчика и последнего анализа (для тестов и CLI).
     public func waitUntilIdle() async {
         await startTask?.value

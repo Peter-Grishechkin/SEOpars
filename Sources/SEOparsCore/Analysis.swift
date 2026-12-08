@@ -140,7 +140,7 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
     case brokenInternalLinks, linksToRedirects, internalNofollow, orphanPages, deepPages, fewInlinks
     case nofollowInlinksOnly, nonIndexableInlinksOnly, noInternalOutlinks
     case hreflangNoReturn, hreflangNoSelf, hreflangNoXDefault, hreflangTargetNon200, hreflangInvalidCode
-    case duplicateContent, lowWordCount, imagesWithoutAlt, imagesEmptyAlt, imagesLongAlt
+    case duplicateContent, lowWordCount, imagesWithoutAlt, imagesEmptyAlt, imagesLongAlt, jsRenderedContent
 
     public var group: IssueGroup {
         switch self {
@@ -157,7 +157,7 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
         case .brokenInternalLinks, .linksToRedirects, .internalNofollow, .orphanPages, .deepPages, .fewInlinks,
              .nofollowInlinksOnly, .nonIndexableInlinksOnly, .noInternalOutlinks: .links
         case .hreflangNoReturn, .hreflangNoSelf, .hreflangNoXDefault, .hreflangTargetNon200, .hreflangInvalidCode: .hreflang
-        case .duplicateContent, .lowWordCount, .imagesWithoutAlt, .imagesEmptyAlt, .imagesLongAlt: .content
+        case .duplicateContent, .lowWordCount, .imagesWithoutAlt, .imagesEmptyAlt, .imagesLongAlt, .jsRenderedContent: .content
         }
     }
 
@@ -172,7 +172,7 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
              .nonIndexableInSitemap, .linksToRedirects, .orphanPages, .urlVariantDuplicate, .headingEmpty, .slowResponse,
              .imagesWithoutAlt, .canonicalMultipleSame, .nofollowInlinksOnly, .nonIndexableInlinksOnly,
              .hreflangNoReturn, .hreflangNoSelf, .hreflangNoXDefault, .hreflangTargetNon200, .hreflangInvalidCode,
-             .metaRefresh, .nonHTMLContentType, .headBodyMultiple, .headBodyMissing:
+             .metaRefresh, .nonHTMLContentType, .headBodyMultiple, .headBodyMissing, .jsRenderedContent:
             .warning
         case .descriptionTooShort, .descriptionTooLong, .h1EqualsTitle, .headingSkippedLevel, .headingBeforeH1,
              .redirect3xx, .canonicalOther, .blockedByRobots, .internalNofollow, .deepPages, .fewInlinks,
@@ -249,6 +249,7 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
         case .imagesWithoutAlt: "Картинки без атрибута alt"
         case .imagesEmptyAlt: "Картинки с пустым alt"
         case .imagesLongAlt: "Alt длиннее \(t.altMax) символов"
+        case .jsRenderedContent: "Похоже, часть содержимого рисует JavaScript"
         }
     }
 
@@ -387,7 +388,20 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
             return "Проверьте, что пустой alt стоит только у декоративных картинок. Товару, схеме, фото нужен текст."
         case .imagesLongAlt:
             return "Сократите alt до короткого описания картинки, без перечня ключевых слов. " + guide
+        case .jsRenderedContent:
+            return "Откройте страницу в браузере и сравните с исходным кодом (Cmd+Option+U в Safari и Chrome). То, что есть только в браузере – H1, текст, меню, ссылки на товары, – рисует JavaScript: SEOpars и роботы, которые не выполняют скрипты, этого не видят. Отдавайте H1, основной текст и ссылки меню и каталога в HTML ответа сервера (серверная отрисовка или пререндеринг), а кнопку «Показать ещё» дополните ссылками на страницы пагинации."
         }
+    }
+
+    /// Признаки, что содержимое страницы рисует JavaScript, по HTML ответа сервера.
+    /// shortcut: пороги (20 адресов, 10 слов) подобраны 2026-12-02 по одному реальному сайту и публичным (прототип – 10 страниц, проверка CLI – 7 сайтов); контент,
+    /// который скрипт загружает запросом к серверу, так не виден. Переделать, когда появится отрисовка через WKWebView (этап 3).
+    public static func looksClientRendered(_ h: HTMLInfo) -> Bool {
+        // Ссылки меню и каталога лежат данными в скриптах, а ссылок <a> на странице меньше, чем таких адресов.
+        if let only = h.scriptOnlyLinks, only >= 20, only > (h.anchorTargets ?? 0) { return true }
+        // Пустая оболочка приложения: скрипты есть, текста почти нет. Так же выглядит заглушка защиты от роботов.
+        if let scripts = h.scriptCount, scripts > 0, h.wordCount < 10 { return true }
+        return false
     }
 
     /// Проблемы, которые точны только после завершения обхода.
@@ -708,6 +722,8 @@ public enum CrawlAnalyzer {
                 if h.imagesWithoutAlt > 0 { add(.imagesWithoutAlt) }
                 if h.imagesEmptyAlt > 0 { add(.imagesEmptyAlt) }
                 if h.longAltCount(max: t.altMax) > 0 { add(.imagesLongAlt) }
+                // В обходах старше 2026-12-02 признаков нет (nil) – проверка молчит.
+                if IssueID.looksClientRendered(h) { add(.jsRenderedContent) }
 
                 if m.brokenOutlinks > 0 { add(.brokenInternalLinks) }
                 if m.redirectOutlinks > 0 { add(.linksToRedirects) }

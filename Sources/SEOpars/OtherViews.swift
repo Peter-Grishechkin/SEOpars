@@ -315,6 +315,7 @@ struct IssueDetail: View {
         case .metaRefresh: return "Meta refresh"
         case .nonHTMLContentType: return "Content-Type"
         case .inMultipleSitemaps: return "Файлы sitemap"
+        case .jsRenderedContent: return "Признаки"
         default: break
         }
         return switch i.group {
@@ -375,6 +376,7 @@ struct IssueDetail: View {
             case .imagesWithoutAlt: return "без alt: \(r.imagesWithoutAlt)"
             case .imagesEmptyAlt: return "пустой alt: \(r.imagesEmptyAlt)"
             case .imagesLongAlt: return "длинный alt: \(r.imagesLongAlt)"
+            case .jsRenderedContent: return session.page(r.id)?.html?.jsRenderingSummary ?? ""
             default: return r.title
             }
         }
@@ -404,14 +406,20 @@ enum IssueHelp {
         switch i {
         case .titleTooShort, .titleTooLong, .descriptionTooShort, .descriptionTooLong, .h1TooLong, .h2TooLong, .imagesLongAlt:
             "Пороги длины — рабочие ориентиры, а не нормы Яндекса или Google. Меняются в «Порогах»."
-        case .titleDuplicate, .descriptionDuplicate, .h1Duplicate, .h2Duplicate, .duplicateContent:
+        case .titleDuplicate, .descriptionDuplicate, .h1Duplicate, .duplicateContent:
             "Сравниваются только индексируемые страницы с кодом 200. Во время обхода число растёт."
+        case .h2Duplicate:
+            "Сравниваются только индексируемые страницы с кодом 200. Во время обхода число растёт. Часто первым H2 оказывается заголовок блока в подвале. Если в браузере первый H2 другой, H2 текста вставляет JavaScript: SEOpars читает HTML ответа сервера, как робот без отрисовки. Сравните с исходным кодом страницы (Cmd+Option+U) и посмотрите проблему «Похоже, часть содержимого рисует JavaScript»."
+        case .h1Missing:
+            "Если в браузере H1 есть, а здесь нет – его вставляет JavaScript: SEOpars читает HTML ответа сервера, как робот без отрисовки. Сравните с исходным кодом страницы (Cmd+Option+U) и посмотрите проблему «Похоже, часть содержимого рисует JavaScript»."
         case .brokenInternalLinks:
             "Страницы, на которых есть ссылки на адреса с кодом 4xx/5xx или ошибкой. Сами ссылки — во вкладке «Исходящие» инспектора или в «Ссылках» с фильтром «Битые»."
         case .linksToRedirects:
             "Ссылку лучше заменить на конечный адрес редиректа. Список — «Ссылки» → «На редирект»."
         case .orphanPages:
-            "Адрес есть в sitemap, но ни одна обойдённая страница на него не ссылается."
+            "Адрес есть в sitemap, но ни одна обойдённая страница на него не ссылается. Если в браузере ссылки на страницу есть, а здесь их нет, их вставляет JavaScript: SEOpars читает HTML ответа сервера, как робот без отрисовки. Сравните с исходным кодом страницы (Cmd+Option+U) и посмотрите проблему «Похоже, часть содержимого рисует JavaScript»."
+        case .jsRenderedContent:
+            "Признаки по HTML ответа сервера: в скриптах страницы не меньше 20 адресов этого сайта, которых нет среди ссылок <a>, и их больше, чем самих ссылок; или в HTML меньше 10 слов при подключённых скриптах. Сам JavaScript SEOpars не выполняет, поэтому это подсказка, а не замер. Пустую страницу со скриптами отдаёт и защита от роботов. Содержимое, которое скрипт догружает запросом к серверу, по этим признакам не видно. В обходах до 2026-12-02 признаки не записывались – нужен повторный обход."
         case .deepPages:
             "Глубина — кратчайший путь в кликах от стартовой страницы по ссылкам и редиректам."
         case .nofollowInlinksOnly:

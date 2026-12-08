@@ -9,7 +9,12 @@ public enum HTMLAnalyzer {
         public var links: [RawLink]
         /// `<base href>`, если есть.
         public var baseHref: String?
+        /// Похожие на адреса страниц строки из встроенных скриптов, как в коде (2026-12-02). Обходчик сравнит их со ссылками.
+        public var scriptURLs: [String] = []
     }
+
+    /// Сколько строк-адресов из скриптов брать с одной страницы.
+    static let maxScriptURLs = 2000
 
     public static func parse(_ html: String, zoneRules: [ZoneRule] = []) -> Result {
         var info = HTMLInfo()
@@ -139,6 +144,24 @@ public enum HTMLAnalyzer {
             }
         }
 
+        // Признаки отрисовки JavaScript (2026-12-02): число исполняемых скриптов и адреса страниц во встроенных.
+        // Читать до удаления скриптов ниже. JSON-LD – данные для поисковиков, а не отрисовка: пропускаем.
+        var scriptURLs: [String] = []
+        if let scripts = try? doc.select("script") {
+            var executable = 0
+            var seen: Set<String> = []
+            for s in scripts {
+                let type = ((try? s.attr("type")) ?? "").lowercased().trimmingCharacters(in: .whitespaces)
+                if type.contains("ld+json") { continue }
+                if type.isEmpty || type.contains("javascript") || type.contains("ecmascript") || type == "module" { executable += 1 }
+                if s.hasAttr("src") || seen.count >= maxScriptURLs { continue }
+                for u in scriptURLCandidates(s.data()) where seen.count < maxScriptURLs && seen.insert(u).inserted {
+                    scriptURLs.append(u)
+                }
+            }
+            info.scriptCount = executable
+        }
+
         // Видимый текст: убираем то, что не показывается.
         _ = try? doc.select("script, style, noscript, template, svg, iframe").remove()
         let text = (try? doc.body()?.text()) ?? ""
@@ -148,7 +171,121 @@ public enum HTMLAnalyzer {
         let digest = SHA256.hash(data: Data(normalized.utf8))
         info.contentHash = digest.prefix(12).map { String(format: "%02x", $0) }.joined()
 
-        return Result(info: info, links: links, baseHref: baseHref)
+        return Result(info: info, links: links, baseHref: baseHref, scriptURLs: scriptURLs)
+    }
+
+    // MARK: - Адреса в скриптах (2026-12-02)
+
+    /// Похожие на адреса страниц строки в кавычках из кода скрипта или JSON: путь от корня (`/a/b/`, не `//host`)
+    /// или полный адрес http(s). `\/` и `\u002F` раскодируются. Символы – только допустимые в адресе, путь и запрос
+    /// не длиннее 200: так не попадают регулярки, шаблоны и base64 картинок. Грамматика как у регулярки
+    /// `["'](/(?!/)P{0,200}(\?Q{0,200})?|https?://H+(:\d+)?(/P{0,200})?(\?Q{0,200})?)["']`, но разбор по байтам:
+    /// на странице бывает по 400 КБ встроенных скриптов, а регулярка с заменами строк утраивала время разбора.
+    static func scriptURLCandidates(_ code: String) -> [String] {
+        let raw = Array(code.utf8)
+        guard raw.contains(slash) else { return [] }
+        let b = unescapeSlashes(raw)
+        var out: [String] = []
+        var i = 0
+        while i < b.count {
+            guard b[i] == dquote || b[i] == squote, let end = matchURL(b, from: i + 1) else { i += 1; continue }
+            let v = String(decoding: b[(i + 1)..<end], as: UTF8.self)
+            if looksLikePageURL(v) { out.append(v) }
+            i = end + 1
+        }
+        return out
+    }
+
+    private static let slash = UInt8(ascii: "/"), backslash = UInt8(ascii: "\\")
+    private static let dquote = UInt8(ascii: "\""), squote = UInt8(ascii: "'")
+
+    private static func isAlnum(_ c: UInt8) -> Bool {
+        (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A)
+    }
+    private static func isPathByte(_ c: UInt8) -> Bool { isAlnum(c) || c == 0x2D || c == 0x2E || c == 0x5F || c == 0x7E || c == 0x25 || c == 0x2F }
+    private static func isQueryByte(_ c: UInt8) -> Bool { isAlnum(c) || c == 0x2D || c == 0x2E || c == 0x5F || c == 0x7E || c == 0x25 || c == 0x3D || c == 0x26 }
+    private static func isHostByte(_ c: UInt8) -> Bool { isAlnum(c) || c == 0x2D || c == 0x2E }
+
+    /// `\/` → `/`, `\u002F` и `\u002f` → `/`.
+    static func unescapeSlashes(_ b: [UInt8]) -> [UInt8] {
+        guard b.contains(backslash) else { return b }
+        var out: [UInt8] = []
+        out.reserveCapacity(b.count)
+        var i = 0
+        while i < b.count {
+            if b[i] == backslash, i + 1 < b.count {
+                if b[i + 1] == slash { out.append(slash); i += 2; continue }
+                if i + 5 < b.count, b[i + 1] == UInt8(ascii: "u"), b[i + 2] == 0x30, b[i + 3] == 0x30, b[i + 4] == 0x32,
+                   b[i + 5] == UInt8(ascii: "F") || b[i + 5] == UInt8(ascii: "f") {
+                    out.append(slash); i += 6; continue
+                }
+            }
+            out.append(b[i]); i += 1
+        }
+        return out
+    }
+
+    /// Адрес от позиции `start` (сразу после открывающей кавычки): индекс закрывающей кавычки или `nil`.
+    static func matchURL(_ b: [UInt8], from start: Int) -> Int? {
+        let n = b.count
+        var j = start
+        /// Жадно берёт подходящие байты; `false`, если их больше `max`.
+        func take(_ ok: (UInt8) -> Bool, max: Int) -> Bool {
+            var k = 0
+            while j < n, ok(b[j]) {
+                j += 1; k += 1
+                if k > max { return false }
+            }
+            return true
+        }
+        func at(_ s: String) -> Bool {
+            let p = Array(s.utf8)
+            return j + p.count <= n && b[j..<(j + p.count)].elementsEqual(p)
+        }
+        guard j < n else { return nil }
+        if b[j] == slash {
+            j += 1
+            if j < n, b[j] == slash { return nil }
+            guard take(isPathByte, max: 200) else { return nil }
+        } else if at("http://") || at("https://") {
+            j += at("https://") ? 8 : 7
+            let hostStart = j
+            while j < n, isHostByte(b[j]) { j += 1 }
+            guard j > hostStart else { return nil }
+            if j < n, b[j] == UInt8(ascii: ":") {
+                var k = j + 1
+                while k < n, b[k] >= 0x30, b[k] <= 0x39 { k += 1 }
+                if k > j + 1 { j = k }
+            }
+            if j < n, b[j] == slash {
+                j += 1
+                guard take(isPathByte, max: 200) else { return nil }
+            }
+        } else {
+            return nil
+        }
+        if j < n, b[j] == UInt8(ascii: "?") {
+            j += 1
+            guard take(isQueryByte, max: 200) else { return nil }
+        }
+        guard j < n, b[j] == dquote || b[j] == squote else { return nil }
+        return j
+    }
+
+    /// Адрес страницы, а не файла: без расширения или `.html`/`.htm`, без сегментов длиннее 80 символов.
+    static func looksLikePageURL(_ v: String) -> Bool {
+        var path = Substring(v)
+        if let r = path.range(of: "://") {
+            let rest = path[r.upperBound...]
+            path = rest.firstIndex(of: "/").map { rest[$0...] } ?? "/"
+        }
+        if let q = path.firstIndex(of: "?") { path = path[..<q] }
+        let segments = path.split(separator: "/")
+        if segments.contains(where: { $0.count > 80 }) { return false }
+        if path.hasSuffix("/") { return true }
+        guard let last = segments.last, let dot = last.lastIndex(of: ".") else { return true }
+        let ext = last[last.index(after: dot)...].lowercased()
+        return ext == "html" || ext == "htm"
     }
 
     static func clean(_ s: String) -> String {

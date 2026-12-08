@@ -4,25 +4,40 @@ import SwiftUI
 
 @main
 struct SEOparsApp: App {
-    @State private var app = AppModel()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
     var body: some Scene {
         Window("SEOpars", id: "main") {
             ContentView()
-                .environment(app)
+                .environment(delegate.app)
                 .frame(minWidth: 1100, minHeight: 700)
         }
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("Новый обход") { app.newCrawl() }
+                Button("Новый обход") { delegate.app.newCrawl() }
                     .keyboardShortcut("n")
-                Button("Открыть файл обхода…") { app.openWithPanel() }
+                Button("Открыть файл обхода…") { delegate.app.openWithPanel() }
                     .keyboardShortcut("o")
             }
             CommandGroup(replacing: .help) {
                 Button("Telegram-канал автора") { NSWorkspace.shared.open(URL(string: "https://t.me/seo_and_sem")!) }
             }
         }
+    }
+}
+
+/// Выход из приложения ждёт, пока обход встанет на паузу и данные лягут в сам файл обхода (P-7).
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let app = AppModel()
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let session = app.session else { return .terminateNow }
+        Task {
+            await session.prepareForQuit()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 }
 
