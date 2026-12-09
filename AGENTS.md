@@ -1,11 +1,10 @@
 # Правила для агентов
 
-SEOpars — нативный SEO-парсер сайта для macOS (SwiftUI + SwiftPM, без Xcode). Начинать с `README.md`, затем `SPEC-2026-11-09.md` (функции и критерии готовности). Дата правил: 2026-11-09.
+SEOpars – нативный SEO-парсер сайта для macOS (SwiftUI + SwiftPM, без проекта Xcode). Начинать с `README.md`, затем `SPEC-2026-11-09.md` (функции и критерии готовности). Дата правил: 2026-11-09.
 
 ## Сборка и тесты
 
-- Собирать только `./scripts/build-app.sh`, тестировать только `./scripts/test.sh`. Голые `swift build` и `swift test` под Command Line Tools не работают: `scripts/sdk.sh` подставляет SDK macOS 26.x (в SDK 27 `@State` — макрос, а плагина SwiftUI-макросов в CLT нет), `test.sh` передаёт путь к плагину Swift Testing.
-- Если установлен Xcode, `sdk.sh` ничего не подменяет. После установки Xcode проверить сборку без обхода и убрать пометку из `README.md`.
+- Собирать только `./scripts/build-app.sh`, тестировать только `./scripts/test.sh`. На Mac с одними Command Line Tools голый `swift build` приложение не собирает: в SDK 27 `@State` – макрос, а плагина SwiftUI-макросов в CLT нет, поэтому `scripts/sdk.sh` подставляет SDK macOS 26.x. С Xcode (на Mac Петра он стоит) `sdk.sh` ничего не подменяет и голые `swift build` и `swift test` тоже работают. `test.sh` передаёт путь к плагину Swift Testing для старых CLT (проверено 2026-12-09).
 - Версия живёт в `scripts/build-app.sh` (`VERSION`). Где ещё её менять и как выпускать релиз — раздел «Релизы».
 - Картинки README (`docs/images`) — снимки настоящего приложения, пересобираются `./scripts/render-screenshots.sh` после заметных изменений интерфейса. Скрипту нужен экран на 1–2 минуты: запускать, когда Пётр согласен не трогать мышь и клавиатуру.
 - Сборка идёт в `build/` (приложение и `seopars-cli`), эта папка в Git не попадает.

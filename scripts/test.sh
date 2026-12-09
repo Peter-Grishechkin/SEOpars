@@ -1,5 +1,6 @@
 #!/bin/zsh
-# Тесты под Command Line Tools: плагин макросов Swift Testing лежит в отдельной папке.
+# Тесты. Путь к плагину макросов Swift Testing нужен старым Command Line Tools: они его не находили.
+# С Xcode и с CLT со Swift 6.4.2 тесты проходят и без него (проверено 2026-12-09).
 set -e
 cd "$(dirname "$0")/.."
 source scripts/sdk.sh

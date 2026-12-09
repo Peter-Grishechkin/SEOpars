@@ -87,7 +87,7 @@ xattr -dr com.apple.quarantine /Applications/SEOpars.app
 
 ## Сборка из исходников
 
-Нужны macOS 15 или новее и Command Line Tools с Swift 6. Xcode не нужен.
+Нужны macOS 15 или новее и Swift 6: Xcode или одни Command Line Tools. С Xcode скрипт собирает с его SDK. Без Xcode `scripts/sdk.sh` подставляет последний SDK macOS 26.x из Command Line Tools: в SDK 27 `@State` объявлен макросом, а плагина SwiftUI-макросов в Command Line Tools нет (проверено 2026-12-09, Command Line Tools со Swift 6.4.2).
 
 ```bash
 ./scripts/build-app.sh
@@ -126,7 +126,6 @@ build/seopars-cli crawl https://example.ru/ --max 500 --csv ./выгрузка
 - Файлы sitemap по адресам и разметка `<head>` записываются с 2026-11-12. В более старых обходах проверки «URL в нескольких файлах sitemap» и ошибки `<head>` и `<body>` не работают — нужен повторный обход.
 - Сжатые sitemap `.gz` не поддерживаются.
 - Во вкладке «Ссылки» показываются первые 5 000 строк под текущий фильтр: SwiftUI-таблица держит в памяти объект на каждую строку. CSV выгружает все строки.
-- Сборка с SDK macOS 26.5. В SDK 27 `@State` объявлен макросом, а плагина SwiftUI-макросов в Command Line Tools нет. SDK выбирает `scripts/sdk.sh`, и если поставить Xcode, этот обход не понадобится.
 
 Что дальше — в [ROADMAP.md](ROADMAP.md), функции и критерии готовности — в [SPEC-2026-11-09.md](SPEC-2026-11-09.md), история изменений – в коммитах, записи до 2026-12-07 – в [CHANGES-LOG.md](CHANGES-LOG.md).
 
@@ -138,7 +137,7 @@ build/seopars-cli crawl https://example.ru/ --max 500 --csv ./выгрузка
 ./scripts/test.sh
 ```
 
-Обычный `swift test` под Command Line Tools не находит плагин макросов Swift Testing, скрипт передаёт путь к нему сам.
+Скрипт подключает тот же `scripts/sdk.sh` и передаёт путь к плагину макросов Swift Testing из Command Line Tools: старые версии Command Line Tools без этого его не находили. С Xcode и с Command Line Tools со Swift 6.4.2 тесты проходят и без пути к плагину (проверено 2026-12-09).
 
 Тестовый сайт для ручной проверки: `python3 -I Tests/Fixtures/fixture_server.py 18990`. На нём есть редиректы и цепочки, петля, 404/500, robots.txt, sitemap, кириллические URL, страница в windows-1251, utm, дубли по слэшу, сирота и глубокие страницы, а с 2026-11-11 – по странице на каждую проверку canonical, H1/H2, alt и hreflang (правильная пара `/hreflang/ru/` ↔ `/hreflang/en/` и пять страниц с ошибками), с 2026-11-12 – и на каждую проверку перелинковки (`/nofollow-only`, `/from-noindex`, `/dead-end`), meta refresh и Content-Type (`/meta-refresh`, `/plain-html`, `/no-content-type`), разметки `<head>` (`/head-img`, `/two-bodies`, `/no-head-body`; `/head-noscript` со счётчиком в `<noscript>` ни в одну не попадает), с 2026-12-02 – и на отрисовку JavaScript (`/js-catalog` с H1 и 25 ссылками в данных скрипта, `/js-shell` – пустая оболочка приложения), а sitemap состоит из двух файлов, и `/about/` записан в обоих. Нагрузочный раздел `/gen/0` содержит 5 000 страниц с общим меню на 80 ссылок, всего около 425 тысяч ссылок.
 
