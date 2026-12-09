@@ -1,12 +1,31 @@
 import Foundation
 import SEOparsCore
 
-// Обход без интерфейса: для проверки ядра и выгрузок.
-//   seopars-cli crawl <url> [--max N] [--threads N] [--delay MS] [--ua seopars|googlebot|yandexbot]
-//                     [--scope host|subdomains|subfolder] [--depth N] [--no-robots] [--no-sitemap]
-//                     [--exclude REGEX]... [--list FILE] [--out FILE] [--csv DIR]
-//   seopars-cli resume <file.seocrawl> [--csv DIR]
-//   seopars-cli report <file.seocrawl> [--csv DIR]
+// Обход без интерфейса: для проверки ядра и выгрузок. Команды и ключи – в `usage`.
+
+let defaults = CrawlConfig()
+let usage = """
+Использование:
+  seopars-cli crawl <адрес> [ключи]                 обойти сайт
+  seopars-cli resume <файл.seocrawl> [--csv папка]  продолжить прерванный обход
+  seopars-cli report <файл.seocrawl> [--csv папка]  итог обхода, выгрузка CSV
+  seopars-cli help                                  эта справка (или --help, -h)
+
+Ключи crawl:
+  --max N            не больше N страниц (\(defaults.maxPages))
+  --threads N        одновременных запросов (\(defaults.concurrency))
+  --delay MS         пауза между запросами, мс (\(defaults.delayMs))
+  --depth N          предел глубины, 0 – без предела (\(defaults.maxDepth))
+  --ua seopars|googlebot|yandexbot      User-Agent (\(defaults.userAgentPreset.rawValue))
+  --scope host|subdomains|subfolder     границы обхода (\(defaults.scope.rawValue))
+  --no-robots        не соблюдать robots.txt
+  --no-sitemap       не читать sitemap.xml
+  --exclude REGEX    пропускать адреса по регулярному выражению, можно несколько раз
+  --list FILE        обойти адреса из файла, по одному в строке; адрес тогда не нужен
+  --out FILE         файл обхода; без ключа – новый .seocrawl в текущей папке
+  --csv DIR          после обхода выгрузить CSV в папку
+"""
+let helpHint = "\nСправка: seopars-cli --help"
 
 func fail(_ msg: String) -> Never {
     FileHandle.standardError.write(Data((msg + "\n").utf8))
@@ -14,13 +33,18 @@ func fail(_ msg: String) -> Never {
 }
 
 var args = Array(CommandLine.arguments.dropFirst())
-guard let command = args.first else {
-    fail("Использование: seopars-cli crawl <url> | resume <файл> | report <файл>  [--csv папка]")
+guard let command = args.first else { fail(usage) }
+// Справка – до разбора ключей: иначе «--help» уходит в адрес и создаёт файл обхода (P-8).
+if command == "help" || args.contains("--help") || args.contains("-h") {
+    print(usage)
+    exit(0)
 }
 args.removeFirst()
 
 @MainActor func option(_ name: String) -> String? {
-    guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
+    guard let i = args.firstIndex(of: name) else { return nil }
+    // Значение на «-» допустимо (--exclude -amp), на «--» – это уже следующий ключ.
+    guard i + 1 < args.count, !args[i + 1].hasPrefix("--") else { fail("У ключа \(name) нет значения.\(helpHint)") }
     let v = args[i + 1]
     args.removeSubrange(i...(i + 1))
     return v
@@ -30,6 +54,16 @@ args.removeFirst()
     guard let i = args.firstIndex(of: name) else { return false }
     args.remove(at: i)
     return true
+}
+
+/// То, что осталось после ключей: адрес или файл. Ключ, который никто не забрал, – ошибка,
+/// а не адрес «https://--ключ» с новым файлом обхода (P-8).
+@MainActor func positional() -> String? {
+    if let key = args.first(where: { $0.hasPrefix("-") }) {
+        fail("Неизвестный ключ: \(key). Адрес и файл не могут начинаться с «-».\(helpHint)")
+    }
+    if args.count > 1 { fail("Лишний аргумент: \(args[1]).\(helpHint)") }
+    return args.first
 }
 
 func runCrawler(_ crawler: Crawler) async {
@@ -109,9 +143,12 @@ do {
         }
         let outPath = option("--out")
         let csv = option("--csv")
+        let url = positional()
         if cfg.mode == .spider {
-            guard let url = args.first else { fail("Не указан адрес") }
+            guard let url else { fail("Не указан адрес.\(helpHint)") }
             cfg.startURL = url
+        } else if let url {
+            fail("С --list адрес не нужен: \(url).\(helpHint)")
         }
         let file = outPath.map { URL(fileURLWithPath: $0) } ?? CrawlLibrary.newFileURL(for: cfg, in: URL(fileURLWithPath: FileManager.default.currentDirectoryPath))
         if FileManager.default.fileExists(atPath: file.path) { fail("Файл уже существует: \(file.path)") }
@@ -120,8 +157,8 @@ do {
         try report(file, csvDir: csv)
 
     case "resume":
-        guard let path = args.first else { fail("Не указан файл") }
         let csv = option("--csv")
+        guard let path = positional() else { fail("Не указан файл.\(helpHint)") }
         let file = URL(fileURLWithPath: path)
         let store = try CrawlStore.open(at: file)
         let stored = try store.load()
@@ -130,12 +167,12 @@ do {
         try report(file, csvDir: csv)
 
     case "report":
-        guard let path = args.first else { fail("Не указан файл") }
         let csv = option("--csv")
+        guard let path = positional() else { fail("Не указан файл.\(helpHint)") }
         try report(URL(fileURLWithPath: path), csvDir: csv)
 
     default:
-        fail("Неизвестная команда: \(command)")
+        fail("Неизвестная команда: \(command).\(helpHint)")
     }
 } catch {
     fail("Ошибка: \(error)")

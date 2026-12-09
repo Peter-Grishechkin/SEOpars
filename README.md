@@ -111,7 +111,7 @@ open build/SEOpars.app --args --start https://example.ru/
 build/seopars-cli crawl https://example.ru/ --max 500 --csv ./выгрузка
 ```
 
-Остальные команды: `resume <файл.seocrawl>` и `report <файл.seocrawl> --csv папка`. Ключи: `--threads`, `--delay`, `--ua seopars|googlebot|yandexbot`, `--scope host|subdomains|subfolder`, `--depth`, `--no-robots`, `--no-sitemap`, `--exclude REGEX`, `--list файл.txt`, `--out файл`.
+Все команды и ключи со значениями по умолчанию печатает `build/seopars-cli --help`. Остальные команды: `resume <файл.seocrawl>` и `report <файл.seocrawl> --csv папка`. Ключи: `--threads`, `--delay`, `--ua seopars|googlebot|yandexbot`, `--scope host|subdomains|subfolder`, `--depth`, `--no-robots`, `--no-sitemap`, `--exclude REGEX`, `--list файл.txt`, `--out файл`.
 
 ## Где лежат данные
 
