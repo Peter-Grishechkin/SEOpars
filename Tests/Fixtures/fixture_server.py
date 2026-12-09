@@ -2,7 +2,7 @@
 """Тестовый сайт для SEOpars: редиректы, 404/500, robots.txt, sitemap из двух файлов, кириллица,
 windows-1251, utm, дубли по слэшу и регистру, сирота, глубокие страницы, петля, meta refresh,
 HTML с неверным Content-Type, ошибки разметки head и body, содержимое, которое рисует JavaScript.
-Запуск: python3 -I fixture_server.py [порт]"""
+Запуск: python3 -I fixture_server.py [порт] [страниц в /gen/, по умолчанию 5000]"""
 import sys, time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import quote, unquote, urlsplit
@@ -192,10 +192,11 @@ WIN1251 = """<html><head><meta http-equiv="Content-Type" content="text/html; cha
 <meta name="description" content="Проверка: кириллица в windows-1251 должна читаться без кракозябр в парсере SEOpars.">
 </head><body><h1>Кириллица в 1251</h1><p>Съешь же ещё этих мягких французских булок, да выпей чаю.</p><h2>Раздел в 1251</h2></body></html>"""
 
-GEN_TOTAL = 5000
+# Число страниц нагрузочного сайта – второй аргумент: fixture_server.py 18990 50000 (P-1). По умолчанию 5000.
+GEN_TOTAL = int(sys.argv[2]) if len(sys.argv) > 2 else 5000
 
 def gen_page(path):
-    """Нагрузочный сайт: /gen/0 … /gen/4999. Общее меню на 80 ссылок, подвал, по 10 ссылок в контенте."""
+    """Нагрузочный сайт: /gen/0 … /gen/<GEN_TOTAL-1>. Общее меню на 80 ссылок, подвал, по 10 ссылок в контенте."""
     try: n = int(path.split("/")[2])
     except ValueError: n = 0
     nav = " ".join(f'<a href="/gen/{i}">Раздел {i}</a>' for i in range(80))

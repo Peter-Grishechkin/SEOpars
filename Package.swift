@@ -19,6 +19,8 @@ let package = Package(
         ),
         .executableTarget(name: "SEOpars", dependencies: ["SEOparsCore"]),
         .executableTarget(name: "seopars-cli", dependencies: ["SEOparsCore"]),
+        // Стенд замеров памяти и скорости (P-1), не входит в приложение и релиз.
+        .executableTarget(name: "seopars-bench", dependencies: ["SEOparsCore"]),
         .testTarget(name: "SEOparsCoreTests", dependencies: ["SEOparsCore"]),
     ]
 )
