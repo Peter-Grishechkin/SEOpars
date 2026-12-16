@@ -15,7 +15,7 @@ ditto "$BIN/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
 cp "$BIN/seopars-cli" build/seopars-cli
 # Ресурсы зависимостей (если появятся)
 for b in "$BIN"/*.bundle(N); do cp -R "$b" "$APP/Contents/Resources/"; done
-VERSION="0.4.0"
+VERSION="0.5.0"
 # Публичный ключ EdDSA для обновлений; закрытый – в Связке ключей, аккаунт seopars-updates (AGENTS.md, «Релизы»).
 # Пустой ключ (SEOPARS_SPARKLE_PUBLIC_KEY="") – приложение собирается без ленты обновлений и пункта «Проверить обновления…».
 SPARKLE_PUBLIC_KEY="${SEOPARS_SPARKLE_PUBLIC_KEY-hFagCBCMGMXJTHwjOJk3tK8dJKvP30jZucWXq7dGOZM=}"
