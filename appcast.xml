@@ -2,5 +2,21 @@
 <rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
   <channel>
     <title>SEOpars</title>
+    <item>
+      <title>SEOpars 0.5.0</title>
+      <description>&lt;h2&gt;Что нового&lt;/h2&gt;&lt;div style="white-space: pre-wrap"&gt;- **Обновления** (P-634). Раз в день приложение проверяет, вышла ли новая версия, и предлагает её установить. Вручную – меню SEOpars → «Проверить обновления…». Архив скачивается с GitHub, его подпись сверяется с ключом в приложении. `seopars-cli` обновление не трогает: новую берите из архива релиза.
+- **Файл обхода самодостаточный** (P-7). При паузе и завершении обхода все данные переносятся в сам `.seocrawl`: его можно копировать без файлов `-wal` и `-shm`. При выходе из приложения идущий обход встаёт на паузу. Повреждённый или чужой файл даёт понятную ошибку.
+- **Проверка «Похоже, часть содержимого рисует JavaScript»** (№ 24), группа «Контент». Отмечает страницы, где ссылки лежат данными в скриптах или в HTML почти нет текста при подключённых скриптах. Подсказки «Нет H1», «Первый H2 повторяется» и «Сирота» теперь напоминают об этой причине. Всего проверок 66.
+- **`seopars-cli`** (P-8): `--help`, `-h` и `help` печатают справку; нераспознанный ключ, лишний аргумент и ключ без значения дают ошибку с кодом 1 и не создают файл обхода; `report --csv папка файл` работает в любом порядке; ошибки выводятся строкой «Ошибка: …».
+- User-Agent «SEOpars (браузер)» теперь заканчивается на `SEOpars/0.5`.
+
+**Совместимость.** Обход изменился: в запись страницы пишутся признаки отрисовки JavaScript. Обходы из 0.4.0 открываются, новая проверка в них молчит – нужен повторный обход. Копия старого обхода, сделанная без `-wal`, может открыться неполной: копируйте файлы вместе или сначала откройте и закройте обход в 0.5.0.&lt;/div&gt;</description>
+      <sparkle:version>0.5.0</sparkle:version>
+      <sparkle:shortVersionString>0.5.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+      <pubDate>Wed, 16 Dec 2026 02:52:09 +0000</pubDate>
+      <link>https://github.com/Peter-Grishechkin/SEOpars/releases/tag/v0.5.0</link>
+      <enclosure url="https://github.com/Peter-Grishechkin/SEOpars/releases/download/v0.5.0/SEOpars-0.5.0-macos-arm64.zip" sparkle:edSignature="OE5OC2u6HaxsGzishudi/pHBjfBVYttgqWxDT6Y05Ss7aY3iQEYUYFfC/gGHc3kBuBkkqe+DNwLKqrPwc5CiBQ==" length="5345889" type="application/octet-stream" />
+    </item>
   </channel>
 </rss>
