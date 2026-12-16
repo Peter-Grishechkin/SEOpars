@@ -3,6 +3,16 @@
   <channel>
     <title>SEOpars</title>
     <item>
+      <title>SEOpars 0.5.1</title>
+      <description>&lt;h2&gt;Что нового&lt;/h2&gt;&lt;div style="white-space: pre-wrap"&gt;Проверка обновления, изменений в работе приложения нет. Меняется только номер версии.&lt;/div&gt;</description>
+      <sparkle:version>0.5.1</sparkle:version>
+      <sparkle:shortVersionString>0.5.1</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+      <pubDate>Wed, 16 Dec 2026 02:53:49 +0000</pubDate>
+      <link>https://github.com/Peter-Grishechkin/SEOpars/releases/tag/v0.5.1</link>
+      <enclosure url="https://github.com/Peter-Grishechkin/SEOpars/releases/download/v0.5.1/SEOpars-0.5.1-macos-arm64.zip" sparkle:edSignature="WbFR/P0+CF6VczEjpWX4M878bsIe4ADk7CdOYAEtFZsku0yrpkBxZ1CP0V/BqM61b1eZ6cp4rz/QxV5Kx6hRAw==" length="5345892" type="application/octet-stream" />
+    </item>
+    <item>
       <title>SEOpars 0.5.0</title>
       <description>&lt;h2&gt;Что нового&lt;/h2&gt;&lt;div style="white-space: pre-wrap"&gt;- **Обновления** (P-634). Раз в день приложение проверяет, вышла ли новая версия, и предлагает её установить. Вручную – меню SEOpars → «Проверить обновления…». Архив скачивается с GitHub, его подпись сверяется с ключом в приложении. `seopars-cli` обновление не трогает: новую берите из архива релиза.
 - **Файл обхода самодостаточный** (P-7). При паузе и завершении обхода все данные переносятся в сам `.seocrawl`: его можно копировать без файлов `-wal` и `-shm`. При выходе из приложения идущий обход встаёт на паузу. Повреждённый или чужой файл даёт понятную ошибку.
