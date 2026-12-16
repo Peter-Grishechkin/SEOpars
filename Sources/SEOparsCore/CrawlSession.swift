@@ -213,6 +213,12 @@ public final class CrawlSession {
         return Int(id) < d.count ? d[Int(id)] : ""
     }
 
+    /// Схема, хост и порт стартового адреса в читаемом виде («https://сайт.рф»): по нему таблицы
+    /// сокращают адреса своего сайта до пути (`URLNormalizer.pathDisplay`). Пусто, пока обход не начат.
+    public var displayOrigin: String {
+        data.startId.flatMap { CrawlScope.origin(of: data.url($0)) }.map(URLNormalizer.display) ?? ""
+    }
+
     /// Пересохранить настройки (например, пороги) — анализ пересчитается.
     public func updateThresholds(_ t: Thresholds) {
         config.thresholds = t

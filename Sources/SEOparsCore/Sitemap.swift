@@ -1,4 +1,5 @@
 import Foundation
+import zlib
 
 /// Разбор sitemap.xml и индексных sitemap.
 public enum SitemapParser {
@@ -40,6 +41,43 @@ public enum SitemapParser {
             }
             _ = stack.popLast()
             text = ""
+        }
+    }
+}
+
+/// Распаковка gzip: сжатые файлы sitemap `.gz` (P-427).
+enum Gzip {
+    static func isGzip(_ data: Data) -> Bool { data.starts(with: [0x1F, 0x8B]) }
+
+    /// nil – данные повреждены, обрезаны или после распаковки больше `limit` байт: предел не даёт
+    /// маленькому файлу развернуться в гигабайты.
+    static func decompress(_ data: Data, limit: Int) -> Data? {
+        var stream = z_stream()
+        // 15 + 32: окно 32 КБ, заголовок gzip или zlib определяется сам.
+        guard inflateInit2_(&stream, 15 + 32, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else { return nil }
+        defer { inflateEnd(&stream) }
+        var out = Data()
+        var chunk = [UInt8](repeating: 0, count: 1 << 16)
+        return data.withUnsafeBytes { (src: UnsafeRawBufferPointer) -> Data? in
+            stream.next_in = UnsafeMutablePointer(mutating: src.bindMemory(to: Bytef.self).baseAddress)
+            stream.avail_in = uInt(src.count)
+            while true {
+                let status = chunk.withUnsafeMutableBufferPointer { buf -> Int32 in
+                    stream.next_out = buf.baseAddress
+                    stream.avail_out = uInt(buf.count)
+                    let s = inflate(&stream, Z_NO_FLUSH)
+                    out.append(buf.baseAddress!, count: buf.count - Int(stream.avail_out))
+                    return s
+                }
+                if out.count > limit { return nil }
+                if status == Z_STREAM_END {
+                    // В одном файле бывает несколько gzip-потоков подряд.
+                    if stream.avail_in > 0, inflateReset(&stream) == Z_OK { continue }
+                    return out
+                }
+                // Обрезанный файл: вход кончился, а конца потока нет – inflate отвечает Z_BUF_ERROR.
+                guard status == Z_OK else { return nil }
+            }
         }
     }
 }

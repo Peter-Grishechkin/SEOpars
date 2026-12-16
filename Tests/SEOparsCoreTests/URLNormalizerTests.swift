@@ -173,4 +173,22 @@ import Testing
         #expect(r.text.contains("Привет, мир"))
         #expect(r.charset == "utf-8")
     }
+
+    /// P-31: в таблицах адрес своего сайта – путём, чужой – целиком.
+    @Test func pathDisplayForTables() {
+        let o = "https://сайт.рф"
+        #expect(URLNormalizer.pathDisplay("https://сайт.рф/каталог/пуэр/шу-2018/", origin: o) == "/каталог/пуэр/шу-2018/")
+        #expect(URLNormalizer.pathDisplay("https://сайт.рф/catalog/?page=2&sort=price", origin: o) == "/catalog/?page=2&sort=price")
+        #expect(URLNormalizer.pathDisplay("https://сайт.рф", origin: o) == "/")
+        #expect(URLNormalizer.pathDisplay("https://сайт.рф?utm=1", origin: o) == "/?utm=1")
+        // Другая схема, www, поддомен, порт, чужой хост с тем же началом – целиком.
+        for other in ["http://сайт.рф/каталог/", "https://www.сайт.рф/каталог/", "https://shop.сайт.рф/", "https://сайт.рф:8443/a",
+                      "https://сайт.рф.example.org/a", "https://example.org/a", "mailto:a@b.c", ""] {
+            #expect(URLNormalizer.pathDisplay(other, origin: o) == other)
+        }
+        // Порт – часть своего адреса; пока стартового адреса нет, ничего не сокращается.
+        #expect(URLNormalizer.pathDisplay("http://127.0.0.1:18990/gen/12", origin: "http://127.0.0.1:18990") == "/gen/12")
+        #expect(URLNormalizer.pathDisplay("http://127.0.0.1:18990/gen/12", origin: "") == "http://127.0.0.1:18990/gen/12")
+        #expect(URLNormalizer.display(CrawlScope.origin(of: "https://xn--80aswg.xn--p1ai:8443/%D0%BF/?a=1")!) == "https://сайт.рф:8443")
+    }
 }

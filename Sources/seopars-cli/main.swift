@@ -7,12 +7,14 @@ let defaults = CrawlConfig()
 let usage = """
 Использование:
   seopars-cli crawl <адрес> [ключи]                 обойти сайт
-  seopars-cli resume <файл.seocrawl> [--csv папка]  продолжить прерванный обход
+  seopars-cli resume <файл.seocrawl> [--csv папка] [--delay MS] [--threads N]
+                                                    продолжить прерванный обход, можно с другой скоростью
   seopars-cli report <файл.seocrawl> [--csv папка]  итог обхода, выгрузка CSV
   seopars-cli help                                  эта справка (или --help, -h)
 
+Лимита числа страниц нет: обход идёт до конца очереди. Остановить – Ctrl+C, продолжить – resume.
+
 Ключи crawl:
-  --max N            не больше N страниц (\(defaults.maxPages))
   --threads N        одновременных запросов (\(defaults.concurrency))
   --delay MS         пауза между запросами, мс (\(defaults.delayMs))
   --depth N          предел глубины, 0 – без предела (\(defaults.maxDepth))
@@ -20,6 +22,7 @@ let usage = """
   --scope host|subdomains|subfolder     границы обхода (\(defaults.scope.rawValue))
   --no-robots        не соблюдать robots.txt
   --no-sitemap       не читать sitemap.xml
+  --sitemap URL      адрес sitemap вместо указанного в robots.txt
   --exclude REGEX    пропускать адреса по регулярному выражению, можно несколько раз
   --list FILE        обойти адреса из файла, по одному в строке; адрес тогда не нужен
   --out FILE         файл обхода; без ключа – новый .seocrawl в текущей папке
@@ -73,7 +76,7 @@ func runCrawler(_ crawler: Crawler) async {
             for m in batch.messages { print("  · \(m)") }
             if Date().timeIntervalSince(last) > 1 || !batch.state.isActive {
                 let s = batch.stats
-                print("[\(batch.state.title)] обойдено \(s.crawled), в очереди \(s.queued), 2xx \(s.status2xx), 3xx \(s.status3xx), 4xx \(s.status4xx), 5xx \(s.status5xx), ошибок \(s.errors), robots \(s.blocked), \(String(format: "%.1f", s.urlsPerSecond)) URL/с")
+                print("[\(batch.state.title)] обойдено \(s.crawled), в очереди \(s.queued), 2xx \(s.status2xx), 3xx \(s.status3xx), 4xx \(s.status4xx)\(s.rateLimited > 0 ? ", 429 \(s.rateLimited)" : ""), 5xx \(s.status5xx), ошибок \(s.errors), robots \(s.blocked), \(String(format: "%.1f", s.urlsPerSecond)) URL/с")
                 last = Date()
             }
             if !batch.state.isActive, batch.state != .idle { break }
@@ -101,13 +104,15 @@ func report(_ file: URL, csvDir: String?) throws {
     let out = URL(fileURLWithPath: dir, isDirectory: true)
     try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
     let rows = PageRow.build(data, a)
-    try CSVWriter.make(rows, columns: CSVColumns.pages).write(to: out.appendingPathComponent("pages.csv"))
-    try CSVWriter.make(rows, columns: CSVColumns.meta).write(to: out.appendingPathComponent("meta.csv"))
-    try CSVWriter.make(rows, columns: CSVColumns.headings).write(to: out.appendingPathComponent("headings.csv"))
-    try CSVColumns.headingOutline(data).write(to: out.appendingPathComponent("headings-outline.csv"))
-    let links = data.links.enumerated().map { LinkRow.make($0.offset, $0.element, data) }
-    try CSVWriter.make(links, columns: CSVColumns.links).write(to: out.appendingPathComponent("links.csv"))
-    try CSVWriter.make(RedirectRow.build(data, a), columns: CSVColumns.redirects).write(to: out.appendingPathComponent("redirects.csv"))
+    try CSVWriter.write(rows, columns: CSVColumns.pages, to: out.appendingPathComponent("pages.csv"))
+    try CSVWriter.write(rows, columns: CSVColumns.meta, to: out.appendingPathComponent("meta.csv"))
+    try CSVWriter.write(rows, columns: CSVColumns.headings, to: out.appendingPathComponent("headings.csv"))
+    try CSVColumns.writeHeadingOutline(data, to: out.appendingPathComponent("headings-outline.csv"))
+    // Строки ссылок не копятся в памяти: каждая строится перед записью (P-426).
+    let display = data.urls.map(URLNormalizer.display)
+    let links = data.links.indices.lazy.map { LinkRow.make($0, data.links[$0], data, display: display) }
+    try CSVWriter.write(links, columns: CSVColumns.links, to: out.appendingPathComponent("links.csv"))
+    try CSVWriter.write(RedirectRow.build(data, a), columns: CSVColumns.redirects, to: out.appendingPathComponent("redirects.csv"))
     struct IssueLine { var issue: String; var severity: String; var url: String; var fix: String }
     var lines: [IssueLine] = []
     for id in IssueID.allCases {
@@ -116,9 +121,8 @@ func report(_ file: URL, csvDir: String?) throws {
             lines.append(IssueLine(issue: id.title(t), severity: id.severity.title, url: URLNormalizer.display(data.url(pid)), fix: fix))
         }
     }
-    try CSVWriter.make(lines, columns: [.init("Проблема") { $0.issue }, .init("Важность") { $0.severity }, .init("URL") { $0.url },
-                                        .init("Как исправить") { $0.fix }])
-        .write(to: out.appendingPathComponent("issues.csv"))
+    try CSVWriter.write(lines, columns: [.init("Проблема") { $0.issue }, .init("Важность") { $0.severity }, .init("URL") { $0.url },
+                                         .init("Как исправить") { $0.fix }], to: out.appendingPathComponent("issues.csv"))
     print("CSV: \(out.path)")
 }
 
@@ -127,7 +131,6 @@ do {
     switch command {
     case "crawl":
         var cfg = CrawlConfig()
-        if let v = option("--max").flatMap(Int.init) { cfg.maxPages = v }
         if let v = option("--threads").flatMap(Int.init) { cfg.concurrency = v }
         if let v = option("--delay").flatMap(Int.init) { cfg.delayMs = v }
         if let v = option("--depth").flatMap(Int.init) { cfg.maxDepth = v }
@@ -135,6 +138,7 @@ do {
         if let v = option("--scope").flatMap(CrawlScopeKind.init(rawValue:)) { cfg.scope = v }
         if flag("--no-robots") { cfg.respectRobots = false }
         if flag("--no-sitemap") { cfg.useSitemap = false }
+        if let v = option("--sitemap") { cfg.sitemapURL = v }
         while let ex = option("--exclude") { cfg.excludePatterns.append(ex) }
         if let listFile = option("--list") {
             cfg.mode = .list
@@ -158,10 +162,17 @@ do {
 
     case "resume":
         let csv = option("--csv")
+        let delay = option("--delay").flatMap(Int.init), threads = option("--threads").flatMap(Int.init)
         guard let path = positional() else { fail("Не указан файл.\(helpHint)") }
         let file = URL(fileURLWithPath: path)
         let store = try CrawlStore.open(at: file)
-        let stored = try store.load()
+        var stored = try store.load()
+        // Скорость можно сменить: например, после совета снизить её из-за ответов 429 (P-4).
+        if delay != nil || threads != nil {
+            if let delay { stored.config.delayMs = delay }
+            if let threads { stored.config.concurrency = threads }
+            try store.saveConfig(stored.config)
+        }
         print("Продолжаю: \(stored.pages.count) страниц уже обойдено, в очереди \(stored.queue.filter { !Set(stored.pages.map(\.id)).contains($0.id) }.count)")
         await runCrawler(Crawler(config: stored.config, store: store, restored: stored))
         try report(file, csvDir: csv)

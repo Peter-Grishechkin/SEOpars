@@ -292,7 +292,7 @@ struct LinksPane: View {
     func table(_ rows: [LinkRow]) -> some View {
         Table(rows, selection: $selected, sortOrder: $sortOrder) {
             TableColumn(incoming ? "Откуда" : "Куда", value: incoming ? \LinkRow.source : \LinkRow.target) { l in
-                Text(incoming ? l.source : l.target).help(incoming ? l.source : l.target)
+                URLCell(url: incoming ? l.source : l.target, origin: session.displayOrigin)
             }.width(min: 200, ideal: 360)
             TableColumn("Анкор", value: \LinkRow.anchor) { Text($0.anchor).help($0.anchor) }.width(min: 100, ideal: 200)
             TableColumn("Тип", value: \LinkRow.kind) { Text($0.kind) }.width(min: 60, ideal: 90)

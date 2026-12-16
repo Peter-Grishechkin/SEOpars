@@ -44,10 +44,12 @@ import Testing
         (["--version"], "Неизвестная команда: --version"),
         (["crawl", "-example.com"], "Неизвестный ключ: -example.com"),
         (["crawl", "https://example.com/", "--foo"], "Неизвестный ключ: --foo"),
-        (["crawl", "https://example.com/", "--max"], "У ключа --max нет значения"),
-        (["crawl", "https://example.com/", "--max", "--threads", "4"], "У ключа --max нет значения"),
+        (["crawl", "https://example.com/", "--depth"], "У ключа --depth нет значения"),
+        (["crawl", "https://example.com/", "--depth", "--threads", "4"], "У ключа --depth нет значения"),
         (["crawl", "https://example.com/", "https://example.org/"], "Лишний аргумент: https://example.org/"),
-        (["crawl", "--max", "10"], "Не указан адрес"),
+        (["crawl", "--depth", "10"], "Не указан адрес"),
+        // Лимита страниц нет с P-2.
+        (["crawl", "https://example.com/", "--max", "10"], "Неизвестный ключ: --max"),
         // «-amp» – значение --exclude, а не ключ: ошибка про следующий --foo.
         (["crawl", "https://example.com/", "--exclude", "-amp", "--foo"], "Неизвестный ключ: --foo"),
         (["resume", "-x"], "Неизвестный ключ: -x"),

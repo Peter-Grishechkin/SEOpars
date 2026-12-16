@@ -126,6 +126,17 @@ public actor Crawler {
     private var pauseRequested = false
     private var stopRequested = false
 
+    // Ответы 429 (P-4, решение Петра 2026-12-16): адрес возвращается в очередь до `maxRateLimitRetries` раз,
+    // все потоки ждут `Retry-After` (без заголовка – `defaultRateLimitPause`); «массово» – больше 10 % из
+    // последних 100 ответов, тогда в журнал один раз пишется совет снизить скорость.
+    static let maxRateLimitRetries = 3
+    static let defaultRateLimitPause: Duration = .seconds(5)
+    /// Больше не ждём, даже если сайт просит: иначе «Пауза» и «Стоп» ждали бы вместе с потоком.
+    static let maxRateLimitPause: Duration = .seconds(60)
+    private var rateLimitRetries: [Int32: Int] = [:]
+    private var recentRateLimited: [Bool] = []
+    private var rateLimitAdvised = false
+
     public init(config: CrawlConfig, store: CrawlStore?, restored: StoredCrawl? = nil, protocolClasses: [AnyClass]? = nil) {
         self.config = config
         self.store = store
@@ -227,7 +238,6 @@ public actor Crawler {
             setState(.paused)
         } else {
             if stopRequested { pendingBatch.messages.append("Обход остановлен вручную") }
-            else if done.count >= config.maxPages && hasPendingWork { pendingBatch.messages.append("Достигнут лимит в \(config.maxPages) URL") }
             setState(.finished)
         }
         runTask = nil
@@ -296,12 +306,19 @@ public actor Crawler {
         }
     }
 
+    /// Пределы чтения sitemap (P-427). По протоколу в индексе до 50 000 файлов по 50 000 адресов; тысячи файлов
+    /// и миллиона адресов хватает с запасом на цель в 500 тысяч страниц, а бесконечный индекс не зациклит обход.
+    static let maxSitemapFiles = 1_000
+    static let maxSitemapURLs = 1_000_000
+    /// Предел распакованного .gz: по протоколу файл sitemap – до 50 МБ без сжатия, берём с запасом.
+    static let maxSitemapBytes = 200 * 1024 * 1024
+
     private func loadSitemaps(_ initial: [String]) async {
         var queue = initial
         var visited = Set<String>()
         var files = 0
         var found = 0
-        while !queue.isEmpty, files < 100, found < 50_000 {
+        while !queue.isEmpty, files < Self.maxSitemapFiles, found < Self.maxSitemapURLs {
             let sm = queue.removeFirst()
             guard !visited.contains(sm), let url = URL(string: sm) else { continue }
             visited.insert(sm)
@@ -311,11 +328,15 @@ public actor Crawler {
                 pendingBatch.messages.append("sitemap \(URLNormalizer.display(sm)): \(res.error ?? "код \(res.statusCode)")")
                 continue
             }
-            if res.body.starts(with: [0x1F, 0x8B]) {
-                pendingBatch.messages.append("sitemap \(URLNormalizer.display(sm)): сжатые .gz пока не поддерживаются")
-                continue
+            var body = res.body
+            if Gzip.isGzip(body) {
+                guard let plain = Gzip.decompress(body, limit: Self.maxSitemapBytes) else {
+                    pendingBatch.messages.append("sitemap \(URLNormalizer.display(sm)): не удалось распаковать .gz (повреждён, обрезан или больше \(Self.maxSitemapBytes / 1_048_576) МБ)")
+                    continue
+                }
+                body = plain
             }
-            let parsed = SitemapParser.parse(res.body)
+            let parsed = SitemapParser.parse(body)
             queue += parsed.sitemaps
             var inThisFile = Set<Int32>()
             for u in parsed.urls {
@@ -335,6 +356,9 @@ public actor Crawler {
             }
         }
         pendingBatch.messages.append("sitemap: \(found) URL из \(files) файл(ов)")
+        if queue.contains(where: { !visited.contains($0) }) {
+            pendingBatch.messages.append("sitemap прочитан не весь: предел – \(Self.maxSitemapFiles) файлов или \(Self.maxSitemapURLs) URL")
+        }
     }
 
     private func fetchFollowingRedirects(_ url: URL, maxHops: Int) async -> FetchResult {
@@ -428,7 +452,6 @@ public actor Crawler {
 
     private func nextJob() -> Next {
         if pauseRequested { return .done }
-        if done.count + inFlight.count >= config.maxPages { return inFlight.isEmpty ? .done : .wait }
         while let item = queueMain.popFirst() ?? queueSecondary.popFirst() {
             if done.contains(item.id) || inFlight.contains(item.id) { continue }
             inFlight.insert(item.id)
@@ -479,8 +502,49 @@ public actor Crawler {
             let c = ct.lowercased()
             return c.isEmpty || c.contains("html") || c.hasPrefix("text/plain")
         }
+        if await retryRateLimited(job, res) { return }
         let (record, links, html) = Self.buildRecord(job: job, url: url, res: res, zoneRules: config.zoneRules)
         await complete(job, record, links, html)
+    }
+
+    /// Учитывает ответ в доле 429 и, если это 429, придерживает все потоки и возвращает адрес в конец очереди.
+    /// false – ответ обычный или повторы кончились: адрес записывается как есть.
+    private func retryRateLimited(_ job: Job, _ res: FetchResult) -> Bool {
+        let limited = res.error == nil && res.statusCode == 429
+        recentRateLimited.append(limited)
+        if recentRateLimited.count > 100 { recentRateLimited.removeFirst() }
+        guard limited else { return false }
+
+        let pause = min(Self.retryAfter(res.headers["retry-after"]) ?? Self.defaultRateLimitPause, Self.maxRateLimitPause)
+        nextSlot = max(nextSlot, ContinuousClock.now + pause)
+        let hits = recentRateLimited.filter { $0 }.count
+        if !rateLimitAdvised, recentRateLimited.count >= 20, hits * 10 > recentRateLimited.count {
+            rateLimitAdvised = true
+            pendingBatch.messages.append("Сайт ограничивает частоту запросов: код 429 у \(hits) из последних \(recentRateLimited.count) ответов. "
+                + "Такие адреса переобходятся до \(Self.maxRateLimitRetries) раз с паузой. Чтобы обход шёл ровнее, увеличьте паузу "
+                + "(сейчас \(config.delayMs) мс) и уменьшите число потоков (сейчас \(config.concurrency)).")
+        }
+
+        let id = job.item.id
+        let tries = rateLimitRetries[id, default: 0]
+        guard tries < Self.maxRateLimitRetries else { return false }
+        rateLimitRetries[id] = tries + 1
+        // Из файла обхода адрес не убирался (это делает complete), поэтому там он остаётся в очереди и после паузы.
+        inFlight.remove(id)
+        seq += 1
+        queueSecondary.append(QueueItem(id: id, depth: job.item.depth, priority: job.item.priority, seq: seq))
+        return true
+    }
+
+    /// Заголовок Retry-After: число секунд или дата HTTP. nil – заголовка нет или он не разобран.
+    static func retryAfter(_ value: String?, now: Date = Date()) -> Duration? {
+        guard let v = value?.trimmingCharacters(in: .whitespaces), !v.isEmpty else { return nil }
+        if let s = Int(v) { return .seconds(max(0, s)) }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        guard let date = f.date(from: v) else { return nil }
+        return .milliseconds(max(0, Int(date.timeIntervalSince(now) * 1000)))
     }
 
     struct ResolvedLink: Sendable {
@@ -677,6 +741,7 @@ extension CrawlStats {
             switch p.statusCode {
             case 200..<300: status2xx += 1
             case 300..<400: status3xx += 1
+            case 429: rateLimited += 1
             case 400..<500: status4xx += 1
             case 500..<600: status5xx += 1
             default: break

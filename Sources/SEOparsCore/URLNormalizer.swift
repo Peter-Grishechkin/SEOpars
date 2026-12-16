@@ -198,6 +198,21 @@ public struct URLNormalizer: Sendable {
         return "\(scheme)://\(shownHost)\(shownTail)"
     }
 
+    /// Адрес для ячейки таблицы (P-31): у своего сайта – только путь с параметрами, чужой адрес – целиком.
+    /// `shown` и `origin` – в читаемом виде (`display`), `origin` – схема, хост и порт стартового адреса без слэша.
+    /// Свой сайт – точное совпадение схемы, хоста и порта: http и https, www и без www – разные адреса,
+    /// и в таблице это должно быть видно.
+    public static func pathDisplay(_ shown: String, origin: String) -> String {
+        guard !origin.isEmpty, shown.hasPrefix(origin) else { return shown }
+        let rest = shown.dropFirst(origin.count)
+        switch rest.first {
+        case nil: return "/"
+        case "/": return String(rest)
+        case "?": return "/" + rest
+        default: return shown
+        }
+    }
+
     private static func decodeForDisplay(_ s: String) -> String {
         guard s.contains("%") else { return s }
         // Раскрываем только то, что даёт валидный UTF-8, служебные символы оставляем закодированными.

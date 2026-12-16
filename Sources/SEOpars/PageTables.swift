@@ -60,7 +60,7 @@ enum PageFilter: String, CaseIterable, Identifiable {
         case .indexable: return r.indexable
         case .nonIndexable: return !r.indexable
         case .redirects: return (300..<400).contains(r.status)
-        case .errors: return r.status >= 400 || (r.status == 0 && r.statusText != "robots.txt")
+        case .errors: return (r.status >= 400 && r.status != 429) || (r.status == 0 && r.statusText != "robots.txt")
         case .html: return r.contentType.contains("html")
         case .deep: return r.depth > t.maxClickDepth
         case .orphans: return isContent && r.uniqueInlinks == 0
@@ -113,7 +113,7 @@ struct PagesTableView: View {
                 Spacer()
                 Text("\(rows.count) из \(session.rows.count)").foregroundStyle(.secondary).monospacedDigit()
                 Button {
-                    Export.save(CSVWriter.make(rows, columns: kind.csvColumns, delimiter: Export.delimiter), name: "\(kind.rawValue).csv")
+                    Export.save(rows, columns: kind.csvColumns, name: "\(kind.rawValue).csv")
                 } label: { Label("CSV", systemImage: "square.and.arrow.down") }
                     .help("Выгрузить таблицу с текущим фильтром и сортировкой")
             }
@@ -133,7 +133,7 @@ struct PagesTableView: View {
         case .pages:
             Table(rows, selection: $selection, sortOrder: $sortOrder, columnCustomization: $pagesColumns) {
                 Group {
-                    TableColumn("URL", value: \PageRow.url) { Text($0.url).help($0.url) }
+                    TableColumn("URL", value: \PageRow.url) { URLCell(url: $0.url, origin: session.displayOrigin) }
                         .width(min: 220, ideal: 380).customizationID("url")
                     TableColumn("Код", value: \PageRow.status) { r in StatusText(row: r) }
                         .width(min: 44, ideal: 56).customizationID("status")
@@ -169,7 +169,7 @@ struct PagesTableView: View {
         case .meta:
             Table(rows, selection: $selection, sortOrder: $sortOrder, columnCustomization: $metaColumns) {
                 Group {
-                    TableColumn("URL", value: \PageRow.url) { Text($0.url).help($0.url) }
+                    TableColumn("URL", value: \PageRow.url) { URLCell(url: $0.url, origin: session.displayOrigin) }
                         .width(min: 200, ideal: 300).customizationID("url")
                     TableColumn("Код", value: \PageRow.status) { r in StatusText(row: r) }
                         .width(min: 44, ideal: 56).customizationID("status")
@@ -186,7 +186,7 @@ struct PagesTableView: View {
                 }
                 Group {
                     TableColumn("Canonical", value: \PageRow.canonicalState) { Text($0.canonicalState) }.width(min: 60, ideal: 80).customizationID("canonicalState")
-                    TableColumn("Canonical URL", value: \PageRow.canonical) { Text($0.canonical).help($0.canonical) }
+                    TableColumn("Canonical URL", value: \PageRow.canonical) { URLCell(url: $0.canonical, origin: session.displayOrigin) }
                         .width(min: 120, ideal: 220).customizationID("canonical")
                     TableColumn("Meta robots", value: \PageRow.metaRobots) { Text($0.metaRobots) }.width(min: 80, ideal: 120).customizationID("robots")
                     TableColumn("Индексируемость", value: \PageRow.indexability) { r in
@@ -197,7 +197,7 @@ struct PagesTableView: View {
         case .headings:
             Table(rows, selection: $selection, sortOrder: $sortOrder, columnCustomization: $headingsColumns) {
                 Group {
-                    TableColumn("URL", value: \PageRow.url) { Text($0.url).help($0.url) }
+                    TableColumn("URL", value: \PageRow.url) { URLCell(url: $0.url, origin: session.displayOrigin) }
                         .width(min: 200, ideal: 320).customizationID("url")
                     TableColumn("H1", value: \PageRow.h1) { r in
                         Text(r.h1.isEmpty ? (r.h1Count > 0 ? "(пусто)" : "") : r.h1).help(r.h1)
@@ -222,6 +222,20 @@ struct PagesTableView: View {
     }
 }
 
+/// Адрес в ячейке таблицы (P-31): свой сайт – путём, чужой – целиком, длинный обрезается посередине,
+/// чтобы был виден хвост пути. Полный адрес – в подсказке; сортировка, поиск и CSV идут по полному.
+struct URLCell: View {
+    let url: String
+    let origin: String
+
+    var body: some View {
+        Text(URLNormalizer.pathDisplay(url, origin: origin))
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .help(url)
+    }
+}
+
 struct StatusText: View {
     let row: PageRow
     var body: some View {
@@ -242,7 +256,7 @@ enum StatusColor {
     static func of(_ status: Int, failed: Bool = false) -> Color {
         switch status {
         case 200..<300: .green
-        case 300..<400: .orange
+        case 300..<400, 429: .orange  // 429 – не проверено, а не ошибка (P-4)
         case 400...: .red
         default: failed ? .red : .primary
         }

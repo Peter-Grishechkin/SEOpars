@@ -135,7 +135,7 @@ struct NewCrawlView: View {
     }
 
     func summary(_ c: CrawlConfig) -> String {
-        var parts = [c.scope.title.lowercased(), "до \(c.maxPages) URL", "потоков: \(c.concurrency)", "пауза \(c.delayMs) мс", "робот: \(c.userAgentPreset.title)"]
+        var parts = [c.scope.title.lowercased(), "потоков: \(c.concurrency)", "пауза \(c.delayMs) мс", "робот: \(c.userAgentPreset.title)"]
         if c.maxDepth > 0 { parts.append("глубина до \(c.maxDepth)") }
         parts.append(c.respectRobots ? "robots.txt учитывается" : "robots.txt игнорируется")
         if c.useSitemap { parts.append("sitemap загружается") }
@@ -324,6 +324,7 @@ struct StatsBar: View {
             stat("2xx", s.status2xx, .green)
             stat("3xx", s.status3xx, .orange)
             stat("4xx", s.status4xx, .red)
+            if s.rateLimited > 0 { stat("429", s.rateLimited, .orange) }
             stat("5xx", s.status5xx, .red)
             stat("Ошибки", s.errors, .red)
             stat("robots", s.blocked)

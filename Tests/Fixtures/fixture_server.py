@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Тестовый сайт для SEOpars: редиректы, 404/500, robots.txt, sitemap из двух файлов, кириллица,
 windows-1251, utm, дубли по слэшу и регистру, сирота, глубокие страницы, петля, meta refresh,
+большой sitemap (/sitemap-big.xml: 200 000 адресов в четырёх файлах, один из них .gz), ответы 429,
 HTML с неверным Content-Type, ошибки разметки head и body, содержимое, которое рисует JavaScript.
 Запуск: python3 -I fixture_server.py [порт] [страниц в /gen/, по умолчанию 5000]"""
-import sys, time
+import gzip, sys, threading, time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import quote, unquote, urlsplit
 
@@ -57,6 +58,7 @@ ROUTES = {
         <a href="/head-img">Картинка в head</a> <a href="/head-noscript">Счётчик в head</a>
         <a href="/two-bodies">Два body</a> <a href="/no-head-body">Без head и body</a>
         <a href="/js-catalog">Каталог на JavaScript</a> <a href="/js-shell">Приложение на JavaScript</a>
+        <a href="/rate-limited">Всегда 429</a> <a href="/rate-limited-once">429 только в первый раз</a>
         """), "text/html; charset=utf-8"),
     "/about/": (200, page("О компании — тестовый сайт SEOpars для парсера", "О компании", LOREM), "text/html; charset=utf-8"),
     "/about": (200, page("О компании — тестовый сайт SEOpars для парсера", "О компании", LOREM), "text/html; charset=utf-8"),
@@ -187,6 +189,24 @@ SITEMAP_PAGES = f"""<?xml version="1.0" encoding="UTF-8"?>
 <url><loc>{BASE}/orphan</loc></url><url><loc>{BASE}/noindex-page</loc></url>
 <url><loc>{BASE}/%D0%BA%D0%B0%D1%82%D0%B0%D0%BB%D0%BE%D0%B3/</loc></url></urlset>"""
 
+# P-427: большой sitemap – 200 000 адресов /gen/N в четырёх файлах по 50 000, четвёртый сжат gzip.
+# В robots.txt его нет, чтобы обычный обход фикстуры не менялся: адрес /sitemap-big.xml задаётся
+# в настройках обхода или ключом seopars-cli --sitemap.
+BIG_FILES, BIG_PER_FILE = 4, 50000
+BIG_INDEX = '<?xml version="1.0" encoding="UTF-8"?>\n<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' + "".join(
+    f"<sitemap><loc>{BASE}/sitemap-big-{i}.xml{'.gz' if i == BIG_FILES else ''}</loc></sitemap>" for i in range(1, BIG_FILES + 1)) + "</sitemapindex>"
+
+def big_sitemap(path):
+    """Файл большого sitemap по адресу /sitemap-big-<номер>.xml[.gz] или None."""
+    name = path[len("/sitemap-big-"):]
+    gz = name.endswith(".xml.gz")
+    num = name[:-len(".xml.gz" if gz else ".xml")]
+    if not num.isdigit() or not 1 <= int(num) <= BIG_FILES or gz != (int(num) == BIG_FILES): return None
+    first = (int(num) - 1) * BIG_PER_FILE
+    xml = ('<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+           + "".join(f"<url><loc>{BASE}/gen/{n}</loc></url>" for n in range(first, first + BIG_PER_FILE)) + "</urlset>").encode("utf-8")
+    return (gzip.compress(xml), "application/gzip") if gz else (xml, "application/xml")
+
 WIN1251 = """<html><head><meta http-equiv="Content-Type" content="text/html; charset=windows-1251">
 <title>Страница в кодировке windows-1251 тестового сайта</title>
 <meta name="description" content="Проверка: кириллица в windows-1251 должна читаться без кракозябр в парсере SEOpars.">
@@ -206,6 +226,8 @@ def gen_page(path):
 <body><header><a href="/gen/0">Главная</a></header><nav>{nav}</nav><main><h1>Страница {n}</h1><h2>Подраздел</h2>
 <p>{" ".join(["текст"] * 150)} {n}</p>{kids}</main>
 <footer><a href="/gen/1">Доставка</a> <a href="/gen/2">Контакты</a> <a href="https://external.example.org/">Партнёр</a></footer></body></html>"""
+
+RATE_LOCK, RATE_SEEN = threading.Lock(), set()
 
 class H(BaseHTTPRequestHandler):
     # № 11: по HTTP/1.0 каждый ответ закрывал соединение, и на /gen/ за 30 с (TIME_WAIT в macOS)
@@ -227,6 +249,19 @@ class H(BaseHTTPRequestHandler):
         if path == "/sitemap.xml": return self.send(200, SITEMAP_INDEX, "application/xml")
         if path == "/sitemap-pages.xml": return self.send(200, SITEMAP_PAGES, "application/xml")
         if path == "/sitemap-extra.xml": return self.send(200, SITEMAP_EXTRA, "application/xml")
+        if path == "/sitemap-big.xml": return self.send(200, BIG_INDEX, "application/xml")
+        if path.startswith("/sitemap-big-"):
+            big = big_sitemap(path)
+            if big: return self.send(200, big[0], big[1])
+        # P-4: /rate-limited всегда отвечает 429 (Retry-After: 1 – три повтора добавляют к обходу 3 с),
+        # /rate-limited-once – 429 на первый запрос, дальше 200: адрес должен обойтись со второй попытки.
+        if path == "/rate-limited": return self.send(429, "<h1>429</h1>", "text/html", {"Retry-After": "1"})
+        if path == "/rate-limited-once":
+            with RATE_LOCK:
+                first = path not in RATE_SEEN
+                RATE_SEEN.add(path)
+            if first: return self.send(429, "<h1>429</h1>", "text/html", {"Retry-After": "0"})
+            return self.send(200, with_canonical(path, page("Страница после ответа 429 на тестовом сайте SEOpars", "После 429", LOREM)), "text/html; charset=utf-8")
         if path.startswith("/gen/"):
             return self.send(200, gen_page(path), "text/html; charset=utf-8")
         if path == "/win1251": return self.send(200, with_canonical(path, WIN1251).encode("cp1251"), "text/html")

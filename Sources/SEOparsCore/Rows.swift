@@ -187,7 +187,8 @@ public struct LinkRow: Identifiable, Sendable, Hashable {
         )
     }
 
-    public var isBroken: Bool { targetStatus >= 400 || targetStatusText == "ошибка" }
+    /// 429 – цель не проверена (сайт ограничил частоту), а не битая (P-4).
+    public var isBroken: Bool { (targetStatus >= 400 && targetStatus != 429) || targetStatusText == "ошибка" }
     public var isToRedirect: Bool { (300..<400).contains(targetStatus) }
 }
 
@@ -235,25 +236,58 @@ public enum CSVDelimiter: String, CaseIterable, Sendable {
 }
 
 public enum CSVWriter {
-    /// UTF-8 с BOM, строки через CRLF — Excel и Numbers открывают кириллицу без настройки.
-    public static func make<Row>(_ rows: [Row], columns: [CSVColumn<Row>], delimiter: CSVDelimiter = .semicolon) -> Data {
-        var out = "\u{FEFF}"
-        let d = delimiter.rawValue
-        out += columns.map { escape($0.title, d) }.joined(separator: d) + "\r\n"
-        for r in rows {
-            out += columns.map { escape($0.value(r), d) }.joined(separator: d) + "\r\n"
+    /// Пишет CSV в файл порциями (P-426): строки берутся из последовательности по одной, файл целиком в памяти
+    /// не собирается. UTF-8 с BOM, строки через CRLF – Excel и Numbers открывают кириллицу без настройки.
+    public static func write<S: Sequence>(_ rows: S, columns: [CSVColumn<S.Element>], delimiter: CSVDelimiter = .semicolon, to url: URL) throws {
+        guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: url.path])
         }
-        return Data(out.utf8)
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        let chunk = 1 << 20
+        let d = delimiter.rawValue.utf8.first!
+        var buf: [UInt8] = [0xEF, 0xBB, 0xBF]
+        buf.reserveCapacity(chunk + 65_536)
+        for (i, c) in columns.enumerated() {
+            if i > 0 { buf.append(d) }
+            append(c.title, to: &buf, delimiter: d)
+        }
+        buf += [0x0D, 0x0A]
+        for r in rows {
+            for (i, c) in columns.enumerated() {
+                if i > 0 { buf.append(d) }
+                append(c.value(r), to: &buf, delimiter: d)
+            }
+            buf += [0x0D, 0x0A]
+            if buf.count >= chunk {
+                try handle.write(contentsOf: buf)
+                buf.removeAll(keepingCapacity: true)
+            }
+        }
+        try handle.write(contentsOf: buf)
     }
 
-    static func escape(_ s: String, _ d: String) -> String {
-        var v = s
-        // Защита от выполнения формул в Excel.
-        if let f = v.first, "=+@".contains(f) { v = "'" + v }
-        if v.contains(d) || v.contains("\"") || v.contains("\n") || v.contains("\r") || v.hasPrefix(" ") || v.hasSuffix(" ") {
-            return "\"" + v.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+    /// Одно поле. Работает по байтам UTF-8: разделитель, кавычка и перевод строки – ASCII.
+    static func append(_ field: String, to buf: inout [UInt8], delimiter d: UInt8) {
+        var s = field
+        s.withUTF8 { p in
+            guard let first = p.first, let last = p.last else { return }
+            // Защита от выполнения формул в Excel.
+            let formula = first == UInt8(ascii: "=") || first == UInt8(ascii: "+") || first == UInt8(ascii: "@")
+            let space = UInt8(ascii: " "), quote = UInt8(ascii: "\"")
+            let quoted = first == space || last == space || p.contains { $0 == d || $0 == quote || $0 == 0x0A || $0 == 0x0D }
+            if quoted { buf.append(quote) }
+            if formula { buf.append(UInt8(ascii: "'")) }
+            if quoted {
+                for b in p {
+                    if b == quote { buf.append(quote) }
+                    buf.append(b)
+                }
+                buf.append(quote)
+            } else {
+                buf.append(contentsOf: p)
+            }
         }
-        return v
     }
 }
 
@@ -327,19 +361,16 @@ public enum CSVColumns {
         .init("Входящие") { String($0.inlinks) },
     ]
 
-    /// Все заголовки страниц по порядку — по строке на заголовок.
-    public static func headingOutline(_ data: CrawlData) -> Data {
+    /// Все заголовки страниц по порядку – по строке на заголовок.
+    public static func writeHeadingOutline(_ data: CrawlData, delimiter: CSVDelimiter = .semicolon, to url: URL) throws {
         struct R { var url: String; var level: Int; var text: String; var order: Int }
-        var rows: [R] = []
-        for p in data.pages where p.isContentPage {
-            for (i, h) in (p.html?.headings ?? []).enumerated() {
-                rows.append(R(url: URLNormalizer.display(p.url), level: h.level, text: h.text, order: i + 1))
-            }
+        let rows = data.pages.lazy.filter(\.isContentPage).flatMap { p in
+            (p.html?.headings ?? []).enumerated().map { R(url: URLNormalizer.display(p.url), level: $0.element.level, text: $0.element.text, order: $0.offset + 1) }
         }
         let cols: [CSVColumn<R>] = [
             .init("URL") { $0.url }, .init("№") { String($0.order) },
             .init("Уровень") { "H\($0.level)" }, .init("Текст") { $0.text },
         ]
-        return CSVWriter.make(rows, columns: cols)
+        try CSVWriter.write(rows, columns: cols, delimiter: delimiter, to: url)
     }
 }

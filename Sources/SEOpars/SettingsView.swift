@@ -15,7 +15,6 @@ struct SettingsView: View {
                     Picker("Границы", selection: $config.scope) {
                         ForEach(CrawlScopeKind.allCases, id: \.self) { Text($0.title).tag($0) }
                     }
-                    Stepper("Лимит URL: \(config.maxPages)", value: $config.maxPages, in: 10...50_000, step: 500)
                     Stepper(config.maxDepth == 0 ? "Глубина: без ограничения" : "Глубина: до \(config.maxDepth)", value: $config.maxDepth, in: 0...50)
                 }
                 Section("Скорость") {
@@ -225,7 +224,6 @@ struct ThresholdsSheet: View {
                 ThresholdsSection(thresholds: $thresholds)
                 Section("Настройки этого обхода") {
                     LabeledContent("Границы", value: config.scope.title)
-                    LabeledContent("Лимит URL", value: "\(config.maxPages)")
                     LabeledContent("Глубина", value: config.maxDepth == 0 ? "без ограничения" : "\(config.maxDepth)")
                     LabeledContent("Потоков / пауза", value: "\(config.concurrency) / \(config.delayMs) мс")
                     LabeledContent("Робот", value: config.userAgentPreset.title)
@@ -267,18 +265,22 @@ struct ExportMenu: View {
         Menu {
             Button("Всё в папку (CSV)…") { Export.exportAll(session) }
             Divider()
-            Button("Страницы") { Export.save(CSVWriter.make(session.rows, columns: CSVColumns.pages, delimiter: Export.delimiter), name: "pages.csv") }
-            Button("Мета-теги") { Export.save(CSVWriter.make(session.rows, columns: CSVColumns.meta, delimiter: Export.delimiter), name: "meta.csv") }
-            Button("Заголовки (сводка)") { Export.save(CSVWriter.make(session.rows, columns: CSVColumns.headings, delimiter: Export.delimiter), name: "headings.csv") }
-            Button("Заголовки (все по порядку)") { Export.save(CSVColumns.headingOutline(session.data), name: "headings-outline.csv") }
-            Button("Ссылки") {
-                Task {
-                    let rows = await session.allLinkRows()
-                    Export.save(CSVWriter.make(rows, columns: CSVColumns.links, delimiter: Export.delimiter), name: "links.csv")
-                }
+            Button("Страницы") { Export.save(session.rows, columns: CSVColumns.pages, name: "pages.csv") }
+            Button("Мета-теги") { Export.save(session.rows, columns: CSVColumns.meta, name: "meta.csv") }
+            Button("Заголовки (сводка)") { Export.save(session.rows, columns: CSVColumns.headings, name: "headings.csv") }
+            Button("Заголовки (все по порядку)") {
+                let (data, d) = (session.data, Export.delimiter)
+                Export.save(name: "headings-outline.csv") { try CSVColumns.writeHeadingOutline(data, delimiter: d, to: $0) }
             }
-            Button("Редиректы") { Export.save(CSVWriter.make(session.redirectRows, columns: CSVColumns.redirects, delimiter: Export.delimiter), name: "redirects.csv") }
-            Button("Проблемы") { Export.save(Export.issuesCSV(session), name: "issues.csv") }
+            Button("Ссылки") {
+                let (data, display, d) = (session.data, session.displayURLs(), Export.delimiter)
+                Export.save(name: "links.csv") { try Export.writeLinks(data, display: display, delimiter: d, to: $0) }
+            }
+            Button("Редиректы") { Export.save(session.redirectRows, columns: CSVColumns.redirects, name: "redirects.csv") }
+            Button("Проблемы") {
+                let (lines, d) = (Export.issueLines(session), Export.delimiter)
+                Export.save(name: "issues.csv") { try CSVWriter.write(lines, columns: Export.issueColumns, delimiter: d, to: $0) }
+            }
             Divider()
             Picker("Разделитель", selection: $delimiter) {
                 ForEach(CSVDelimiter.allCases, id: \.rawValue) { Text($0.title).tag($0.rawValue) }
@@ -296,13 +298,26 @@ enum Export {
         CSVDelimiter(rawValue: UserDefaults.standard.string(forKey: "csvDelimiter") ?? ";") ?? .semicolon
     }
 
-    static func save(_ data: Data, name: String) {
+    /// Спрашивает, куда сохранить, и пишет файл в фоне: большая выгрузка не подвешивает окно (P-426).
+    static func save(name: String, _ write: @escaping @Sendable (URL) throws -> Void) {
         let panel = NSSavePanel()
         panel.nameFieldStringValue = datedName(name)
         panel.allowedContentTypes = [.commaSeparatedText]
-        if panel.runModal() == .OK, let url = panel.url {
-            do { try data.write(to: url) } catch { NSAlert(error: error).runModal() }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task {
+            do { try await Task.detached(priority: .userInitiated) { try write(url) }.value } catch { NSAlert(error: error).runModal() }
         }
+    }
+
+    static func save<Row: Sendable>(_ rows: [Row], columns: [CSVColumn<Row>], name: String) {
+        let d = delimiter
+        save(name: name) { try CSVWriter.write(rows, columns: columns, delimiter: d, to: $0) }
+    }
+
+    /// Все ссылки обхода: строка строится перед записью, а не копится в памяти.
+    nonisolated static func writeLinks(_ data: CrawlData, display: [String], delimiter: CSVDelimiter, to url: URL) throws {
+        try CSVWriter.write(data.links.indices.lazy.map { LinkRow.make($0, data.links[$0], data, display: display) },
+                            columns: CSVColumns.links, delimiter: delimiter, to: url)
     }
 
     static func datedName(_ name: String) -> String {
@@ -313,16 +328,18 @@ enum Export {
         return "\(base)-\(f.string(from: Date())).\(ext)"
     }
 
-    static func issuesCSV(_ session: CrawlSession) -> Data {
-        struct Line { var issue: String; var severity: String; var url: String }
+    struct IssueLine: Sendable { var issue: String; var severity: String; var url: String }
+    nonisolated static let issueColumns: [CSVColumn<IssueLine>] = [.init("Проблема") { $0.issue }, .init("Важность") { $0.severity }, .init("URL") { $0.url }]
+
+    static func issueLines(_ session: CrawlSession) -> [IssueLine] {
         let t = session.data.config.thresholds
-        var lines: [Line] = []
+        var lines: [IssueLine] = []
         for id in IssueID.allCases {
             for pid in session.analysis.issues[id] ?? [] {
-                lines.append(Line(issue: id.title(t), severity: id.severity.title, url: session.displayURL(pid)))
+                lines.append(IssueLine(issue: id.title(t), severity: id.severity.title, url: session.displayURL(pid)))
             }
         }
-        return CSVWriter.make(lines, columns: [.init("Проблема") { $0.issue }, .init("Важность") { $0.severity }, .init("URL") { $0.url }], delimiter: delimiter)
+        return lines
     }
 
     static func exportAll(_ session: CrawlSession) {
@@ -335,17 +352,19 @@ enum Export {
         let host = CrawlScope.host(of: session.data.url(session.data.startId ?? 0)).map { Punycode.decodeHost($0) } ?? "crawl"
         let folder = dir.appendingPathComponent(datedName("\(host).csv").replacingOccurrences(of: ".csv", with: ""), isDirectory: true)
         let d = delimiter
+        let (rows, redirects, data, display, issues) = (session.rows, session.redirectRows, session.data, session.displayURLs(), issueLines(session))
         Task {
-            let links = await session.allLinkRows()
             do {
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                try CSVWriter.make(session.rows, columns: CSVColumns.pages, delimiter: d).write(to: folder.appendingPathComponent("pages.csv"))
-                try CSVWriter.make(session.rows, columns: CSVColumns.meta, delimiter: d).write(to: folder.appendingPathComponent("meta.csv"))
-                try CSVWriter.make(session.rows, columns: CSVColumns.headings, delimiter: d).write(to: folder.appendingPathComponent("headings.csv"))
-                try CSVColumns.headingOutline(session.data).write(to: folder.appendingPathComponent("headings-outline.csv"))
-                try CSVWriter.make(links, columns: CSVColumns.links, delimiter: d).write(to: folder.appendingPathComponent("links.csv"))
-                try CSVWriter.make(session.redirectRows, columns: CSVColumns.redirects, delimiter: d).write(to: folder.appendingPathComponent("redirects.csv"))
-                try issuesCSV(session).write(to: folder.appendingPathComponent("issues.csv"))
+                try await Task.detached(priority: .userInitiated) {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    try CSVWriter.write(rows, columns: CSVColumns.pages, delimiter: d, to: folder.appendingPathComponent("pages.csv"))
+                    try CSVWriter.write(rows, columns: CSVColumns.meta, delimiter: d, to: folder.appendingPathComponent("meta.csv"))
+                    try CSVWriter.write(rows, columns: CSVColumns.headings, delimiter: d, to: folder.appendingPathComponent("headings.csv"))
+                    try CSVColumns.writeHeadingOutline(data, delimiter: d, to: folder.appendingPathComponent("headings-outline.csv"))
+                    try writeLinks(data, display: display, delimiter: d, to: folder.appendingPathComponent("links.csv"))
+                    try CSVWriter.write(redirects, columns: CSVColumns.redirects, delimiter: d, to: folder.appendingPathComponent("redirects.csv"))
+                    try CSVWriter.write(issues, columns: issueColumns, delimiter: d, to: folder.appendingPathComponent("issues.csv"))
+                }.value
                 NSWorkspace.shared.activateFileViewerSelecting([folder])
             } catch {
                 NSAlert(error: error).runModal()

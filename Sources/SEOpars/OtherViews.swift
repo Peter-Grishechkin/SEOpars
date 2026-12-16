@@ -91,7 +91,7 @@ struct LinksView: View {
                 Text("\(matched) из \(all.count)").foregroundStyle(.secondary).monospacedDigit()
                 Button {
                     let full = Self.filtered(all, filter: filter, search: search, sort: sortOrder)
-                    Export.save(CSVWriter.make(full, columns: CSVColumns.links, delimiter: Export.delimiter), name: "links.csv")
+                    Export.save(full, columns: CSVColumns.links, name: "links.csv")
                 } label: { Label("CSV", systemImage: "square.and.arrow.down") }
                     .help("Выгрузить все ссылки под текущий фильтр, без ограничения в \(Self.displayLimit) строк")
             }
@@ -112,9 +112,9 @@ struct LinksView: View {
                     .padding(.bottom, 6)
             }
             Table(rows, selection: $selectedLink, sortOrder: $sortOrder, columnCustomization: $columns) {
-                TableColumn("Источник", value: \LinkRow.source) { Text($0.source).help($0.source) }
+                TableColumn("Источник", value: \LinkRow.source) { URLCell(url: $0.source, origin: session.displayOrigin) }
                     .width(min: 160, ideal: 280).customizationID("source")
-                TableColumn("Цель", value: \LinkRow.target) { Text($0.target).help($0.target) }
+                TableColumn("Цель", value: \LinkRow.target) { URLCell(url: $0.target, origin: session.displayOrigin) }
                     .width(min: 160, ideal: 280).customizationID("target")
                 TableColumn("Анкор", value: \LinkRow.anchor) { Text($0.anchor).help($0.anchor) }
                     .width(min: 100, ideal: 200).customizationID("anchor")
@@ -188,16 +188,16 @@ struct RedirectsView: View {
                 Text("Внутренние адреса с ответом 3xx и куда они в итоге ведут.").foregroundStyle(.secondary)
                 Spacer()
                 Button {
-                    Export.save(CSVWriter.make(rows, columns: CSVColumns.redirects, delimiter: Export.delimiter), name: "redirects.csv")
+                    Export.save(rows, columns: CSVColumns.redirects, name: "redirects.csv")
                 } label: { Label("CSV", systemImage: "square.and.arrow.down") }
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
             Table(rows, selection: $selection, sortOrder: $sortOrder) {
-                TableColumn("URL", value: \RedirectRow.url) { Text($0.url).help($0.url) }.width(min: 180, ideal: 300)
+                TableColumn("URL", value: \RedirectRow.url) { URLCell(url: $0.url, origin: session.displayOrigin) }.width(min: 180, ideal: 300)
                 TableColumn("Код", value: \RedirectRow.status) { Text("\($0.status)").monospacedDigit().foregroundStyle(.orange) }.width(min: 40, ideal: 50)
-                TableColumn("Куда", value: \RedirectRow.target) { Text($0.target).help($0.target) }.width(min: 160, ideal: 260)
-                TableColumn("Конечный URL", value: \RedirectRow.finalURL) { Text($0.finalURL).help($0.finalURL) }.width(min: 160, ideal: 260)
+                TableColumn("Куда", value: \RedirectRow.target) { URLCell(url: $0.target, origin: session.displayOrigin) }.width(min: 160, ideal: 260)
+                TableColumn("Конечный URL", value: \RedirectRow.finalURL) { URLCell(url: $0.finalURL, origin: session.displayOrigin) }.width(min: 160, ideal: 260)
                 TableColumn("Код конечного", value: \RedirectRow.finalStatus) { r in
                     Text(r.finalStatus == 0 ? "—" : "\(r.finalStatus)").monospacedDigit()
                         .foregroundStyle(r.finalStatus == 200 ? Color.green : Color.red)
@@ -282,7 +282,7 @@ struct IssueDetail: View {
                             .init("Глубина") { $0.depthText },
                             .init("Как исправить") { _ in fix },
                         ]
-                        Export.save(CSVWriter.make(rows, columns: cols, delimiter: Export.delimiter), name: "issue-\(issue.rawValue).csv")
+                        Export.save(rows, columns: cols, name: "issue-\(issue.rawValue).csv")
                     } label: { Label("CSV", systemImage: "square.and.arrow.down") }
                 }
                 let help = IssueHelp.text(issue)
@@ -292,7 +292,7 @@ struct IssueDetail: View {
                 (Text("Как исправить: ").bold() + Text(issue.howToFix(session.data.config.thresholds)))
                     .font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 Table(rows, selection: $selection, sortOrder: $sortOrder) {
-                    TableColumn("URL", value: \PageRow.url) { Text($0.url).help($0.url) }.width(min: 200, ideal: 340)
+                    TableColumn("URL", value: \PageRow.url) { URLCell(url: $0.url, origin: session.displayOrigin) }.width(min: 200, ideal: 340)
                     TableColumn("Код", value: \PageRow.status) { r in StatusText(row: r) }.width(min: 40, ideal: 50)
                     TableColumn(detailTitle(issue)) { r in Text(detailValue(issue, r)).help(detailValue(issue, r)) }.width(min: 160, ideal: 320)
                     TableColumn("Уник. вход.", value: \PageRow.uniqueInlinks) { Text("\($0.uniqueInlinks)").monospacedDigit() }.width(min: 50, ideal: 70)
@@ -490,6 +490,7 @@ struct OverviewView: View {
                     Tile(title: "Индексируются", value: "\(indexable)")
                     Tile(title: "Редиректы 3xx", value: "\(s.status3xx)", color: .orange)
                     Tile(title: "Ошибки 4xx", value: "\(s.status4xx)", color: .red)
+                    if s.rateLimited > 0 { Tile(title: "Не проверено (429)", value: "\(s.rateLimited)", color: .orange) }
                     Tile(title: "Ошибки 5xx", value: "\(s.status5xx)", color: .red)
                     Tile(title: "Нет соединения", value: "\(s.errors)", color: .red)
                     Tile(title: "Закрыто robots.txt", value: "\(s.blocked)")

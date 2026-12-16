@@ -76,6 +76,8 @@ public enum Indexability: Sendable, Equatable, Hashable {
     case failed
     case redirect(Int)
     case status(Int)
+    /// Ответ 429 после всех повторов: что на странице, неизвестно (P-4).
+    case notChecked
     case noindex
     case canonicalized
 
@@ -88,6 +90,7 @@ public enum Indexability: Sendable, Equatable, Hashable {
         case .failed: "Ошибка загрузки"
         case .redirect(let c): "Редирект \(c)"
         case .status(let c): "Код \(c)"
+        case .notChecked: "Не проверен (429)"
         case .noindex: "noindex"
         case .canonicalized: "Canonical на другой URL"
         }
@@ -131,7 +134,7 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
     case descriptionMissing, descriptionDuplicate, descriptionTooShort, descriptionTooLong, descriptionMultiple
     case h1Missing, h1Multiple, h1Empty, h1Duplicate, h1EqualsTitle, h1TooLong
     case headingSkippedLevel, headingEmpty, headingBeforeH1, h2Missing, h2TooLong, h2Duplicate
-    case client4xx, server5xx, connectionError, redirect3xx, redirectChain, redirectLoop, slowResponse
+    case client4xx, rateLimited429, server5xx, connectionError, redirect3xx, redirectChain, redirectLoop, slowResponse
     case metaRefresh, nonHTMLContentType
     case noindex, canonicalOther, canonicalToNon200, nonIndexableInSitemap, blockedByRobots, urlVariantDuplicate
     case canonicalMissing, canonicalMultipleSame, canonicalMultipleDifferent, canonicalRelative
@@ -148,7 +151,7 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
         case .descriptionMissing, .descriptionDuplicate, .descriptionTooShort, .descriptionTooLong, .descriptionMultiple: .description
         case .h1Missing, .h1Multiple, .h1Empty, .h1Duplicate, .h1EqualsTitle, .h1TooLong: .h1
         case .headingSkippedLevel, .headingEmpty, .headingBeforeH1, .h2Missing, .h2TooLong, .h2Duplicate: .headings
-        case .client4xx, .server5xx, .connectionError, .redirect3xx, .redirectChain, .redirectLoop, .slowResponse,
+        case .client4xx, .rateLimited429, .server5xx, .connectionError, .redirect3xx, .redirectChain, .redirectLoop, .slowResponse,
              .metaRefresh, .nonHTMLContentType: .responses
         case .noindex, .canonicalOther, .canonicalToNon200, .nonIndexableInSitemap, .blockedByRobots, .urlVariantDuplicate,
              .canonicalMissing, .canonicalMultipleSame, .canonicalMultipleDifferent, .canonicalRelative,
@@ -172,7 +175,7 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
              .nonIndexableInSitemap, .linksToRedirects, .orphanPages, .urlVariantDuplicate, .headingEmpty, .slowResponse,
              .imagesWithoutAlt, .canonicalMultipleSame, .nofollowInlinksOnly, .nonIndexableInlinksOnly,
              .hreflangNoReturn, .hreflangNoSelf, .hreflangNoXDefault, .hreflangTargetNon200, .hreflangInvalidCode,
-             .metaRefresh, .nonHTMLContentType, .headBodyMultiple, .headBodyMissing, .jsRenderedContent:
+             .metaRefresh, .nonHTMLContentType, .headBodyMultiple, .headBodyMissing, .jsRenderedContent, .rateLimited429:
             .warning
         case .descriptionTooShort, .descriptionTooLong, .h1EqualsTitle, .headingSkippedLevel, .headingBeforeH1,
              .redirect3xx, .canonicalOther, .blockedByRobots, .internalNofollow, .deepPages, .fewInlinks,
@@ -207,6 +210,7 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
         case .h2TooLong: "H2 длиннее \(t.h2Max) символов"
         case .h2Duplicate: "Первый H2 повторяется на разных страницах"
         case .client4xx: "Код 4xx"
+        case .rateLimited429: "Код 429: сайт ограничил частоту запросов, страница не проверена"
         case .server5xx: "Код 5xx"
         case .connectionError: "Ошибка соединения"
         case .redirect3xx: "Редирект 3xx"
@@ -304,6 +308,8 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
             return "Одинаковый первый H2 — обычно заголовок шаблонного блока («Похожие товары», «Отзывы»). Поставьте выше него H2 по теме страницы или разметьте заголовок блока без H2."
         case .client4xx:
             return "Если страница нужна — верните её. Если удалена навсегда — поставьте редирект 301 на близкую по смыслу страницу или оставьте 404 и уберите ссылки на неё (вкладка «Входящие» инспектора)."
+        case .rateLimited429:
+            return "Это не ошибка страницы: сайт не ответил обходчику, потому что запросы шли слишком часто. Обойдите сайт заново с большей паузой и меньшим числом потоков, тогда адрес будет проверен."
         case .server5xx:
             return "Причину ищите в логах сервера или CMS. Если ошибка то появляется, то нет, перепроверьте адрес позже и уменьшите число потоков обхода."
         case .connectionError:
@@ -539,7 +545,7 @@ public enum CrawlAnalyzer {
                 if !l.rel.contains(.nofollow) { followedTargets.insert(l.target) }
             }
             if let target = data.page(l.target) {
-                if target.state == .failed || target.statusCode >= 400 { a.metrics[l.source]?.brokenOutlinks += 1 }
+                if target.state == .failed || (target.statusCode >= 400 && !target.isRateLimited) { a.metrics[l.source]?.brokenOutlinks += 1 }
                 else if target.isRedirect { a.metrics[l.source]?.redirectOutlinks += 1 }
             }
         }
@@ -621,7 +627,7 @@ public enum CrawlAnalyzer {
             case .blockedByRobots: add(.blockedByRobots)
             case .failed: add(.connectionError)
             case .fetched:
-                if (400..<500).contains(p.statusCode) { add(.client4xx) }
+                if p.isRateLimited { add(.rateLimited429) } else if (400..<500).contains(p.statusCode) { add(.client4xx) }
                 if p.statusCode >= 500 { add(.server5xx) }
                 if p.isRedirect {
                     add(.redirect3xx)
@@ -638,7 +644,7 @@ public enum CrawlAnalyzer {
             case .canonicalized: add(.canonicalOther)
             default: break
             }
-            if let ct = m.canonicalTarget, ct != p.id, let target = data.page(ct), target.state != .fetched || target.statusCode != 200 {
+            if let ct = m.canonicalTarget, ct != p.id, let target = data.page(ct), target.state != .fetched || (target.statusCode != 200 && !target.isRateLimited) {
                 add(.canonicalToNon200)
             }
             if data.sitemapIds.contains(p.id), !m.indexability.isIndexable { add(.nonIndexableInSitemap) }
@@ -705,7 +711,7 @@ public enum CrawlAnalyzer {
                     let targets = hreflangTargets[p.id] ?? []
                     if !targets.isEmpty {
                         if !targets.contains(p.id) { add(.hreflangNoSelf) }
-                        if targets.contains(where: { t in data.page(t).map { $0.state == .failed || ($0.state == .fetched && $0.statusCode != 200) } ?? false }) {
+                        if targets.contains(where: { t in data.page(t).map { $0.state == .failed || ($0.state == .fetched && $0.statusCode != 200 && !$0.isRateLimited) } ?? false }) {
                             add(.hreflangTargetNon200)
                         }
                         let noReturn = targets.contains { t in
@@ -814,6 +820,7 @@ public enum CrawlAnalyzer {
         case .fetched: break
         }
         if p.isRedirect { return .redirect(p.statusCode) }
+        if p.isRateLimited { return .notChecked }
         if p.statusCode != 200 { return .status(p.statusCode) }
         var directives: [String] = p.html?.metaRobots ?? []
         let botName: String

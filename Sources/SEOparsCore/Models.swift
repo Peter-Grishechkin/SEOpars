@@ -139,7 +139,6 @@ public struct CrawlConfig: Codable, Sendable, Equatable {
     public var scope: CrawlScopeKind = .host
     /// 0 — без ограничения.
     public var maxDepth = 0
-    public var maxPages = 5000
     public var concurrency = 3
     public var delayMs = 200
     public var timeoutSeconds = 20
@@ -175,6 +174,7 @@ public struct CrawlConfig: Codable, Sendable, Equatable {
     }
 
     // Новые поля добавляются с значениями по умолчанию, чтобы старые файлы обходов открывались.
+    // Лимита числа страниц нет с P-2: `maxPages` из старых файлов не читается, такой обход можно продолжить до конца.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = CrawlConfig.defaults
@@ -183,7 +183,6 @@ public struct CrawlConfig: Codable, Sendable, Equatable {
         listURLs = try c.decodeIfPresent([String].self, forKey: .listURLs) ?? d.listURLs
         scope = try c.decodeIfPresent(CrawlScopeKind.self, forKey: .scope) ?? d.scope
         maxDepth = try c.decodeIfPresent(Int.self, forKey: .maxDepth) ?? d.maxDepth
-        maxPages = try c.decodeIfPresent(Int.self, forKey: .maxPages) ?? d.maxPages
         concurrency = try c.decodeIfPresent(Int.self, forKey: .concurrency) ?? d.concurrency
         delayMs = try c.decodeIfPresent(Int.self, forKey: .delayMs) ?? d.delayMs
         timeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .timeoutSeconds) ?? d.timeoutSeconds
@@ -477,6 +476,8 @@ public struct PageRecord: Codable, Sendable, Identifiable, Equatable {
 
     public var isHTML: Bool { contentType.lowercased().contains("html") }
     public var isRedirect: Bool { (300..<400).contains(statusCode) }
+    /// Ответ 429: сайт ограничил частоту запросов, страница не проверена – это не ошибка 4xx (P-4).
+    public var isRateLimited: Bool { state == .fetched && statusCode == 429 }
     /// Страница с контентом: HTML и код 200.
     public var isContentPage: Bool { statusCode == 200 && html != nil }
     public var xRobotsTag: String { headers["x-robots-tag"] ?? "" }
@@ -527,6 +528,8 @@ public struct CrawlStats: Sendable, Equatable {
     public var status2xx = 0
     public var status3xx = 0
     public var status4xx = 0
+    /// Ответы 429 после всех повторов: страница не проверена, в 4xx не входит (P-4).
+    public var rateLimited = 0
     public var status5xx = 0
     public var urlsPerSecond: Double = 0
     public init() {}

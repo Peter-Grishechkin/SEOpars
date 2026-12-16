@@ -11,7 +11,7 @@ let usage = """
 seopars-bench parts <файл.seocrawl>     память по частям: адреса, страницы, ссылки
 seopars-bench pipeline <файл.seocrawl>  открытие, анализ, строки таблиц и CSV по шагам, как в приложении
 seopars-bench open <файл.seocrawl>      CrawlSession.open целиком и время до готового анализа
-seopars-bench live <адрес> [--max N] [--threads N] [--delay MS] [--dir папка]
+seopars-bench live <адрес> [--threads N] [--delay MS] [--dir папка]
                                         обход через CrawlSession, как в приложении (анализ раз в 0,5 с)
 """
 
@@ -131,10 +131,19 @@ case "pipeline":
     let linkRows = stage("LinkRow для всех ссылок") {
         data.links.enumerated().map { LinkRow.make($0.offset, $0.element, data, display: display) }
     }
-    let csvPages = stage("CSV страниц в памяти") { CSVWriter.make(rows, columns: CSVColumns.pages) }
-    let csvLinks = stage("CSV ссылок в памяти") { CSVWriter.make(linkRows, columns: CSVColumns.links) }
-    print("страниц \(data.pages.count), ссылок \(data.links.count), редиректов \(redirects.count), CSV страниц \(mb(csvPages.count)) МБ, "
-        + "CSV ссылок \(mb(csvLinks.count)) МБ")
+    // Запись потоком в файл (P-426). Ссылки – как в выгрузке: строка строится перед записью, а не берётся из linkRows.
+    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-bench-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmp) }
+    let pagesFile = tmp.appendingPathComponent("pages.csv"), linksFile = tmp.appendingPathComponent("links.csv")
+    try stage("CSV страниц в файл") { try CSVWriter.write(rows, columns: CSVColumns.pages, to: pagesFile) }
+    try stage("CSV ссылок в файл") {
+        try CSVWriter.write(data.links.indices.lazy.map { LinkRow.make($0, data.links[$0], data, display: display) },
+                            columns: CSVColumns.links, to: linksFile)
+    }
+    func size(_ u: URL) -> Int { (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0 }
+    print("страниц \(data.pages.count), ссылок \(data.links.count), редиректов \(redirects.count), CSV страниц \(mb(size(pagesFile))) МБ, "
+        + "CSV ссылок \(mb(size(linksFile))) МБ")
     print("пик: \(mb(footprint().peak)) МБ")
     withExtendedLifetime((crawler, analysis, rows, display, linkRows)) {}
 
@@ -156,14 +165,13 @@ case "live":
     var cfg = CrawlConfig()
     cfg.startURL = args[1]
     cfg.useSitemap = false
-    if let v = option("--max").flatMap(Int.init) { cfg.maxPages = v }
     if let v = option("--threads").flatMap(Int.init) { cfg.concurrency = v }
     if let v = option("--delay").flatMap(Int.init) { cfg.delayMs = v }
     let dir = URL(fileURLWithPath: option("--dir") ?? NSTemporaryDirectory(), isDirectory: true)
     let session = CrawlSession(config: cfg)
     let t0 = clock.now
     try session.start(in: dir)
-    print("файл: \(session.fileURL?.path ?? "?"), потоков \(cfg.concurrency), пауза \(cfg.delayMs) мс, лимит \(cfg.maxPages)")
+    print("файл: \(session.fileURL?.path ?? "?"), потоков \(cfg.concurrency), пауза \(cfg.delayMs) мс")
     var lastPrint = clock.now
     var lastRevision = 0
     var revisionTimes: [Duration] = []

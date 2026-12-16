@@ -225,15 +225,62 @@ import Testing
 }
 
 @Suite struct CSVTests {
-    @Test func bomQuotingAndFormulas() {
-        struct R { var a: String }
-        let data = CSVWriter.make([R(a: "один;два"), R(a: "ка\"вычки"), R(a: "=СУММ(1)")], columns: [.init("Поле") { $0.a }])
+    struct R { var a: String; var b: String }
+    static let columns: [CSVColumn<R>] = [.init("Поле; первое") { $0.a }, .init("Второе") { $0.b }]
+
+    /// Прежний CSVWriter.make (до P-426), собиравший файл одной строкой: эталон для побайтного сравнения.
+    static func legacy(_ rows: [R], _ delimiter: CSVDelimiter) -> Data {
+        func escape(_ s: String, _ d: String) -> String {
+            var v = s
+            if let f = v.first, "=+@".contains(f) { v = "'" + v }
+            if v.contains(d) || v.contains("\"") || v.contains("\n") || v.contains("\r") || v.hasPrefix(" ") || v.hasSuffix(" ") {
+                return "\"" + v.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+            }
+            return v
+        }
+        var out = "\u{FEFF}"
+        let d = delimiter.rawValue
+        out += columns.map { escape($0.title, d) }.joined(separator: d) + "\r\n"
+        for r in rows { out += columns.map { escape($0.value(r), d) }.joined(separator: d) + "\r\n" }
+        return Data(out.utf8)
+    }
+
+    static func written(_ rows: some Sequence<R>, _ delimiter: CSVDelimiter = .semicolon) throws -> Data {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-csv-\(UUID().uuidString).csv")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try CSVWriter.write(rows, columns: columns, delimiter: delimiter, to: url)
+        return try Data(contentsOf: url)
+    }
+
+    @Test func bomQuotingAndFormulas() throws {
+        let data = try Self.written([R(a: "один;два", b: "ка\"вычки"), R(a: "=СУММ(1)", b: "")])
         let s = String(decoding: data, as: UTF8.self)
         #expect(data.starts(with: [0xEF, 0xBB, 0xBF]))
         #expect(s.contains("\"один;два\""))
         #expect(s.contains("\"ка\"\"вычки\""))
         #expect(s.contains("'=СУММ(1)"))
-        #expect(s.contains("\r\n"))
+        #expect(s.hasSuffix("'=СУММ(1);\r\n"))
+    }
+
+    /// P-426: потоковая запись даёт те же байты, что прежняя сборка в памяти, с обоими разделителями,
+    /// и на объёме больше одной порции записи (1 МБ).
+    @Test(arguments: CSVDelimiter.allCases) func sameBytesAsBefore(_ delimiter: CSVDelimiter) throws {
+        let tricky = ["", "обычный текст", "a;b", "a,b", "ка\"вычки\"", "строка\nвторая", "возврат\rкаретки", " пробел в начале", "пробел в конце ",
+                      "=1+1", "+7 999", "@name", "=с;разделителем", "= \"всё\" сразу ", "-5", "'апостроф", "emoji 🙂", "https://сайт.рф/путь/?a=1&b=2"]
+        var rows = tricky.map { R(a: $0, b: String($0.reversed())) }
+        for i in 0..<40_000 { rows.append(R(a: "https://example.com/catalog/item-\(i)/", b: tricky[i % tricky.count])) }
+        let expected = Self.legacy(rows, delimiter)
+        #expect(expected.count > 2 << 20)
+        #expect(try Self.written(rows, delimiter) == expected)
+        // Ленивая последовательность – как в выгрузке ссылок.
+        #expect(try Self.written(rows.lazy.map { $0 }, delimiter) == expected)
+    }
+
+    /// Прежний код не брал в кавычки поле с «\r\n»: для String это один символ, и поиск «\n» его не находил.
+    /// Теперь такое поле в кавычках, иначе строка CSV рвётся.
+    @Test func crlfInsideFieldIsQuoted() throws {
+        let s = String(decoding: try Self.written([R(a: "раз\r\nдва", b: "x")]), as: UTF8.self)
+        #expect(s.contains("\"раз\r\nдва\";x\r\n"))
     }
 }
 
@@ -241,16 +288,30 @@ import Testing
 
 final class StubProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var routes: [String: (Int, [String: String], String)] = [:]
+    /// Тела ответов, которые не текст (сжатый sitemap): путь → байты, код 200.
+    nonisolated(unsafe) static var binary: [String: Data] = [:]
+    /// Сколько первых запросов к пути получают 429 с «Retry-After: 0» (P-4); `hits` считает запросы к таким путям.
+    nonisolated(unsafe) static var rateLimited: [String: Int] = [:]
+    nonisolated(unsafe) static var hits: [String: Int] = [:]
+    static let lock = NSLock()
 
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "stub.test" }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
         let path = request.url?.path(percentEncoded: false) ?? "/"
-        let (code, headers, body) = Self.routes[path] ?? (404, ["Content-Type": "text/html"], "<h1>404</h1>")
+        var (code, headers, body) = Self.routes[path] ?? (404, ["Content-Type": "text/html"], "<h1>404</h1>")
+        let raw = Self.binary[path]
+        if raw != nil { (code, headers) = (200, ["Content-Type": "application/gzip"]) }
+        Self.lock.lock()
+        if let limit = Self.rateLimited[path] {
+            Self.hits[path, default: 0] += 1
+            if Self.hits[path]! <= limit { (code, headers, body) = (429, ["Content-Type": "text/html", "Retry-After": "0"], "<h1>429</h1>") }
+        }
+        Self.lock.unlock()
         let resp = HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: "HTTP/1.1", headerFields: headers)!
         client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocol(self, didLoad: raw ?? Data(body.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
 
@@ -307,6 +368,136 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         #expect(reopened.data.links.count == session.data.links.count)
         #expect(reopened.rows.count == 33)
         #expect(reopened.html(for: session.data.startId ?? 0)?.contains("Главная") == true)
+    }
+
+    /// P-2: лимита страниц нет. Обход, который остановился с непустой очередью (так кончался обход на лимите
+    /// в старых версиях), продолжается в том же файле до конца; `maxPages` в старых настройках не мешает открыть файл.
+    @Test @MainActor func finishedCrawlWithQueueResumesToTheEnd() async throws {
+        let old = try JSONDecoder().decode(CrawlConfig.self, from: Data(#"{"startURL":"http://stub.test/","maxPages":10}"#.utf8))
+        #expect(old.startURL == "http://stub.test/")
+
+        Self.site()
+        var cfg = CrawlConfig()
+        cfg.startURL = "http://stub.test/"
+        cfg.delayMs = 0
+        // Сначала – только главная (режим списка): её ссылки записаны, но в очередь не попали.
+        cfg.mode = .list
+        cfg.listURLs = ["http://stub.test/"]
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-tests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let first = CrawlSession(config: cfg, protocolClasses: [StubProtocol.self])
+        try first.start(in: dir)
+        await first.waitUntilIdle()
+        #expect(first.data.pages.count == 1)
+        let file = try #require(first.fileURL)
+
+        // Делаем из файла «обход паука, остановленный с очередью»: цели ссылок главной – в очередь.
+        cfg.mode = .spider
+        let store = try CrawlStore.open(at: file)
+        try store.saveConfig(cfg)
+        var w = StoreWrite()
+        let targets = Set(first.data.links.map(\.target)).subtracting([first.data.startId ?? 0]).sorted()
+        w.queueAdd = targets.enumerated().map { QueueItem(id: $0.element, depth: 1, priority: 0, seq: 100 + $0.offset) }
+        try store.write(w)
+        try store.saveState(.finished)
+
+        let session = try CrawlSession.open(file, protocolClasses: [StubProtocol.self])
+        #expect(session.state == .finished && session.stats.queued == targets.count && session.canResume)
+        session.resume()
+        await session.waitUntilIdle()
+        #expect(session.state == .finished)
+        #expect(session.data.pages.count == 33)
+        #expect(session.stats.queued == 0 && !session.canResume)
+    }
+
+    /// P-4: адрес с 429 переобходится (до трёх раз); прошёл – обычная страница, не прошёл – «не проверен»:
+    /// не «Код 4xx» и не битая ссылка. При массовых 429 в журнале один совет снизить скорость.
+    @Test @MainActor func rateLimitedPagesAreRetriedAndNotErrors() async throws {
+        let html = ["Content-Type": "text/html; charset=utf-8"]
+        func page(_ title: String, _ links: [String]) -> String {
+            "<html><head><title>\(title)</title></head><body><h1>\(title)</h1>" + links.map { "<a href=\"\($0)\">\($0)</a>" }.joined() + "</body></html>"
+        }
+        let always = (1...5).map { "/always\($0)" }
+        var routes: [String: (Int, [String: String], String)] = [
+            "/robots.txt": (200, ["Content-Type": "text/plain"], "User-agent: *\n"),
+            "/sitemap.xml": (404, [:], ""),
+            "/": (200, html, page("Главная", ["/flaky", "/missing"] + always + (1...20).map { "/p\($0)" })),
+            "/flaky": (200, html, page("Со второй попытки", ["/"])),
+        ]
+        for i in 1...20 { routes["/p\(i)"] = (200, html, page("Страница \(i)", ["/"])) }
+        for a in always { routes[a] = (200, html, page("Недоступна", [])) }
+        StubProtocol.routes = routes
+        StubProtocol.hits = [:]
+        StubProtocol.rateLimited = Dictionary(uniqueKeysWithValues: always.map { ($0, Int.max) }).merging(["/flaky": 1]) { a, _ in a }
+        defer { StubProtocol.rateLimited = [:] }
+
+        var cfg = CrawlConfig()
+        cfg.startURL = "http://stub.test/"
+        cfg.delayMs = 0
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-tests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let session = CrawlSession(config: cfg, protocolClasses: [StubProtocol.self])
+        session.analysisInterval = .milliseconds(50)
+        try session.start(in: dir)
+        await session.waitUntilIdle()
+
+        func id(_ path: String) throws -> Int32 { try #require(session.data.pages.first { $0.url == "http://stub.test" + path }).id }
+        #expect(session.data.pages.count == 28)
+        #expect(session.page(try id("/flaky"))?.statusCode == 200)
+        #expect(StubProtocol.hits["/flaky"] == 2)
+        // Первая попытка и три повтора.
+        #expect(always.allSatisfy { StubProtocol.hits[$0] == 4 })
+        let limited = Set(try always.map(id))
+        #expect(Set(session.analysis.issues[.rateLimited429] ?? []) == limited)
+        #expect(session.analysis.issues[.client4xx] == [try id("/missing")])
+        #expect(session.stats.rateLimited == 5 && session.stats.status4xx == 1)
+        #expect(session.analysis.metrics[limited.first!]?.indexability == .notChecked)
+        // Битая ссылка у главной одна – на /missing; ссылки на адреса с 429 битыми не считаются.
+        let home = try id("/")
+        #expect(session.analysis.metrics[home]?.brokenOutlinks == 1)
+        let out = session.linkRows(session.analysis.outlinks[home] ?? [])
+        #expect(out.filter(\.isBroken).map(\.target) == ["http://stub.test/missing"])
+        #expect(session.messages.filter { $0.contains("Сайт ограничивает частоту запросов") }.count == 1)
+
+        #expect(Crawler.retryAfter("7") == .seconds(7))
+        #expect(Crawler.retryAfter(nil) == nil && Crawler.retryAfter("скоро") == nil)
+        #expect(Crawler.retryAfter("Wed, 16 Dec 2026 10:00:30 GMT", now: Date(timeIntervalSince1970: 1_797_415_200)) == .seconds(30))
+    }
+
+    /// P-427: сжатый файл sitemap из индекса читается, повреждённый – пропускается с сообщением.
+    @Test @MainActor func gzippedSitemap() async throws {
+        let xml = ["Content-Type": "application/xml"]
+        let ns = "xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\""
+        // gzip от «<urlset …><url><loc>http://stub.test/gz-1</loc></url><url><loc>http://stub.test/gz-2</loc></url></urlset>».
+        let gz = try #require(Data(base64Encoded: "H4sIAAAAAAACE32Oyw5AMBREf0XsdbAjV/+FpkHSqrhXKr7ec2NjOTPnJEPr4thKsnk3cZMOInMNxBgVj2J9O7MKSw82wxkYb4lcVamm09XkgtGvxrJ2SiwL+j0rCNdEuKlftPygeC7pA9mTBvKbAAAA"))
+        #expect(Gzip.decompress(gz, limit: 1 << 20).map { String(decoding: $0, as: UTF8.self) }?.contains("http://stub.test/gz-2") == true)
+        #expect(Gzip.decompress(gz, limit: 100) == nil)
+        #expect(Gzip.decompress(gz.prefix(60), limit: 1 << 20) == nil)
+        #expect(Gzip.decompress(gz + gz, limit: 1 << 20)?.count == 2 * 155)
+
+        StubProtocol.routes = [
+            "/robots.txt": (200, ["Content-Type": "text/plain"], "User-agent: *\nSitemap: http://stub.test/sitemap.xml\n"),
+            "/sitemap.xml": (200, xml, "<sitemapindex \(ns)><sitemap><loc>http://stub.test/a.xml</loc></sitemap><sitemap><loc>http://stub.test/b.xml.gz</loc></sitemap><sitemap><loc>http://stub.test/bad.xml.gz</loc></sitemap></sitemapindex>"),
+            "/a.xml": (200, xml, "<urlset \(ns)><url><loc>http://stub.test/</loc></url></urlset>"),
+            "/": (200, ["Content-Type": "text/html; charset=utf-8"], "<html><head><title>Главная</title></head><body></body></html>"),
+        ]
+        StubProtocol.binary = ["/b.xml.gz": gz, "/bad.xml.gz": gz.prefix(60)]
+        defer { StubProtocol.binary = [:] }
+        var cfg = CrawlConfig()
+        cfg.startURL = "http://stub.test/"
+        cfg.delayMs = 0
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-tests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let session = CrawlSession(config: cfg, protocolClasses: [StubProtocol.self])
+        session.analysisInterval = .milliseconds(50)
+        try session.start(in: dir)
+        await session.waitUntilIdle()
+
+        let inSitemap = Set(session.data.sitemapIds.map { session.data.url($0) })
+        #expect(inSitemap == ["http://stub.test/", "http://stub.test/gz-1", "http://stub.test/gz-2"])
+        #expect(session.messages.contains("sitemap: 3 URL из 4 файл(ов)"))
+        #expect(session.messages.contains { $0.contains("bad.xml.gz") && $0.contains("не удалось распаковать") })
     }
 
     /// № 104 и № 103 на настоящем обходчике: файлы sitemap по URL доходят до анализа и файла обхода,

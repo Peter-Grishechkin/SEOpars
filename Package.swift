@@ -17,7 +17,7 @@ let package = Package(
         .target(
             name: "SEOparsCore",
             dependencies: ["SwiftSoup"],
-            linkerSettings: [.linkedLibrary("sqlite3")]
+            linkerSettings: [.linkedLibrary("sqlite3"), .linkedLibrary("z")]
         ),
         .executableTarget(
             name: "SEOpars",
