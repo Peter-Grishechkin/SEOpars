@@ -8,12 +8,25 @@ swift build -c release --product seopars-cli
 BIN="$(swift build -c release --show-bin-path)"
 APP="build/SEOpars.app"
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 cp "$BIN/SEOpars" "$APP/Contents/MacOS/SEOpars"
+# Sparkle (P-634): ditto сохраняет симлинки и подпись фреймворка.
+ditto "$BIN/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
 cp "$BIN/seopars-cli" build/seopars-cli
 # Ресурсы зависимостей (если появятся)
 for b in "$BIN"/*.bundle(N); do cp -R "$b" "$APP/Contents/Resources/"; done
 VERSION="0.4.0"
+# Публичный ключ EdDSA для обновлений; закрытый – в Связке ключей, аккаунт seopars-updates (AGENTS.md, «Релизы»).
+# Пустой ключ (SEOPARS_SPARKLE_PUBLIC_KEY="") – приложение собирается без ленты обновлений и пункта «Проверить обновления…».
+SPARKLE_PUBLIC_KEY="${SEOPARS_SPARKLE_PUBLIC_KEY-hFagCBCMGMXJTHwjOJk3tK8dJKvP30jZucWXq7dGOZM=}"
+FEED_URL="${SEOPARS_FEED_URL:-https://raw.githubusercontent.com/Peter-Grishechkin/SEOpars/master/appcast.xml}"
+UPDATES=""
+if [[ -n "$SPARKLE_PUBLIC_KEY" ]]; then
+  UPDATES="  <key>SUFeedURL</key><string>${FEED_URL}</string>
+  <key>SUPublicEDKey</key><string>${SPARKLE_PUBLIC_KEY}</string>
+  <key>SUEnableAutomaticChecks</key><true/>
+  <key>SUVerifyUpdateBeforeExtraction</key><true/>"
+fi
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -32,8 +45,10 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleDevelopmentRegion</key><string>ru</string>
   <key>NSAppTransportSecurity</key>
   <dict><key>NSAllowsArbitraryLoads</key><true/></dict>
+${UPDATES}
 </dict>
 </plist>
 PLIST
-codesign --force --deep -s - "$APP"
+codesign --force -s - "$APP"
+codesign --verify --deep --strict "$APP"
 echo "Готово: $PWD/$APP"

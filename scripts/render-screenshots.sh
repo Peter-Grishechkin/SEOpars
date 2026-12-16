@@ -41,6 +41,8 @@ clang -dynamiclib -fobjc-arc -framework AppKit scripts/screenshots/appearance.m 
 
 cp -R build/SEOpars.app "$WORK/SEOpars.app"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE" "$WORK/SEOpars.app/Contents/Info.plist"
+# Без ленты обновлений: окно Sparkle не должно попасть в снимки (P-634).
+/usr/libexec/PlistBuddy -c "Delete :SUFeedURL" "$WORK/SEOpars.app/Contents/Info.plist" 2>/dev/null || true
 codesign --force --deep -s - "$WORK/SEOpars.app" 2>/dev/null
 
 python3 -I scripts/screenshots/demo_site.py --check

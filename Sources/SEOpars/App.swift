@@ -1,5 +1,7 @@
 import AppKit
+import Combine
 import SEOparsCore
+import Sparkle
 import SwiftUI
 
 @main
@@ -13,6 +15,11 @@ struct SEOparsApp: App {
                 .frame(minWidth: 1100, minHeight: 700)
         }
         .commands {
+            CommandGroup(after: .appInfo) {
+                if let updater = delegate.updater?.updater {
+                    CheckForUpdatesButton(updater: updater)
+                }
+            }
             CommandGroup(replacing: .newItem) {
                 Button("Новый обход") { delegate.app.newCrawl() }
                     .keyboardShortcut("n")
@@ -30,6 +37,11 @@ struct SEOparsApp: App {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let app = AppModel()
+    /// Обновления через Sparkle (P-634): лента appcast.xml из репозитория, архив подписан ключом EdDSA.
+    /// Без SUFeedURL в Info.plist (запуск не из .app, например swift run) обновлений нет.
+    let updater: SPUStandardUpdaterController? = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") == nil
+        ? nil
+        : SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let session = app.session else { return .terminateNow }
@@ -38,6 +50,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
+    }
+}
+
+/// Пункт «Проверить обновления…» в меню SEOpars; неактивен, пока Sparkle занят проверкой или установкой.
+private struct CheckForUpdatesButton: View {
+    let updater: SPUUpdater
+    @StateObject private var state: UpdaterState
+
+    init(updater: SPUUpdater) {
+        self.updater = updater
+        _state = StateObject(wrappedValue: UpdaterState(updater: updater))
+    }
+
+    var body: some View {
+        Button("Проверить обновления…") { updater.checkForUpdates() }
+            .disabled(!state.canCheckForUpdates)
+    }
+}
+
+@MainActor
+private final class UpdaterState: ObservableObject {
+    @Published var canCheckForUpdates = false
+
+    init(updater: SPUUpdater) {
+        updater.publisher(for: \.canCheckForUpdates).assign(to: &$canCheckForUpdates)
     }
 }
 
