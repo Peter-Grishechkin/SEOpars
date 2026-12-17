@@ -29,6 +29,8 @@ cp "$BIN/SEOpars" "$APP/Contents/MacOS/SEOpars"
 # Sparkle (P-634): ditto сохраняет симлинки и подпись фреймворка.
 ditto "$BIN/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
 cp "$BIN/seopars-cli" build/seopars-cli
+# Иконка лежит в Git готовой; перерисовать – scripts/make-icon.swift.
+cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 # Ресурсы зависимостей (если появятся)
 for b in "$BIN"/*.bundle(N); do cp -R "$b" "$APP/Contents/Resources/"; done
 # Публичный ключ EdDSA для обновлений; закрытый – в Связке ключей, аккаунт seopars-updates (AGENTS.md, «Релизы»).
@@ -51,6 +53,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleName</key><string>${NAME}</string>
   <key>CFBundleDisplayName</key><string>${NAME}</string>
   <key>CFBundleExecutable</key><string>SEOpars</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${SHORT_VERSION}</string>
   <key>CFBundleVersion</key><string>${VERSION}</string>

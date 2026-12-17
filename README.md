@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/images/icon.png" width="128" alt="Иконка SEOpars: лупа над графом ссылок">
+
 # SEOpars
 
 **SEO-парсер сайта для macOS.** Обходит сайт, собирает title, description, заголовки и внутренние ссылки, находит проблемы и выгружает всё в CSV. Таблицы наполняются прямо во время обхода.
