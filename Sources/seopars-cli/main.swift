@@ -9,7 +9,9 @@ let usage = """
   seopars-cli crawl <адрес> [ключи]                 обойти сайт
   seopars-cli resume <файл.seocrawl> [--csv папка] [--delay MS] [--threads N]
                                                     продолжить прерванный обход, можно с другой скоростью
-  seopars-cli report <файл.seocrawl> [--csv папка]  итог обхода, выгрузка CSV
+  seopars-cli report <файл.seocrawl> [--csv папка] [--weights список.txt]
+                                                    итог обхода, выгрузка CSV; с --weights – отчёт
+                                                    по весам для адресов из файла (weights.csv)
   seopars-cli help                                  эта справка (или --help, -h)
 
 Лимита числа страниц нет: обход идёт до конца очереди. Остановить – Ctrl+C, продолжить – resume.
@@ -27,6 +29,11 @@ let usage = """
   --list FILE        обойти адреса из файла, по одному в строке; адрес тогда не нужен
   --out FILE         файл обхода; без ключа – новый .seocrawl в текущей папке
   --csv DIR          после обхода выгрузить CSV в папку
+
+Ключи report:
+  --csv DIR          выгрузить CSV в папку
+  --weights FILE     адреса по одному в строке («#» – комментарий): вес, место, входящие, доноры
+                     и анкоры каждого – в weights.csv папки --csv или текущей папки
 """
 let helpHint = "\nСправка: seopars-cli --help"
 
@@ -87,13 +94,32 @@ func runCrawler(_ crawler: Crawler) async {
     await printer.value
 }
 
-func report(_ file: URL, csvDir: String?) throws {
+func report(_ file: URL, csvDir: String?, weightsList: String? = nil) throws {
+    // Список адресов читается до анализа: ошибка в пути – сразу, а не после расчёта.
+    let list: [String]? = weightsList.map { path in
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { fail("Не читается список адресов: \(path)") }
+        let list = WeightReport.readList(text)
+        if list.isEmpty { fail("В файле \(path) нет адресов.") }
+        return list
+    }
     let stored = try CrawlStore.open(at: file, readOnly: true).load()
     let data = CrawlData(stored: stored)
     let a = CrawlAnalyzer.analyze(data)
     let indexable = a.metrics.values.filter { $0.indexability.isIndexable }.count
     print("\nФайл: \(file.path)")
     print("Страниц: \(data.pages.count), индексируются: \(indexable), ссылок: \(data.links.count), URL в sitemap: \(data.sitemapIds.count), в очереди: \(stored.queue.filter { data.pageIndex[$0.id] == nil }.count)")
+    if let pr = a.pageRank {
+        let l = pr.leaks
+        func pct(_ v: Double) -> String { String(format: "%.1f %%", v * 100) }
+        print("Вес по ссылкам: \(pr.graph.nodeCount) страниц, \(pr.graph.from.count) рёбер, \(pr.iterations) итераций. За шаг уходит: наружу \(pct(l.external)), в nofollow \(pct(l.nofollow)), на адреса вне обхода \(pct(l.notCrawled)), в страницы без исходящих \(pct(l.deadEnds)), на редиректах \(pct(l.redirects)); по ссылкам внутри – \(pct(l.passed))")
+    }
+    if let list {
+        let out = URL(fileURLWithPath: csvDir ?? FileManager.default.currentDirectoryPath, isDirectory: true)
+        try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        let dest = out.appendingPathComponent("weights.csv")
+        let r = try WeightReport.write(list: list, data: data, analysis: a, to: dest)
+        print("Отчёт по весам: \(r.rows) адресов, не найдено в обходе: \(r.notFound) – \(dest.path)")
+    }
     print("Проблемы:")
     let t = data.config.thresholds
     for id in IssueID.allCases {
@@ -179,8 +205,9 @@ do {
 
     case "report":
         let csv = option("--csv")
+        let weights = option("--weights")
         guard let path = positional() else { fail("Не указан файл.\(helpHint)") }
-        try report(URL(fileURLWithPath: path), csvDir: csv)
+        try report(URL(fileURLWithPath: path), csvDir: csv, weightsList: weights)
 
     default:
         fail("Неизвестная команда: \(command).\(helpHint)")

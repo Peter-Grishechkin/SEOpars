@@ -18,6 +18,10 @@ public struct PageRow: Identifiable, Sendable, Hashable {
     public var depth: Int
     public var inlinks: Int
     public var uniqueInlinks: Int
+    /// Внутренний PageRank × число страниц графа (P-18), -1 – нет веса (редирект, режим списка URL).
+    public var weight: Double
+    /// Место по весу, `Int.max` – нет места: при сортировке по возрастанию такие строки в конце.
+    public var weightRank: Int
     public var outInternal: Int
     public var outExternal: Int
     public var words: Int
@@ -49,6 +53,11 @@ public struct PageRow: Identifiable, Sendable, Hashable {
     public var charset: String
 
     public var depthText: String { depth < 0 ? "—" : String(depth) }
+    public var weightText: String { weight < 0 ? "–" : Self.formatWeight(weight) }
+    public var weightRankText: String { weightRank == .max ? "–" : String(weightRank) }
+
+    /// Три знака после точки, как размер в КБ.
+    public static func formatWeight(_ w: Double) -> String { String(format: "%.3f", w) }
     /// HTML-страница с кодом 200: только у неё проверяются title, description, H1, canonical.
     public var isContent: Bool { status == 200 && contentType.contains("html") }
 
@@ -94,6 +103,8 @@ public struct PageRow: Identifiable, Sendable, Hashable {
                 depth: m.depth ?? -1,
                 inlinks: m.inlinks,
                 uniqueInlinks: m.uniqueInlinks,
+                weight: m.weight ?? -1,
+                weightRank: m.weightRank ?? .max,
                 outInternal: m.outInternal,
                 outExternal: m.outExternal,
                 words: h?.wordCount ?? 0,
@@ -303,6 +314,8 @@ public enum CSVColumns {
         .init("Глубина") { $0.depthText },
         .init("Входящие") { String($0.inlinks) },
         .init("Уникальные входящие") { String($0.uniqueInlinks) },
+        .init("Вес") { $0.weight < 0 ? "" : $0.weightText },
+        .init("Место среди всех страниц") { $0.weightRank == .max ? "" : $0.weightRankText },
         .init("Исходящие внутренние") { String($0.outInternal) },
         .init("Исходящие внешние") { String($0.outExternal) },
         .init("Слов") { String($0.words) },

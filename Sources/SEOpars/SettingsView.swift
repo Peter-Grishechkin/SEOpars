@@ -281,6 +281,9 @@ struct ExportMenu: View {
                 let (lines, d) = (Export.issueLines(session), Export.delimiter)
                 Export.save(name: "issues.csv") { try CSVWriter.write(lines, columns: Export.issueColumns, delimiter: d, to: $0) }
             }
+            Button("Вес для списка URL…") { Export.weightReport(session) }
+                .disabled(session.analysis.pageRank == nil)
+                .help("Файл с адресами по одному в строке → CSV: вес, место, входящие, доноры и анкоры каждого адреса")
             Divider()
             Picker("Разделитель", selection: $delimiter) {
                 ForEach(CSVDelimiter.allCases, id: \.rawValue) { Text($0.title).tag($0.rawValue) }
@@ -370,6 +373,31 @@ enum Export {
                 NSAlert(error: error).runModal()
             }
         }
+    }
+
+    /// Отчёт по весам (P-18): выбрать файл со списком адресов, затем куда сохранить CSV.
+    static func weightReport(_ session: CrawlSession) {
+        let open = NSOpenPanel()
+        open.canChooseFiles = true
+        open.canChooseDirectories = false
+        open.allowedContentTypes = [.plainText, .commaSeparatedText]
+        open.message = "Файл с адресами, по одному в строке"
+        open.prompt = "Выбрать"
+        guard open.runModal() == .OK, let listURL = open.url else { return }
+        let list: [String]
+        do { list = WeightReport.readList(try String(contentsOf: listURL, encoding: .utf8)) } catch {
+            NSAlert(error: error).runModal()
+            return
+        }
+        guard !list.isEmpty else {
+            let alert = NSAlert()
+            alert.messageText = "В файле нет адресов"
+            alert.informativeText = "Нужны адреса по одному в строке. Строки с «#» в начале пропускаются."
+            alert.runModal()
+            return
+        }
+        let (data, analysis, d) = (session.data, session.analysis, delimiter)
+        save(name: "weights.csv") { try WeightReport.write(list: list, data: data, analysis: analysis, delimiter: d, to: $0) }
     }
 
     static func openInBrowser(_ url: String) {

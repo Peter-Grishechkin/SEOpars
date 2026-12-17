@@ -136,6 +136,9 @@ struct SummaryPane: View {
         r.append(("Размер", String(format: "%.1f КБ", Double(page.sizeBytes) / 1024) + (page.truncated ? " (обрезано)" : "")))
         r.append(("Глубина", m?.depth.map(String.init) ?? "— (не найдена по ссылкам от стартовой)"))
         r.append(("Входящие ссылки", "\(m?.inlinks ?? 0), с уникальных страниц: \(m?.uniqueInlinks ?? 0)"))
+        if let w = m?.weight, let rank = m?.weightRank, let total = session.analysis.pageRank?.graph.nodeCount {
+            r.append(("Вес по ссылкам", "\(PageRow.formatWeight(w)) (1 – средняя страница), место \(rank) из \(total)"))
+        }
         r.append(("Исходящие", "внутренних \(m?.outInternal ?? 0), внешних \(m?.outExternal ?? 0)"))
         let sitemapFiles = (session.data.sitemapFiles[page.id] ?? []).map(URLNormalizer.display)
         switch sitemapFiles.count {

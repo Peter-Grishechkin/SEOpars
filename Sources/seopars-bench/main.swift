@@ -124,6 +124,9 @@ case "pipeline":
     let data = stage("CrawlData(stored:)") { CrawlData(stored: stored) }
     let crawler = stage("Crawler(restored:) – очередь, множества") { Crawler(config: stored.config, store: nil, restored: stored) }
     let analysis = stage("CrawlAnalyzer.analyze") { CrawlAnalyzer.analyze(data) }
+    // P-18: вес отдельно – он уже посчитан внутри analyze, здесь замер его доли.
+    let pr = stage("PageRank.run (граф и вес, внутри analyze)") { PageRank.run(data, analysis: analysis) }
+    print("  граф: \(pr.graph.nodeCount) страниц, \(pr.graph.from.count) рёбер, \(pr.iterations) итераций")
     let rows = stage("PageRow.build (таблица страниц)") { PageRow.build(data, analysis) }
     let redirects = stage("RedirectRow.build") { RedirectRow.build(data, analysis) }
     let display = stage("читаемые адреса (displayCache)") { data.urls.map(URLNormalizer.display) }

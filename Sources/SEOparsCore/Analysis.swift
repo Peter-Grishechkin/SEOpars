@@ -440,6 +440,11 @@ public struct PageMetrics: Sendable, Equatable {
     public var canonicalTargets: [Int32] = []
     public var indexability: Indexability = .indexable
     public var issues: [IssueID] = []
+    /// Внутренний PageRank × число страниц графа (P-18): 1 – средняя страница. nil – страница не в графе
+    /// (редирект, режим списка URL).
+    public var weight: Double?
+    /// Место по весу среди страниц графа, 1 – самый большой вес.
+    public var weightRank: Int?
 }
 
 public struct RedirectInfo: Sendable, Equatable {
@@ -492,6 +497,8 @@ public struct CrawlAnalysis: Sendable {
     public var outlinks: [Int32: [Int]] = [:]
     public var linkCount = 0
     public var pageCount = 0
+    /// Граф ссылок и вес страниц (P-18). nil – режим списка URL.
+    public var pageRank: PageRankResult?
 
     public init() {}
     public static let empty = CrawlAnalysis()
@@ -585,6 +592,16 @@ public enum CrawlAnalyzer {
             a.redirects[p.id] = RedirectInfo(finalId: cur.isRedirect ? cur.redirectTo : cur.id, finalURL: finalURL,
                                              finalStatus: cur.isRedirect ? (data.page(cur.redirectTo ?? -1)?.statusCode ?? 0) : cur.statusCode,
                                              hops: hops, loop: loop)
+        }
+
+        // 3а. Внутренний PageRank (P-18): только в режиме «паук», в списке URL граф неполный, как и входящие.
+        if data.config.mode == .spider {
+            let pr = PageRank.run(data, analysis: a)
+            for (n, id) in pr.graph.pages.enumerated() {
+                a.metrics[id]?.weight = pr.weight[n]
+                a.metrics[id]?.weightRank = Int(pr.rank[n])
+            }
+            a.pageRank = pr
         }
 
         // 4. Индексируемость.
@@ -822,35 +839,40 @@ public enum CrawlAnalyzer {
         if p.isRedirect { return .redirect(p.statusCode) }
         if p.isRateLimited { return .notChecked }
         if p.statusCode != 200 { return .status(p.statusCode) }
-        var directives: [String] = p.html?.metaRobots ?? []
-        let botName: String
-        switch preset {
-        case .googlebot:
-            directives += p.html?.metaGooglebot ?? []
-            botName = "googlebot"
-        case .yandexbot:
-            directives += p.html?.metaYandex ?? []
-            botName = "yandex"
-        case .seopars, .custom:
-            directives += (p.html?.metaGooglebot ?? []) + (p.html?.metaYandex ?? [])
-            botName = ""
-        }
+        let (directives, botName) = robotsDirectives(of: p, preset: preset)
         if hasNoindex(directives) || xRobotsNoindex(p.xRobotsTag, bot: botName) { return .noindex }
         if let ct = canonicalTarget, ct != p.id { return .canonicalized }
         return .indexable
     }
 
-    static func hasNoindex(_ values: [String]) -> Bool {
-        values.contains { v in
-            v.lowercased().split(separator: ",").contains {
-                let d = $0.trimmingCharacters(in: .whitespaces)
-                return d == "noindex" || d == "none"
-            }
+    /// Значения meta robots и meta своего робота, имя робота для префикса в X-Robots-Tag.
+    static func robotsDirectives(of p: PageRecord, preset: UserAgentPreset) -> (values: [String], bot: String) {
+        let base = p.html?.metaRobots ?? []
+        switch preset {
+        case .googlebot: return (base + (p.html?.metaGooglebot ?? []), "googlebot")
+        case .yandexbot: return (base + (p.html?.metaYandex ?? []), "yandex")
+        case .seopars, .custom: return (base + (p.html?.metaGooglebot ?? []) + (p.html?.metaYandex ?? []), "")
         }
     }
 
+    /// meta robots или X-Robots-Tag запрещают переходить по ссылкам страницы (P-18): их вес пропадает, как у nofollow.
+    static func hasNofollow(_ p: PageRecord, preset: UserAgentPreset) -> Bool {
+        let (directives, bot) = robotsDirectives(of: p, preset: preset)
+        return hasDirective(directives, ["nofollow", "none"]) || xRobotsDirective(p.xRobotsTag, bot: bot, ["nofollow", "none"])
+    }
+
+    static func hasNoindex(_ values: [String]) -> Bool { hasDirective(values, ["noindex", "none"]) }
+
+    static func hasDirective(_ values: [String], _ names: Set<String>) -> Bool {
+        values.contains { v in
+            v.lowercased().split(separator: ",").contains { names.contains($0.trimmingCharacters(in: .whitespaces)) }
+        }
+    }
+
+    static func xRobotsNoindex(_ header: String, bot: String) -> Bool { xRobotsDirective(header, bot: bot, ["noindex", "none"]) }
+
     /// X-Robots-Tag может быть с префиксом робота: `googlebot: noindex`.
-    static func xRobotsNoindex(_ header: String, bot: String) -> Bool {
+    static func xRobotsDirective(_ header: String, bot: String, _ names: Set<String>) -> Bool {
         guard !header.isEmpty else { return false }
         var currentBot = ""
         for part in header.lowercased().split(separator: ",") {
@@ -863,7 +885,7 @@ public enum CrawlAnalyzer {
                 }
             }
             let applies = currentBot.isEmpty || bot.isEmpty || bot.hasPrefix(currentBot) || currentBot.hasPrefix(bot)
-            if applies, d == "noindex" || d == "none" { return true }
+            if applies, names.contains(d) { return true }
         }
         return false
     }

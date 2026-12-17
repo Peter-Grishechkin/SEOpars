@@ -187,7 +187,7 @@ struct URLListSheet: View {
 // MARK: - Экран обхода
 
 enum CrawlTab: String, CaseIterable, Identifiable {
-    case overview, pages, meta, headings, links, redirects, issues
+    case overview, pages, meta, headings, links, graph, redirects, issues
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -196,6 +196,7 @@ enum CrawlTab: String, CaseIterable, Identifiable {
         case .meta: "Мета-теги"
         case .headings: "Заголовки"
         case .links: "Ссылки"
+        case .graph: "Граф"
         case .redirects: "Редиректы"
         case .issues: "Проблемы"
         }
@@ -262,6 +263,7 @@ struct CrawlView: View {
         case .meta: PagesTableView(session: session, kind: .meta, selection: $selectedPage)
         case .headings: PagesTableView(session: session, kind: .headings, selection: $selectedPage)
         case .links: LinksView(session: session, selection: $selectedPage)
+        case .graph: LinkGraphView(session: session, selection: $selectedPage)
         case .redirects: RedirectsView(session: session, selection: $selectedPage)
         case .issues: IssuesView(session: session, selection: $selectedPage)
         }

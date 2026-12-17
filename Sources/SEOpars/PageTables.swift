@@ -155,6 +155,12 @@ struct PagesTableView: View {
                         .width(min: 50, ideal: 64).customizationID("inlinks")
                     TableColumn("Уник. вход.", value: \PageRow.uniqueInlinks) { Text("\($0.uniqueInlinks)").monospacedDigit() }
                         .width(min: 50, ideal: 70).customizationID("uinlinks")
+                    TableColumn("Вес", value: \PageRow.weight) { Text($0.weightText).monospacedDigit() }
+                        .width(min: 50, ideal: 64).customizationID("weight")
+                    TableColumn("Место среди всех страниц", value: \PageRow.weightRank) { Text($0.weightRankText).monospacedDigit() }
+                        .width(min: 50, ideal: 80).customizationID("weightRank")
+                }
+                Group {
                     TableColumn("Исх. внутр.", value: \PageRow.outInternal) { Text("\($0.outInternal)").monospacedDigit() }
                         .width(min: 50, ideal: 70).customizationID("outint")
                     TableColumn("Исх. внеш.", value: \PageRow.outExternal) { Text("\($0.outExternal)").monospacedDigit() }

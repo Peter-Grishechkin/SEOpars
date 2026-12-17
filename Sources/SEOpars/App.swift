@@ -8,6 +8,13 @@ import SwiftUI
 struct SEOparsApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
+    init() {
+        // Проверка вида графа без окна и без вывода на передний план (P-18):
+        // SEOpars --render-graph <обход.seocrawl> <картинка.png> [страниц]
+        let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--render-graph") { exit(GraphRender.run(Array(args[(i + 1)...]))) }
+    }
+
     var body: some Scene {
         Window("SEOpars", id: "main") {
             ContentView()
