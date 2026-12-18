@@ -7,8 +7,14 @@ public struct PageRow: Identifiable, Sendable, Hashable {
     public var rawURL: String
     public var status: Int
     public var statusText: String
+    /// Загружена, закрыта в robots.txt или нет ответа: по нему, а не по `statusText`, отличать такие строки.
+    public var state: PageState
+    /// HTML разобран и код 200 – как `PageRecord.isContentPage` (плитка «HTML с кодом 200»).
+    public var hasHTML: Bool
     public var indexable: Bool
     public var indexability: String
+    /// Короткий статус индексируемости для колонки таблицы, полный – `indexability`.
+    public var indexabilityShort: String
     /// Строка robots.txt, запретившая адрес (№ 105). Пусто — не запрещён.
     public var robotsRule: String
     public var contentType: String
@@ -60,6 +66,7 @@ public struct PageRow: Identifiable, Sendable, Hashable {
     public static func formatWeight(_ w: Double) -> String { String(format: "%.3f", w) }
     /// HTML-страница с кодом 200: только у неё проверяются title, description, H1, canonical.
     public var isContent: Bool { status == 200 && contentType.contains("html") }
+    public var responseClass: ResponseClass { .of(state: state, status: status) }
 
     public static func build(_ data: CrawlData, _ a: CrawlAnalysis) -> [PageRow] {
         let robots = data.robotsText.map(RobotsTxt.init(text:))
@@ -94,8 +101,11 @@ public struct PageRow: Identifiable, Sendable, Hashable {
                 rawURL: p.url,
                 status: p.statusCode,
                 statusText: statusText,
+                state: p.state,
+                hasHTML: p.isContentPage,
                 indexable: m.indexability.isIndexable,
                 indexability: m.indexability.title,
+                indexabilityShort: m.indexability.shortTitle,
                 robotsRule: data.robotsRule(for: p, parsed: robots),
                 contentType: p.contentType.split(separator: ";").first.map(String.init) ?? "",
                 responseMs: p.responseTimeMs,

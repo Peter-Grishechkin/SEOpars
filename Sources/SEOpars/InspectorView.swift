@@ -89,7 +89,8 @@ struct SummaryPane: View {
                     } else {
                         GridRow(alignment: .top) {
                             Text(line.0).foregroundStyle(.secondary)
-                            Text(line.1.isEmpty ? "—" : line.1).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                            (Text(line.1.isEmpty ? "–" : line.1) + Text(line.2.isEmpty ? "" : "  " + line.2).foregroundStyle(.secondary))
+                                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
@@ -113,72 +114,82 @@ struct SummaryPane: View {
         }
     }
 
-    /// Пары «название — значение»; пустое название — разделитель.
-    func lines(_ m: PageMetrics?, _ t: Thresholds) -> [(String, String)] {
-        var r: [(String, String)] = []
-        r.append(("URL", session.displayURL(page.id)))
-        r.append(("Код ответа", page.state == .blockedByRobots ? "не загружалась (robots.txt)" : (page.error ?? "\(page.statusCode)")))
+    /// Строки «название – значение – приглушённое примечание»; пустое название – разделитель.
+    /// Порядок (P-730-10): адрес, код, индексируемость, затем Title, Description, H1, canonical, технические поля ниже.
+    func lines(_ m: PageMetrics?, _ t: Thresholds) -> [(String, String, String)] {
+        var r: [(String, String, String)] = []
+        func add(_ name: String, _ value: String, _ note: String = "") { r.append((name, value, note)) }
+        add("URL", session.displayURL(page.id))
+        add("Код ответа", page.state == .blockedByRobots ? "не загружалась: закрыто в robots.txt" : (page.error ?? "\(page.statusCode)"))
         let robotsRule = session.data.robotsRule(for: page)
-        if !robotsRule.isEmpty { r.append(("Правило robots.txt", robotsRule)) }
+        if !robotsRule.isEmpty { add("Правило robots.txt", robotsRule) }
         let chain = CrawlAnalyzer.redirectChain(from: page.id, in: session.data)
         if !chain.isEmpty {
-            r.append(("Цепочка редиректов", chain.map { "\($0.status.map(String.init) ?? "не загружался")  \(URLNormalizer.display($0.url))" }.joined(separator: "\n")))
+            add("Цепочка редиректов", chain.map { "\($0.status.map(String.init) ?? "не загружался")  \(URLNormalizer.display($0.url))" }.joined(separator: "\n"))
         } else if let red = page.redirectURL {
-            r.append(("Редирект на", URLNormalizer.display(red)))
+            add("Редирект на", URLNormalizer.display(red))
         }
-        r.append(("Индексируемость", m?.indexability.title ?? "—"))
+        add("Индексируемость", m?.indexability.title ?? "–")
+
+        let h = page.html
+        if let h {
+            let (title, titleNote) = lengthLabel(h.title, min: t.titleMin, max: t.titleMax)
+            add("Title", title, [titleNote, h.titles.count > 1 ? "title на странице: \(h.titles.count)" : ""].filter { !$0.isEmpty }.joined(separator: " · "))
+            let (desc, descNote) = lengthLabel(h.description, min: t.descriptionMin, max: t.descriptionMax)
+            add("Description", desc, descNote)
+            add("H1", h.h1s.isEmpty ? "нет" : h.h1s.map { $0.isEmpty ? "(пусто)" : $0 }.joined(separator: " | "))
+            add("Canonical", m?.canonicalTarget.map { ct in
+                session.displayURL(ct) + (ct == page.id ? " (на себя" : " (на другой URL") + ", код цели: \(statusText(session.page(ct))))"
+            } ?? "нет")
+            if h.canonicals.count > 1 || h.canonicals.contains(where: { CrawlAnalyzer.isRelativeURL($0) }) {
+                add("Canonical в коде", h.canonicals.joined(separator: "\n"))
+            }
+        }
+
+        add("", "")
         var type = [page.contentType, page.charset].filter { !$0.isEmpty }.joined(separator: " · ")
         if page.sniffedHTML == true {
             type += page.headers["content-type"] == nil ? "\nзаголовка Content-Type нет, внутри HTML" : "\nвнутри HTML, а Content-Type не text/html"
         }
-        r.append(("Тип / кодировка", type))
-        r.append(("Время ответа", "\(page.responseTimeMs) мс"))
-        r.append(("Размер", String(format: "%.1f КБ", Double(page.sizeBytes) / 1024) + (page.truncated ? " (обрезано)" : "")))
-        r.append(("Глубина", m?.depth.map(String.init) ?? "— (не найдена по ссылкам от стартовой)"))
-        r.append(("Входящие ссылки", "\(m?.inlinks ?? 0), с уникальных страниц: \(m?.uniqueInlinks ?? 0)"))
+        add("Тип / кодировка", type)
+        add("Время ответа", "\(page.responseTimeMs) мс")
+        add("Размер", String(format: "%.1f КБ", Double(page.sizeBytes) / 1024) + (page.truncated ? " (обрезано)" : ""))
+        add("Глубина", m?.depth.map(String.init) ?? "– (не найдена по ссылкам от стартовой)")
+        add("Входящие ссылки", "\(m?.inlinks ?? 0), с уникальных страниц: \(m?.uniqueInlinks ?? 0)")
         if let w = m?.weight, let rank = m?.weightRank, let total = session.analysis.pageRank?.graph.nodeCount {
-            r.append(("Вес по ссылкам", "\(PageRow.formatWeight(w)) (1 – средняя страница), место \(rank) из \(total)"))
+            add("Вес по ссылкам", "\(PageRow.formatWeight(w)) (1 – средняя страница), место \(rank) из \(total)")
         }
-        r.append(("Исходящие", "внутренних \(m?.outInternal ?? 0), внешних \(m?.outExternal ?? 0)"))
+        add("Исходящие", "внутренних \(m?.outInternal ?? 0), внешних \(m?.outExternal ?? 0)")
         let sitemapFiles = (session.data.sitemapFiles[page.id] ?? []).map(URLNormalizer.display)
         switch sitemapFiles.count {
-        case 0: r.append(("В sitemap", session.data.sitemapIds.contains(page.id) ? "да" : "нет"))
-        case 1: r.append(("В sitemap", "да: \(sitemapFiles[0])"))
-        default: r.append(("В sitemap", "да, в \(sitemapFiles.count) файлах:\n" + sitemapFiles.joined(separator: "\n")))
+        case 0: add("В sitemap", session.data.sitemapIds.contains(page.id) ? "да" : "нет")
+        case 1: add("В sitemap", "да: \(sitemapFiles[0])")
+        default: add("В sitemap", "да, в \(sitemapFiles.count) файлах:\n" + sitemapFiles.joined(separator: "\n"))
         }
-        guard let h = page.html else { return r }
-        r.append(("", ""))
-        r.append(("Title", lengthLabel(h.title, min: t.titleMin, max: t.titleMax) + (h.titles.count > 1 ? " · title на странице: \(h.titles.count)" : "")))
-        r.append(("Description", lengthLabel(h.description, min: t.descriptionMin, max: t.descriptionMax)))
-        r.append(("H1", h.h1s.isEmpty ? "нет" : h.h1s.map { $0.isEmpty ? "(пусто)" : $0 }.joined(separator: " | ")))
-        r.append(("Заголовков", (1...6).map { level in "H\(level): \(h.headings.filter { $0.level == level }.count)" }.joined(separator: " · ")))
-        r.append(("Canonical", m?.canonicalTarget.map { ct in
-            session.displayURL(ct) + (ct == page.id ? " (на себя" : " (на другой URL") + ", код цели: \(statusText(session.page(ct))))"
-        } ?? "нет"))
-        if h.canonicals.count > 1 || h.canonicals.contains(where: { CrawlAnalyzer.isRelativeURL($0) }) {
-            r.append(("Canonical в коде", h.canonicals.joined(separator: "\n")))
-        }
+        guard let h else { return r }
+        add("", "")
+        add("Заголовков", (1...6).map { level in "H\(level): \(h.headings.filter { $0.level == level }.count)" }.joined(separator: " · "))
         var robots: [String] = []
         if !h.metaRobots.isEmpty { robots.append(h.metaRobots.joined(separator: "; ")) }
         if !h.metaYandex.isEmpty { robots.append("yandex: " + h.metaYandex.joined(separator: "; ")) }
         if !h.metaGooglebot.isEmpty { robots.append("googlebot: " + h.metaGooglebot.joined(separator: "; ")) }
-        r.append(("Meta robots", robots.joined(separator: " · ")))
-        if !page.xRobotsTag.isEmpty { r.append(("X-Robots-Tag", page.xRobotsTag)) }
-        if let k = h.keywords, !k.isEmpty { r.append(("Meta keywords", k)) }
-        if !h.hreflang.isEmpty { r.append(("hreflang", h.hreflang.map { "\($0.lang): \($0.href)" }.joined(separator: "\n"))) }
-        r.append(("lang / viewport", [h.lang ?? "—", h.viewport ?? "нет viewport"].joined(separator: " · ")))
+        add("Meta robots", robots.joined(separator: " · "))
+        if !page.xRobotsTag.isEmpty { add("X-Robots-Tag", page.xRobotsTag) }
+        if let k = h.keywords, !k.isEmpty { add("Meta keywords", k) }
+        if !h.hreflang.isEmpty { add("hreflang", h.hreflang.map { "\($0.lang): \($0.href)" }.joined(separator: "\n")) }
+        add("lang / viewport", [h.lang ?? "–", h.viewport ?? "нет viewport"].joined(separator: " · "))
         let og = [h.ogTitle.map { "title: \($0)" }, h.ogDescription.map { "description: \($0)" }, h.ogImage.map { "image: \($0)" }].compactMap { $0 }
-        if !og.isEmpty { r.append(("Open Graph", og.joined(separator: "\n"))) }
-        if let tw = h.twitterCard { r.append(("Twitter Card", tw)) }
-        if let refresh = h.metaRefresh, let summary = h.metaRefreshSummary { r.append(("Meta refresh", "\(summary)\nв коде: \(refresh)")) }
-        if let markup = h.headMarkupSummary { r.append(("Разметка head", markup)) }
-        r.append(("Слов", "\(h.wordCount)"))
-        r.append(("Хеш текста", h.contentHash))
-        r.append(("Картинки", "\(h.imagesCount), без alt: \(h.imagesWithoutAlt), пустой alt: \(h.imagesEmptyAlt), alt длиннее \(t.altMax): \(h.longAltCount(max: t.altMax))"))
-        if !h.imagesWithoutAltSamples.isEmpty { r.append(("Без alt", h.imagesWithoutAltSamples.prefix(5).joined(separator: "\n"))) }
-        if !h.imagesEmptyAltSamples.isEmpty { r.append(("Пустой alt", h.imagesEmptyAltSamples.prefix(5).joined(separator: "\n"))) }
+        if !og.isEmpty { add("Open Graph", og.joined(separator: "\n")) }
+        if let tw = h.twitterCard { add("Twitter Card", tw) }
+        if let refresh = h.metaRefresh, let summary = h.metaRefreshSummary { add("Meta refresh", "\(summary)\nв коде: \(refresh)") }
+        if let markup = h.headMarkupSummary { add("Разметка head", markup) }
+        add("Слов", "\(h.wordCount)")
+        add("Хеш текста", h.contentHash)
+        add("Картинки", "\(h.imagesCount), без alt: \(h.imagesWithoutAlt), пустой alt: \(h.imagesEmptyAlt), alt длиннее \(t.altMax): \(h.longAltCount(max: t.altMax))")
+        if !h.imagesWithoutAltSamples.isEmpty { add("Без alt", h.imagesWithoutAltSamples.prefix(5).joined(separator: "\n")) }
+        if !h.imagesEmptyAltSamples.isEmpty { add("Пустой alt", h.imagesEmptyAltSamples.prefix(5).joined(separator: "\n")) }
         let longAlts = h.longestAlts.filter { $0.length > t.altMax }
-        if !longAlts.isEmpty { r.append(("Длинный alt", longAlts.map { "\($0.src) — \($0.length) симв." }.joined(separator: "\n"))) }
+        if !longAlts.isEmpty { add("Длинный alt", longAlts.map { "\($0.src) – \($0.length) симв." }.joined(separator: "\n")) }
         return r
     }
 
@@ -187,15 +198,16 @@ struct SummaryPane: View {
         guard let p else { return "не загружалась" }
         switch p.state {
         case .fetched: return "\(p.statusCode)"
-        case .blockedByRobots: return "robots.txt"
-        case .failed: return "ошибка"
+        case .blockedByRobots: return "закрыто в robots.txt"
+        case .failed: return "нет ответа"
         }
     }
 
-    func lengthLabel(_ s: String?, min: Int, max: Int) -> String {
-        guard let s, !s.isEmpty else { return "нет" }
-        let mark = s.count < min ? " — короче \(min)" : (s.count > max ? " — длиннее \(max)" : "")
-        return "\(s)  [\(s.count) симв.\(mark)]"
+    /// Текст и примечание о длине («54 симв.», «72 симв. – длиннее 60»): примечание выводится приглушённым.
+    func lengthLabel(_ s: String?, min: Int, max: Int) -> (String, String) {
+        guard let s, !s.isEmpty else { return ("нет", "") }
+        let mark = s.count < min ? " – короче \(min)" : (s.count > max ? " – длиннее \(max)" : "")
+        return (s, "\(s.count) симв.\(mark)")
     }
 }
 

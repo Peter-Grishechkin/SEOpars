@@ -112,14 +112,25 @@ struct NewCrawlView: View {
             }
             .padding(12)
             Divider()
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 12) {
                 Text("Новый обход").font(.title2.bold())
-                Text(summary(app.draft))
-                    .foregroundStyle(.secondary)
-                Text("Обходы сохраняются в «\(CrawlLibrary.defaultDirectory.path)». Обход можно поставить на паузу и продолжить даже после перезапуска приложения.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                // Главные настройки строками «параметр – значение» (P-730-11), все – по кнопке «Настройки».
+                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
+                    ForEach(settingsLines(app.draft), id: \.0) { name, value in
+                        GridRow {
+                            Text(name).foregroundStyle(.secondary)
+                            Text(value)
+                        }
+                    }
+                }
+                HStack(spacing: 8) {
+                    Text("Обход можно поставить на паузу и продолжить даже после перезапуска приложения.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Папка обходов") { NSWorkspace.shared.open(CrawlLibrary.defaultDirectory) }
+                        .help("Показать в Finder: \(CrawlLibrary.defaultDirectory.path)")
+                }
             }
             .frame(minWidth: 320, idealWidth: 640, maxWidth: 640, alignment: .leading)
             .padding(32)
@@ -134,12 +145,14 @@ struct NewCrawlView: View {
         }
     }
 
-    func summary(_ c: CrawlConfig) -> String {
-        var parts = [c.scope.title.lowercased(), "потоков: \(c.concurrency)", "пауза \(c.delayMs) мс", "робот: \(c.userAgentPreset.title)"]
-        if c.maxDepth > 0 { parts.append("глубина до \(c.maxDepth)") }
-        parts.append(c.respectRobots ? "robots.txt учитывается" : "robots.txt игнорируется")
-        if c.useSitemap { parts.append("sitemap загружается") }
-        return "Настройки: " + parts.joined(separator: ", ") + "."
+    func settingsLines(_ c: CrawlConfig) -> [(String, String)] {
+        [
+            ("Границы", c.scope.title),
+            ("Глубина", c.maxDepth > 0 ? "до \(c.maxDepth)" : "без ограничения"),
+            ("Потоков / пауза", "\(c.concurrency) / \(c.delayMs) мс"),
+            ("Робот", c.userAgentPreset.title),
+            ("robots.txt", c.respectRobots ? "учитывается" : "игнорируется"),
+        ]
     }
 }
 
@@ -206,17 +219,18 @@ enum CrawlTab: String, CaseIterable, Identifiable {
 struct CrawlView: View {
     @Environment(AppModel.self) private var app
     let session: CrawlSession
-    @SceneStorage("crawlTab") private var tab: CrawlTab = .pages
     @State private var selectedPage: Int32?
     @State private var showSettings = false
-    @State private var showInspector = true
 
     var body: some View {
+        @Bindable var app = app
         VStack(spacing: 0) {
-            CrawlTopBar(session: session, showSettings: $showSettings, showInspector: $showInspector)
-            StatsBar(session: session)
-            Divider()
-            Picker("", selection: $tab) {
+            // На «Обзоре» плитки повторяют счётчики (P-730-9), строка там не нужна.
+            if app.crawlTab != .overview {
+                StatsBar(session: session)
+                Divider()
+            }
+            Picker("", selection: $app.crawlTab) {
                 ForEach(CrawlTab.allCases) { t in
                     Text(tabTitle(t)).tag(t)
                 }
@@ -228,12 +242,16 @@ struct CrawlView: View {
             VSplitView {
                 tabContent
                     .frame(minHeight: 200, maxHeight: .infinity)
-                if showInspector {
+                if app.showInspector {
                     InspectorView(session: session, pageId: $selectedPage)
                         .frame(minHeight: 160, idealHeight: 280, maxHeight: .infinity)
                 }
             }
         }
+        // Адрес и состояние – в заголовке окна, кнопки – в системной панели инструментов (P-730-2).
+        .navigationTitle(windowTitle)
+        .navigationSubtitle("\(session.state.title) · \(session.stats.crawled) стр.")
+        .toolbar { CrawlToolbar(session: session, showSettings: $showSettings) }
         .sheet(isPresented: $showSettings) {
             ThresholdsSheet(session: session)
         }
@@ -242,12 +260,18 @@ struct CrawlView: View {
         }
     }
 
+    var windowTitle: String {
+        let c = session.config
+        return c.mode == .spider ? URLNormalizer.display(c.startURL) : "Список: \(c.listURLs.count) URL"
+    }
+
     func tabTitle(_ t: CrawlTab) -> String {
         switch t {
         case .pages:
             return "\(t.title) · \(session.rows.count)"
         case .issues:
-            let n = session.analysis.issues.values.reduce(0) { $0 + $1.count }
+            // Только ошибки (P-730-8): разбивка по трём уровням – над списком проверок.
+            let n = IssueCounts(session.analysis.issues).errors
             return n > 0 ? "\(t.title) · \(n)" : t.title
         case .redirects:
             return session.redirectRows.isEmpty ? t.title : "\(t.title) · \(session.redirectRows.count)"
@@ -257,8 +281,8 @@ struct CrawlView: View {
     }
 
     @ViewBuilder var tabContent: some View {
-        switch tab {
-        case .overview: OverviewView(session: session, tab: $tab)
+        switch app.crawlTab {
+        case .overview: OverviewView(session: session)
         case .pages: PagesTableView(session: session, kind: .pages, selection: $selectedPage)
         case .meta: PagesTableView(session: session, kind: .meta, selection: $selectedPage)
         case .headings: PagesTableView(session: session, kind: .headings, selection: $selectedPage)
@@ -270,43 +294,33 @@ struct CrawlView: View {
     }
 }
 
-struct CrawlTopBar: View {
+struct CrawlToolbar: ToolbarContent {
     @Environment(AppModel.self) private var app
     let session: CrawlSession
     @Binding var showSettings: Bool
-    @Binding var showInspector: Bool
 
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: session.config.mode == .spider ? "globe" : "list.bullet")
-                .foregroundStyle(.secondary)
-            Text(title)
-                .font(.headline)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .textSelection(.enabled)
-            Spacer()
+    var body: some ToolbarContent {
+        ToolbarItemGroup(placement: .primaryAction) {
             if session.isRunning {
                 Button { session.pause() } label: { Label("Пауза", systemImage: "pause.fill") }
+                    .help("Поставить обход на паузу")
                     .disabled(session.state == .pausing)
-                Button { session.stop() } label: { Label("Стоп", systemImage: "stop.fill") }
+                Button { session.stop() } label: { Label("Остановить", systemImage: "stop.fill") }
+                    .help("Остановить обход (⌘.)")
                     .disabled(session.state == .pausing)
             } else if session.canResume {
                 Button { session.resume() } label: { Label("Продолжить", systemImage: "play.fill") }
+                    .help("Продолжить обход")
             }
-            Button { showSettings = true } label: { Label("Пороги", systemImage: "slider.horizontal.3") }
-                .help("Пороги проверок и настройки этого обхода")
+            Button { showSettings = true } label: { Label("Пороги и настройки", systemImage: "slider.horizontal.3") }
+                .help("Пороги и настройки: пороги проверок и настройки этого обхода")
             ExportMenu(session: session)
-            Toggle(isOn: $showInspector) { Label("Инспектор", systemImage: "rectangle.bottomthird.inset.filled") }
-                .toggleStyle(.button)
-                .help("Показать или скрыть инспектор страницы")
+            // Значок, а не залитая кнопка: переключатель панели не должен быть самым ярким пятном окна.
+            Button { app.showInspector.toggle() } label: {
+                Label("Инспектор", systemImage: app.showInspector ? "rectangle.bottomthird.inset.filled" : "rectangle")
+            }
+            .help(app.showInspector ? "Скрыть инспектор (⌥⌘I)" : "Показать инспектор (⌥⌘I)")
         }
-        .padding(12)
-    }
-
-    var title: String {
-        let c = session.config
-        return c.mode == .spider ? URLNormalizer.display(c.startURL) : "Список: \(c.listURLs.count) URL"
     }
 }
 
@@ -316,11 +330,8 @@ struct StatsBar: View {
     var body: some View {
         let s = session.stats
         HStack(spacing: 16) {
-            HStack(spacing: 6) {
-                if session.isRunning { ProgressView().controlSize(.small) }
-                Text(session.state.title)
-            }
-            .fixedSize()
+            // Состояние обхода – в подзаголовке окна, здесь только индикатор.
+            if session.isRunning { ProgressView().controlSize(.small) }
             stat("Обойдено", s.crawled)
             stat("В очереди", s.queued)
             stat("2xx", s.status2xx, .green)
@@ -328,8 +339,8 @@ struct StatsBar: View {
             stat("4xx", s.status4xx, .red)
             if s.rateLimited > 0 { stat("429", s.rateLimited, .orange) }
             stat("5xx", s.status5xx, .red)
-            stat("Ошибки", s.errors, .red)
-            stat("robots", s.blocked)
+            stat("Нет ответа", s.errors, .red)
+            stat("robots.txt", s.blocked)
             if session.isRunning {
                 Text(String(format: "%.1f URL/с", s.urlsPerSecond)).monospacedDigit().foregroundStyle(.secondary)
                     .fixedSize()
@@ -350,7 +361,7 @@ struct StatsBar: View {
         }
         .font(.callout)
         .padding(.horizontal, 12)
-        .padding(.bottom, 8)
+        .padding(.vertical, 8)
     }
 
     static let provisionalText = "Обход не завершён: дубли, сироты и глубина — промежуточные"

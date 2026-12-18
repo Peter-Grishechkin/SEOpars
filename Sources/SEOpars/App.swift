@@ -33,6 +33,39 @@ struct SEOparsApp: App {
                 Button("Открыть файл обхода…") { delegate.app.openWithPanel() }
                     .keyboardShortcut("o")
             }
+            // Системное подменю «Найти» с ⌘F и ⌘E здесь не работает: таблицы не текстовые. Вместо него – поиск по таблице.
+            CommandGroup(replacing: .textEditing) {
+                Button("Найти в таблице") { delegate.app.searchFocusRequest += 1 }
+                    .keyboardShortcut("f")
+                    .disabled(!delegate.app.crawlTabHasSearch)
+            }
+            CommandGroup(replacing: .importExport) {
+                Button("Экспорт таблицы…") { delegate.app.exportTableRequest += 1 }
+                    .keyboardShortcut("e")
+                    .disabled(!delegate.app.crawlTabHasTable)
+            }
+            CommandGroup(before: .toolbar) {
+                ForEach(Array(CrawlTab.allCases.enumerated()), id: \.element) { i, t in
+                    Button(t.title) { delegate.app.crawlTab = t }
+                        .keyboardShortcut(KeyEquivalent(Character(String(i + 1))))
+                        .disabled(delegate.app.session == nil)
+                }
+                Divider()
+                Button(delegate.app.showInspector ? "Скрыть инспектор" : "Показать инспектор") { delegate.app.showInspector.toggle() }
+                    .keyboardShortcut("i", modifiers: [.command, .option])
+                    .disabled(delegate.app.session == nil)
+                Divider()
+            }
+            CommandMenu("Обход") {
+                let s = delegate.app.session
+                Button("Пауза") { s?.pause() }
+                    .disabled(!(s?.isRunning ?? false) || s?.state == .pausing)
+                Button("Продолжить") { s?.resume() }
+                    .disabled(!(s?.canResume ?? false) || (s?.isRunning ?? false))
+                Button("Остановить") { s?.stop() }
+                    .keyboardShortcut(".")
+                    .disabled(!(s?.isRunning ?? false) || s?.state == .pausing)
+            }
             CommandGroup(replacing: .help) {
                 Button("Telegram-канал автора") { NSWorkspace.shared.open(URL(string: "https://t.me/seo_and_sem")!) }
             }
@@ -96,6 +129,35 @@ final class AppModel {
         didSet { saveDraft() }
     }
     var errorMessage: String?
+
+    // Навигация по окну обхода (P-730): её меняют «Обзор», меню и горячие клавиши.
+    var crawlTab: CrawlTab = CrawlTab(rawValue: UserDefaults.standard.string(forKey: "crawlTab") ?? "") ?? .pages {
+        didSet { UserDefaults.standard.set(crawlTab.rawValue, forKey: "crawlTab") }
+    }
+    var showInspector = UserDefaults.standard.object(forKey: "showInspector") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showInspector, forKey: "showInspector") }
+    }
+    /// Проверка, которую «Проблемы» выберут при открытии; вкладка сбрасывает запрос, когда его выполнит.
+    var issueToShow: IssueID?
+    /// Фильтр, который «Страницы» поставят при открытии.
+    var pagesFilterToShow: PageFilter?
+    /// Счётчики запросов из меню: видимая таблица ловит изменение и ставит фокус в поиск или выгружает себя.
+    var searchFocusRequest = 0
+    var exportTableRequest = 0
+
+    /// Вкладки, где есть поле поиска и выгрузка таблицы.
+    var crawlTabHasSearch: Bool { session != nil && [.pages, .meta, .headings, .links].contains(crawlTab) }
+    var crawlTabHasTable: Bool { session != nil && ![.overview, .graph].contains(crawlTab) }
+
+    func showIssue(_ id: IssueID) {
+        issueToShow = id
+        crawlTab = .issues
+    }
+
+    func showPages(_ filter: PageFilter) {
+        pagesFilterToShow = filter
+        crawlTab = .pages
+    }
 
     private static let draftKey = "draftConfig"
 

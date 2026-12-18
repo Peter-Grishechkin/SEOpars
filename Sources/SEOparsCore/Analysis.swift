@@ -86,18 +86,42 @@ public enum Indexability: Sendable, Equatable, Hashable {
     public var title: String {
         switch self {
         case .indexable: "Индексируется"
-        case .blockedByRobots: "Запрет в robots.txt"
-        case .failed: "Ошибка загрузки"
+        case .blockedByRobots: "Закрыто в robots.txt"
+        case .failed: "Нет ответа"
         case .redirect(let c): "Редирект \(c)"
         case .status(let c): "Код \(c)"
         case .notChecked: "Не проверен (429)"
         case .noindex: "noindex"
-        case .canonicalized: "Canonical на другой URL"
+        case .canonicalized: "Canonical указывает на другой URL"
+        }
+    }
+
+    /// Для узкой колонки таблицы (P-730): полный текст – `title`, в подсказке, инспекторе и CSV.
+    public var shortTitle: String {
+        switch self {
+        case .canonicalized: "Canonical → другой URL"
+        case .blockedByRobots: "robots.txt"
+        default: title
         }
     }
 }
 
 // MARK: - Проблемы
+
+/// Находки по уровням важности (P-730-8): находка – пара «проверка – страница».
+public struct IssueCounts: Sendable, Equatable {
+    public var errors = 0, warnings = 0, notices = 0
+
+    public init(_ issues: [IssueID: [Int32]]) {
+        for (id, pages) in issues {
+            switch id.severity {
+            case .error: errors += pages.count
+            case .warning: warnings += pages.count
+            case .notice: notices += pages.count
+            }
+        }
+    }
+}
 
 public enum IssueSeverity: Int, Sendable, Comparable, CaseIterable {
     case error = 0, warning = 1, notice = 2
@@ -212,7 +236,7 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
         case .client4xx: "Код 4xx"
         case .rateLimited429: "Код 429: сайт ограничил частоту запросов, страница не проверена"
         case .server5xx: "Код 5xx"
-        case .connectionError: "Ошибка соединения"
+        case .connectionError: "Нет ответа"
         case .redirect3xx: "Редирект 3xx"
         case .redirectChain: "Цепочка из 2+ редиректов"
         case .redirectLoop: "Петля редиректов"
@@ -228,7 +252,7 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
         case .canonicalOther: "Canonical указывает на другой URL"
         case .canonicalToNon200: "Canonical ведёт на страницу не с кодом 200"
         case .nonIndexableInSitemap: "Неиндексируемая страница в sitemap"
-        case .blockedByRobots: "Запрещено в robots.txt"
+        case .blockedByRobots: "Закрыто в robots.txt"
         case .urlVariantDuplicate: "Дубль URL: слэш на конце или регистр"
         case .canonicalMissing: "Нет canonical"
         case .canonicalMultipleSame: "Несколько одинаковых canonical"
@@ -260,7 +284,7 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
     /// Что сделать с проблемой (№ 117): для вкладки «Проблемы» и колонки в `issues.csv`. Тексты свои, не из Screaming Frog.
     /// Без `default`: новая проверка не соберётся без своего текста.
     public func howToFix(_ t: Thresholds) -> String {
-        let guide = "Порог — рабочий ориентир SEOpars, а не норма Яндекса или Google, меняется в «Порогах»."
+        let guide = "Порог – рабочий ориентир SEOpars, а не норма Яндекса или Google, меняется в «Порогах и настройках»."
         switch self {
         case .titleMissing:
             return "Пропишите title: о чём страница и чем она отличается от соседних. В CMS это обычно поле «SEO-заголовок» или шаблон title для раздела."

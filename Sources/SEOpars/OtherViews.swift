@@ -12,7 +12,7 @@ enum LinkFilter: String, CaseIterable, Identifiable {
         case .internalLinks: "Внутренние"
         case .all: "Все"
         case .external: "Внешние"
-        case .broken: "Битые (4xx, 5xx, ошибка)"
+        case .broken: "Битые (4xx, 5xx, нет ответа)"
         case .toRedirect: "На редирект"
         case .nofollow: "nofollow"
         case .nav: "Зона: меню и шапка"
@@ -37,6 +37,7 @@ enum LinkFilter: String, CaseIterable, Identifiable {
 }
 
 struct LinksView: View {
+    @Environment(AppModel.self) private var app
     let session: CrawlSession
     @Binding var selection: Int32?
     @State private var all: [LinkRow] = []
@@ -47,6 +48,7 @@ struct LinksView: View {
     @State private var search = ""
     @State private var sortOrder: [KeyPathComparator<LinkRow>] = []
     @State private var selectedLink: LinkRow.ID?
+    @FocusState private var searchFocused: Bool
     @SceneStorage("columns.links") private var columns: TableColumnCustomization<LinkRow>
 
     @State private var shown: [LinkRow] = []
@@ -86,14 +88,12 @@ struct LinksView: View {
                 TextField("Поиск по анкору, источнику, цели", text: $search)
                     .textFieldStyle(.roundedBorder)
                     .frame(maxWidth: 360)
+                    .focused($searchFocused)
                 if building { ProgressView().controlSize(.small) }
                 Spacer()
                 Text("\(matched) из \(all.count)").foregroundStyle(.secondary).monospacedDigit()
-                Button {
-                    let full = Self.filtered(all, filter: filter, search: search, sort: sortOrder)
-                    Export.save(full, columns: CSVColumns.links, name: "links.csv")
-                } label: { Label("CSV", systemImage: "square.and.arrow.down") }
-                    .help("Выгрузить все ссылки под текущий фильтр, без ограничения в \(Self.displayLimit) строк")
+                Button { export() } label: { Label("Экспорт таблицы", systemImage: "square.and.arrow.down") }
+                    .help("Выгрузить в CSV все ссылки под текущий фильтр, без ограничения в \(Self.displayLimit) строк (⌘E)")
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
@@ -143,10 +143,17 @@ struct LinksView: View {
         }
         .onAppear { visible = true }
         .onDisappear { visible = false }
+        .onChange(of: app.searchFocusRequest) { searchFocused = true }
+        .onChange(of: app.exportTableRequest) { export() }
         .task(id: session.revision) { await rebuild() }
         .task(id: FilterKey(filter: filter, search: search, sort: sortOrder.map { "\($0.keyPath)\($0.order == .forward)" })) {
             await refilter()
         }
+    }
+
+    func export() {
+        let full = Self.filtered(all, filter: filter, search: search, sort: sortOrder)
+        Export.save(full, columns: CSVColumns.links, name: "links.csv")
     }
 
     struct FilterKey: Equatable {
@@ -176,6 +183,7 @@ struct LinksView: View {
 // MARK: - Редиректы
 
 struct RedirectsView: View {
+    @Environment(AppModel.self) private var app
     let session: CrawlSession
     @Binding var selection: Int32?
     @State private var sortOrder: [KeyPathComparator<RedirectRow>] = []
@@ -189,7 +197,8 @@ struct RedirectsView: View {
                 Spacer()
                 Button {
                     Export.save(rows, columns: CSVColumns.redirects, name: "redirects.csv")
-                } label: { Label("CSV", systemImage: "square.and.arrow.down") }
+                } label: { Label("Экспорт таблицы", systemImage: "square.and.arrow.down") }
+                    .help("Выгрузить эту таблицу в CSV (⌘E)")
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
@@ -209,12 +218,18 @@ struct RedirectsView: View {
                 TableColumn("Входящие", value: \RedirectRow.inlinks) { Text("\($0.inlinks)").monospacedDigit() }.width(min: 50, ideal: 64)
             }
         }
+        .onChange(of: app.exportTableRequest) {
+            var rows = session.redirectRows
+            if !sortOrder.isEmpty { rows.sort(using: sortOrder) }
+            Export.save(rows, columns: CSVColumns.redirects, name: "redirects.csv")
+        }
     }
 }
 
 // MARK: - Проблемы
 
 struct IssuesView: View {
+    @Environment(AppModel.self) private var app
     let session: CrawlSession
     @Binding var selection: Int32?
     @State private var selectedIssue: IssueID?
@@ -222,42 +237,76 @@ struct IssuesView: View {
     var body: some View {
         let t = session.data.config.thresholds
         let issues = session.analysis.issues
+        let counts = IssueCounts(issues)
         HSplitView {
-            List(selection: $selectedIssue) {
-                ForEach(IssueGroup.allCases, id: \.self) { group in
-                    let items = IssueID.allCases.filter { $0.group == group && !(issues[$0]?.isEmpty ?? true) }
-                    if !items.isEmpty {
-                        Section(group.title) {
-                            ForEach(items, id: \.self) { id in
-                                HStack(spacing: 8) {
-                                    SeverityIcon(severity: id.severity)
-                                    Text(id.title(t)).lineLimit(2)
-                                    Spacer()
-                                    if id.needsFullCrawl, !session.analysisIsFinal {
-                                        Image(systemName: "hourglass").foregroundStyle(.secondary).help("Обход не завершён — число промежуточное")
+            VStack(alignment: .leading, spacing: 0) {
+                // Разбивка по уровням (P-730-8): на вкладке – только ошибки.
+                if !issues.isEmpty {
+                    HStack(spacing: 12) {
+                        severityCount(.error, counts.errors, "ошибки")
+                        severityCount(.warning, counts.warnings, "предупреждения")
+                        severityCount(.notice, counts.notices, "замечания")
+                    }
+                    .font(.callout)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 6)
+                    .help("Находки – пары «проверка – страница»: на вкладке «Проблемы» число ошибок")
+                }
+                List(selection: $selectedIssue) {
+                    ForEach(IssueGroup.allCases, id: \.self) { group in
+                        let items = IssueID.allCases.filter { $0.group == group && !(issues[$0]?.isEmpty ?? true) }
+                        if !items.isEmpty {
+                            Section(group.title) {
+                                ForEach(items, id: \.self) { id in
+                                    HStack(spacing: 8) {
+                                        SeverityIcon(severity: id.severity)
+                                        Text(id.title(t)).lineLimit(2)
+                                        Spacer()
+                                        if id.needsFullCrawl, !session.analysisIsFinal {
+                                            Image(systemName: "hourglass").foregroundStyle(.secondary).help("Обход не завершён – число промежуточное")
+                                        }
+                                        Text("\(issues[id]?.count ?? 0)").monospacedDigit().foregroundStyle(.secondary)
                                     }
-                                    Text("\(issues[id]?.count ?? 0)").monospacedDigit().foregroundStyle(.secondary)
+                                    .tag(id)
                                 }
-                                .tag(id)
                             }
                         }
                     }
                 }
-            }
-            .frame(minWidth: 300, idealWidth: 380)
-            .overlay {
-                if issues.isEmpty {
-                    Text(session.rows.isEmpty ? "Пока нет данных" : "Проблем не найдено").foregroundStyle(.secondary)
+                .overlay {
+                    if issues.isEmpty {
+                        Text(session.rows.isEmpty ? "Пока нет данных" : "Проблем не найдено").foregroundStyle(.secondary)
+                    }
                 }
             }
+            // Названия проверок короткие, место нужнее таблице страниц (P-730-6).
+            .frame(minWidth: 280, idealWidth: 360, maxWidth: 480)
 
             IssueDetail(session: session, issue: selectedIssue, selection: $selection)
-                .frame(minWidth: 400)
+                .frame(minWidth: 400, maxWidth: .infinity)
+                .layoutPriority(1)
         }
+        .onAppear {
+            if let id = app.issueToShow {
+                selectedIssue = id
+                app.issueToShow = nil
+            }
+        }
+    }
+
+    func severityCount(_ severity: IssueSeverity, _ n: Int, _ title: String) -> some View {
+        HStack(spacing: 4) {
+            SeverityIcon(severity: severity)
+            Text("\(n)").monospacedDigit()
+            Text(title).foregroundStyle(.secondary)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(title): \(n)")
     }
 }
 
 struct IssueDetail: View {
+    @Environment(AppModel.self) private var app
     let session: CrawlSession
     let issue: IssueID?
     @Binding var selection: Int32?
@@ -271,19 +320,8 @@ struct IssueDetail: View {
                     SeverityIcon(severity: issue.severity)
                     Text(issue.title(session.data.config.thresholds)).font(.headline)
                     Spacer()
-                    Button {
-                        let details = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, detailValue(issue, $0)) })
-                        let fix = issue.howToFix(session.data.config.thresholds)
-                        let cols: [CSVColumn<PageRow>] = [
-                            .init("URL") { $0.url },
-                            .init("Код") { $0.statusText },
-                            .init(detailTitle(issue)) { details[$0.id] ?? "" },
-                            .init("Уникальные входящие") { String($0.uniqueInlinks) },
-                            .init("Глубина") { $0.depthText },
-                            .init("Как исправить") { _ in fix },
-                        ]
-                        Export.save(rows, columns: cols, name: "issue-\(issue.rawValue).csv")
-                    } label: { Label("CSV", systemImage: "square.and.arrow.down") }
+                    Button { export(issue, rows) } label: { Label("Экспорт таблицы", systemImage: "square.and.arrow.down") }
+                        .help("Выгрузить страницы этой проверки в CSV (⌘E)")
                 }
                 let help = IssueHelp.text(issue)
                 if !help.isEmpty {
@@ -292,9 +330,10 @@ struct IssueDetail: View {
                 (Text("Как исправить: ").bold() + Text(issue.howToFix(session.data.config.thresholds)))
                     .font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 Table(rows, selection: $selection, sortOrder: $sortOrder) {
-                    TableColumn("URL", value: \PageRow.url) { URLCell(url: $0.url, origin: session.displayOrigin) }.width(min: 200, ideal: 340)
+                    // Значение – сразу после URL и шире адреса (P-730-6): смысл проверки в нём.
+                    TableColumn("URL", value: \PageRow.url) { URLCell(url: $0.url, origin: session.displayOrigin) }.width(min: 160, ideal: 260)
+                    TableColumn(detailTitle(issue)) { r in Text(detailValue(issue, r)).help(detailValue(issue, r)) }.width(min: 160, ideal: 400)
                     TableColumn("Код", value: \PageRow.status) { r in StatusText(row: r) }.width(min: 40, ideal: 50)
-                    TableColumn(detailTitle(issue)) { r in Text(detailValue(issue, r)).help(detailValue(issue, r)) }.width(min: 160, ideal: 320)
                     TableColumn("Уник. вход.", value: \PageRow.uniqueInlinks) { Text("\($0.uniqueInlinks)").monospacedDigit() }.width(min: 50, ideal: 70)
                     TableColumn("Глубина", value: \PageRow.depth) { Text($0.depthText).monospacedDigit() }.width(min: 40, ideal: 56)
                 }
@@ -305,9 +344,24 @@ struct IssueDetail: View {
                 }
             }
             .padding(12)
+            .onChange(of: app.exportTableRequest) { export(issue, rows) }
         } else {
             Text("Выберите проблему слева").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+
+    func export(_ issue: IssueID, _ rows: [PageRow]) {
+        let details = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, detailValue(issue, $0)) })
+        let fix = issue.howToFix(session.data.config.thresholds)
+        let cols: [CSVColumn<PageRow>] = [
+            .init("URL") { $0.url },
+            .init("Код") { $0.statusText },
+            .init(detailTitle(issue)) { details[$0.id] ?? "" },
+            .init("Уникальные входящие") { String($0.uniqueInlinks) },
+            .init("Глубина") { $0.depthText },
+            .init("Как исправить") { _ in fix },
+        ]
+        Export.save(rows, columns: cols, name: "issue-\(issue.rawValue).csv")
     }
 
     func detailTitle(_ i: IssueID) -> String {
@@ -405,7 +459,7 @@ enum IssueHelp {
     static func text(_ i: IssueID) -> String {
         switch i {
         case .titleTooShort, .titleTooLong, .descriptionTooShort, .descriptionTooLong, .h1TooLong, .h2TooLong, .imagesLongAlt:
-            "Пороги длины — рабочие ориентиры, а не нормы Яндекса или Google. Меняются в «Порогах»."
+            "Пороги длины – рабочие ориентиры, а не нормы Яндекса или Google. Меняются в «Порогах и настройках»."
         case .titleDuplicate, .descriptionDuplicate, .h1Duplicate, .duplicateContent:
             "Сравниваются только индексируемые страницы с кодом 200. Во время обхода число растёт."
         case .h2Duplicate:
@@ -471,8 +525,8 @@ enum IssueHelp {
 // MARK: - Обзор
 
 struct OverviewView: View {
+    @Environment(AppModel.self) private var app
     let session: CrawlSession
-    @Binding var tab: CrawlTab
 
     var body: some View {
         let s = session.stats
@@ -482,28 +536,41 @@ struct OverviewView: View {
         let internalLinks = session.data.links.filter { !$0.external && ($0.kind == .anchor || $0.kind == .image) }.count
         let avgTime = session.data.pages.isEmpty ? 0 : session.data.pages.map(\.responseTimeMs).reduce(0, +) / session.data.pages.count
         let t = session.data.config.thresholds
+        let grid = [GridItem(.adaptive(minimum: 170), spacing: 12)]
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 12)], spacing: 12) {
-                    Tile(title: "Обойдено URL", value: "\(s.crawled)")
-                    Tile(title: "HTML-страниц с кодом 200", value: "\(content)")
-                    Tile(title: "Индексируются", value: "\(indexable)")
-                    Tile(title: "Редиректы 3xx", value: "\(s.status3xx)", color: .orange)
-                    Tile(title: "Ошибки 4xx", value: "\(s.status4xx)", color: .red)
-                    if s.rateLimited > 0 { Tile(title: "Не проверено (429)", value: "\(s.rateLimited)", color: .orange) }
-                    Tile(title: "Ошибки 5xx", value: "\(s.status5xx)", color: .red)
-                    Tile(title: "Нет соединения", value: "\(s.errors)", color: .red)
-                    Tile(title: "Закрыто robots.txt", value: "\(s.blocked)")
-                    Tile(title: "Внутренних ссылок", value: "\(internalLinks)")
-                    Tile(title: "URL в sitemap", value: "\(session.data.sitemapIds.count)")
-                    Tile(title: "Среднее время ответа", value: "\(avgTime) мс")
+                // Строки счётчиков на «Обзоре» нет (P-730-9): плитки её повторяют. Пометка о промежуточных данных – здесь.
+                if !session.analysisIsFinal {
+                    Label(StatsBar.provisionalText, systemImage: "hourglass").font(.callout).foregroundStyle(.secondary)
+                }
+                // Два ряда (P-730-9): что сломано – и сколько всего. Клик по плитке открывает список (P-730-1).
+                TileSection(title: "Ошибки") {
+                    LazyVGrid(columns: grid, spacing: 12) {
+                        Tile(title: "Ошибки 4xx", value: s.status4xx, color: .red) { app.showPages(.clientError) }
+                        Tile(title: "Ошибки 5xx", value: s.status5xx, color: .red) { app.showPages(.serverError) }
+                        Tile(title: "Нет ответа", value: s.errors, color: .red) { app.showPages(.noResponse) }
+                        Tile(title: "Закрыто в robots.txt", value: s.blocked) { app.showPages(.blocked) }
+                        if s.rateLimited > 0 { Tile(title: "Не проверено (429)", value: s.rateLimited, color: .orange) { app.showPages(.notChecked) } }
+                    }
+                }
+                TileSection(title: "Объём") {
+                    LazyVGrid(columns: grid, spacing: 12) {
+                        Tile(title: "Обойдено URL", value: s.crawled) { app.showPages(.all) }
+                        Tile(title: "HTML с кодом 200", value: content) { app.showPages(.content) }
+                        Tile(title: "Индексируются", value: indexable) { app.showPages(.indexable) }
+                        Tile(title: "Редиректы 3xx", value: s.status3xx, color: .orange) { app.showPages(.redirects) }
+                        // Без перехода: «Ссылки» считают все виды ссылок и показывают до 5000 строк, число не совпадёт.
+                        Tile(title: "Внутренних ссылок", value: internalLinks)
+                        Tile(title: "URL в sitemap", value: session.data.sitemapIds.count) { app.showPages(.inSitemap) }
+                        Tile(title: "Среднее время ответа", text: "\(avgTime) мс")
+                    }
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text("Главные проблемы").font(.headline)
                         Spacer()
-                        Button("Все проблемы") { tab = .issues }
+                        Button("Все проблемы") { app.crawlTab = .issues }
                     }
                     let top = IssueID.allCases
                         .compactMap { id -> (IssueID, Int)? in
@@ -516,16 +583,23 @@ struct OverviewView: View {
                         Text(session.rows.isEmpty ? "Данных пока нет" : "Проблем не найдено").foregroundStyle(.secondary)
                     }
                     ForEach(Array(top), id: \.0) { id, n in
-                        // «Строка проблемы» из Penpot: промежуток 8, отступ сверху и снизу 4.
-                        HStack(spacing: 8) {
-                            SeverityIcon(severity: id.severity)
-                            Text(id.title(t))
-                            Spacer()
-                            Text("\(n)").monospacedDigit().foregroundStyle(.secondary)
+                        // Строка – кнопка (P-730-1): «Проблемы» с этой проверкой. Число рядом с названием (P-730-9).
+                        Button { app.showIssue(id) } label: {
+                            HStack(spacing: 8) {
+                                SeverityIcon(severity: id.severity)
+                                Text(id.title(t))
+                                Spacer(minLength: 12)
+                                Text("\(n)").monospacedDigit().foregroundStyle(.secondary)
+                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                            }
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
                         }
-                        .padding(.vertical, 4)
+                        .buttonStyle(.plain)
+                        .help("Открыть в «Проблемах»")
                     }
                 }
+                .frame(maxWidth: 720, alignment: .leading)
 
                 if !session.messages.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
@@ -550,17 +624,59 @@ struct OverviewView: View {
     }
 }
 
+struct TileSection<Content: View>: View {
+    let title: String
+    @ViewBuilder let content: Content
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.headline)
+            content
+        }
+    }
+}
+
+/// Плитка обзора. С действием – кнопка, открывает список за числом (P-730-1).
 struct Tile: View {
     let title: String
-    let value: String
+    let text: String
+    let isZero: Bool
     var color: Color = .primary
+    var action: (() -> Void)?
+
+    init(title: String, value: Int, color: Color = .primary, action: (() -> Void)? = nil) {
+        self.title = title
+        self.text = "\(value)"
+        self.isZero = value == 0
+        self.color = color
+        self.action = action
+    }
+
+    init(title: String, text: String) {
+        self.title = title
+        self.text = text
+        self.isZero = false
+    }
+
     var body: some View {
+        if let action {
+            Button(action: action) { card }
+                .buttonStyle(.plain)
+                .help("Открыть список")
+        } else {
+            card
+        }
+    }
+
+    var card: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(value).font(.title2.bold()).monospacedDigit().foregroundStyle(value == "0" ? .secondary : color)
-            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(text).font(.title2.bold()).monospacedDigit().foregroundStyle(isZero ? .secondary : color)
+            // Подпись в одну строку и крупнее (P-730-9): плитки одной высоты и читаются.
+            Text(title).font(.callout).foregroundStyle(.secondary).lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+        .contentShape(RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .combine)
     }
 }

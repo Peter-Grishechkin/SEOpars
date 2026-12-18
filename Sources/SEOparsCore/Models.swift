@@ -114,7 +114,7 @@ public enum UserAgentPreset: String, Codable, Sendable, CaseIterable {
     public var userAgent: String {
         switch self {
         case .seopars, .custom:
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) SEOpars/0.7"
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) SEOpars/0.8"
         case .googlebot:
             "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
         case .yandexbot:
@@ -446,6 +446,28 @@ public enum PageState: String, Codable, Sendable {
     case blockedByRobots
     /// Ошибка соединения: нет кода ответа.
     case failed
+}
+
+/// Класс ответа страницы (P-730): одна классификация для счётчиков обхода (`CrawlStats`)
+/// и фильтров таблиц, чтобы число на плитке «Обзора» совпадало с числом строк в открытом списке.
+public enum ResponseClass: Sendable, Equatable {
+    case ok, redirect, notChecked, clientError, serverError, noResponse, blockedByRobots, other
+
+    public static func of(state: PageState, status: Int) -> ResponseClass {
+        switch state {
+        case .blockedByRobots: return .blockedByRobots
+        case .failed: return .noResponse
+        case .fetched:
+            switch status {
+            case 200..<300: return .ok
+            case 300..<400: return .redirect
+            case 429: return .notChecked  // не проверено, в 4xx не входит (P-4)
+            case 400..<500: return .clientError
+            case 500..<600: return .serverError
+            default: return .other
+            }
+        }
+    }
 }
 
 public struct PageRecord: Codable, Sendable, Identifiable, Equatable {

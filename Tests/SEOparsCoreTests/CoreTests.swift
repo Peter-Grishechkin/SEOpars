@@ -70,6 +70,32 @@ import Testing
         return p
     }
 
+    /// P-730: плитки «Обзора» считаются по `CrawlStats`, а списки за ними – по строкам таблицы.
+    /// Классификация общая, поэтому числа совпадают; 429 не входит в 4xx, ошибка соединения – «нет ответа».
+    @Test func statsMatchRowResponseClasses() {
+        var d = CrawlData(config: CrawlConfig())
+        var pages = [200, 200, 301, 404, 410, 429, 500, 503].enumerated().map { i, s in page(Int32(i), "https://e.com/\(i)", status: s) }
+        pages.append(PageRecord(id: 8, url: "https://e.com/8", state: .blockedByRobots))
+        pages.append({ var p = PageRecord(id: 9, url: "https://e.com/9", state: .failed); p.error = "Нет соединения с сервером"; return p }())
+        d.urls = pages.map(\.url)
+        for p in pages { d.pageIndex[p.id] = d.pages.count; d.pages.append(p) }
+        var stats = CrawlStats()
+        pages.forEach { stats.add($0) }
+        let rows = PageRow.build(d, CrawlAnalyzer.analyze(d))
+        func n(_ c: ResponseClass) -> Int { rows.filter { $0.responseClass == c }.count }
+        #expect(n(.ok) == stats.status2xx && stats.status2xx == 2)
+        #expect(n(.redirect) == stats.status3xx && stats.status3xx == 1)
+        #expect(n(.clientError) == stats.status4xx && stats.status4xx == 2)
+        #expect(n(.notChecked) == stats.rateLimited && stats.rateLimited == 1)
+        #expect(n(.serverError) == stats.status5xx && stats.status5xx == 2)
+        #expect(n(.noResponse) == stats.errors && stats.errors == 1)
+        #expect(n(.blockedByRobots) == stats.blocked && stats.blocked == 1)
+        #expect(rows.filter(\.hasHTML).count == d.pages.filter(\.isContentPage).count)
+        let blocked = rows.first { $0.state == .blockedByRobots }
+        #expect(blocked?.indexability == "Закрыто в robots.txt")
+        #expect(blocked?.indexabilityShort == "robots.txt")
+    }
+
     @Test func linksDepthAndIssues() {
         var cfg = CrawlConfig()
         cfg.startURL = "https://e.com/"
@@ -106,6 +132,10 @@ import Testing
         #expect(a.issues[.orphanPages] == [5])
         #expect(a.metrics[4]?.indexability == .redirect(301))
         #expect(a.redirects[4]?.finalId == 1)
+        let counts = IssueCounts(a.issues)
+        #expect(counts.errors + counts.warnings + counts.notices == a.issues.values.reduce(0) { $0 + $1.count })
+        #expect(counts.errors == a.issues.filter { $0.key.severity == .error }.values.reduce(0) { $0 + $1.count })
+        #expect(counts.errors >= 3)  // 4xx, битые ссылки, дубль title
     }
 
     @Test func redirectChainSteps() {

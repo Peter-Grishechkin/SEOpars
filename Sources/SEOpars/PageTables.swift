@@ -7,7 +7,8 @@ enum PageTableKind: String {
 
     var filters: [PageFilter] {
         switch self {
-        case .pages: [.all, .ok, .indexable, .nonIndexable, .redirects, .errors, .html, .deep, .orphans]
+        case .pages: [.all, .ok, .content, .indexable, .nonIndexable, .redirects, .errors, .clientError, .serverError, .noResponse,
+                      .blocked, .notChecked, .inSitemap, .html, .deep, .orphans]
         case .meta: [.all, .indexable, .noTitle, .titleLength, .noDescription, .descriptionLength, .noCanonical, .canonicalOther]
         case .headings: [.all, .indexable, .noH1, .multipleH1, .headingIssues]
         }
@@ -24,6 +25,8 @@ enum PageTableKind: String {
 
 enum PageFilter: String, CaseIterable, Identifiable {
     case all, ok, indexable, nonIndexable, redirects, errors, html, deep, orphans
+    // Фильтры плиток «Обзора» (P-730-1): те же классы ответа, что в счётчиках обхода.
+    case content, clientError, serverError, noResponse, blocked, notChecked, inSitemap
     case noTitle, titleLength, noDescription, descriptionLength, noCanonical, canonicalOther
     case noH1, multipleH1, headingIssues
 
@@ -36,7 +39,14 @@ enum PageFilter: String, CaseIterable, Identifiable {
         case .indexable: "Индексируемые"
         case .nonIndexable: "Неиндексируемые"
         case .redirects: "Редиректы"
-        case .errors: "4xx, 5xx и ошибки"
+        case .errors: "4xx, 5xx и нет ответа"
+        case .content: "HTML с кодом 200"
+        case .clientError: "Ошибки 4xx"
+        case .serverError: "Ошибки 5xx"
+        case .noResponse: "Нет ответа"
+        case .blocked: "Закрыто в robots.txt"
+        case .notChecked: "Не проверено (429)"
+        case .inSitemap: "В sitemap"
         case .html: "Только HTML"
         case .deep: "Глубокие"
         case .orphans: "Без входящих"
@@ -59,8 +69,15 @@ enum PageFilter: String, CaseIterable, Identifiable {
         case .ok: return r.status == 200
         case .indexable: return r.indexable
         case .nonIndexable: return !r.indexable
-        case .redirects: return (300..<400).contains(r.status)
-        case .errors: return (r.status >= 400 && r.status != 429) || (r.status == 0 && r.statusText != "robots.txt")
+        case .redirects: return r.responseClass == .redirect
+        case .errors: return [.clientError, .serverError, .noResponse].contains(r.responseClass)
+        case .content: return r.hasHTML
+        case .clientError: return r.responseClass == .clientError
+        case .serverError: return r.responseClass == .serverError
+        case .noResponse: return r.responseClass == .noResponse
+        case .blocked: return r.responseClass == .blockedByRobots
+        case .notChecked: return r.responseClass == .notChecked
+        case .inSitemap: return !r.inSitemap.isEmpty
         case .html: return r.contentType.contains("html")
         case .deep: return r.depth > t.maxClickDepth
         case .orphans: return isContent && r.uniqueInlinks == 0
@@ -79,13 +96,15 @@ enum PageFilter: String, CaseIterable, Identifiable {
 
 /// Таблица страниц: вкладки «Страницы», «Мета-теги», «Заголовки».
 struct PagesTableView: View {
+    @Environment(AppModel.self) private var app
     let session: CrawlSession
     let kind: PageTableKind
     @Binding var selection: Int32?
     @State private var search = ""
     @State private var filter: PageFilter = .all
     @State private var sortOrder: [KeyPathComparator<PageRow>] = []
-    @SceneStorage("columns.pages") private var pagesColumns: TableColumnCustomization<PageRow>
+    @FocusState private var searchFocused: Bool
+    @SceneStorage("columns.pages.v2") private var pagesColumns: TableColumnCustomization<PageRow>
     @SceneStorage("columns.meta") private var metaColumns: TableColumnCustomization<PageRow>
     @SceneStorage("columns.headings") private var headingsColumns: TableColumnCustomization<PageRow>
 
@@ -110,12 +129,11 @@ struct PagesTableView: View {
                 TextField("Поиск по URL, title, H1", text: $search)
                     .textFieldStyle(.roundedBorder)
                     .frame(maxWidth: 360)
+                    .focused($searchFocused)
                 Spacer()
                 Text("\(rows.count) из \(session.rows.count)").foregroundStyle(.secondary).monospacedDigit()
-                Button {
-                    Export.save(rows, columns: kind.csvColumns, name: "\(kind.rawValue).csv")
-                } label: { Label("CSV", systemImage: "square.and.arrow.down") }
-                    .help("Выгрузить таблицу с текущим фильтром и сортировкой")
+                Button { export(rows) } label: { Label("Экспорт таблицы", systemImage: "square.and.arrow.down") }
+                    .help("Выгрузить эту таблицу в CSV с текущим фильтром и сортировкой (⌘E)")
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
@@ -126,39 +144,51 @@ struct PagesTableView: View {
                     if let id = ids.first, let p = session.page(id) { Export.openInBrowser(p.url) }
                 }
         }
+        .onAppear {
+            if kind == .pages, let f = app.pagesFilterToShow {
+                filter = f
+                app.pagesFilterToShow = nil
+            }
+        }
+        .onChange(of: app.searchFocusRequest) { searchFocused = true }
+        .onChange(of: app.exportTableRequest) { export(displayed) }
+    }
+
+    func export(_ rows: [PageRow]) {
+        Export.save(rows, columns: kind.csvColumns, name: "\(kind.rawValue).csv")
     }
 
     @ViewBuilder func table(_ rows: [PageRow]) -> some View {
         switch kind {
         case .pages:
+            // Колонки под задачу вкладки (P-730-6): сначала URL, код, индексируемость, проблем, входящие, глубина;
+            // «Тип» и «Правило robots.txt» почти всегда одинаковы или пусты – скрыты, включаются в настройке колонок.
             Table(rows, selection: $selection, sortOrder: $sortOrder, columnCustomization: $pagesColumns) {
                 Group {
                     TableColumn("URL", value: \PageRow.url) { URLCell(url: $0.url, origin: session.displayOrigin) }
                         .width(min: 220, ideal: 380).customizationID("url")
                     TableColumn("Код", value: \PageRow.status) { r in StatusText(row: r) }
                         .width(min: 44, ideal: 56).customizationID("status")
-                    TableColumn("Индексируемость", value: \PageRow.indexability) { r in
-                        Text(r.indexability).foregroundStyle(r.indexable ? Color.primary : Color.orange)
-                    }.width(min: 90, ideal: 130).customizationID("indexability")
-                    TableColumn("Правило robots.txt", value: \PageRow.robotsRule) { Text($0.robotsRule).help($0.robotsRule) }
-                        .width(min: 80, ideal: 180).customizationID("robotsRule")
-                    TableColumn("Тип", value: \PageRow.contentType) { Text($0.contentType) }.width(min: 60, ideal: 90).customizationID("type")
-                    TableColumn("Ответ, мс", value: \PageRow.responseMs) { Text("\($0.responseMs)").monospacedDigit() }
-                        .width(min: 50, ideal: 70).customizationID("time")
-                    TableColumn("КБ", value: \PageRow.sizeKB) { Text(String(format: "%.1f", $0.sizeKB)).monospacedDigit() }
-                        .width(min: 40, ideal: 56).customizationID("size")
+                    TableColumn("Индексируемость", value: \PageRow.indexability) { r in IndexabilityText(row: r) }
+                        .width(min: 90, ideal: 170).customizationID("indexability")
+                    TableColumn("Проблем", value: \PageRow.issuesCount) { Text("\($0.issuesCount)").monospacedDigit() }
+                        .width(min: 44, ideal: 60).customizationID("issues")
+                    TableColumn("Входящие", value: \PageRow.inlinks) { Text("\($0.inlinks)").monospacedDigit() }
+                        .width(min: 50, ideal: 64).customizationID("inlinks")
                     TableColumn("Глубина", value: \PageRow.depth) { Text($0.depthText).monospacedDigit() }
                         .width(min: 44, ideal: 56).customizationID("depth")
                 }
                 Group {
-                    TableColumn("Входящие", value: \PageRow.inlinks) { Text("\($0.inlinks)").monospacedDigit() }
-                        .width(min: 50, ideal: 64).customizationID("inlinks")
                     TableColumn("Уник. вход.", value: \PageRow.uniqueInlinks) { Text("\($0.uniqueInlinks)").monospacedDigit() }
                         .width(min: 50, ideal: 70).customizationID("uinlinks")
                     TableColumn("Вес", value: \PageRow.weight) { Text($0.weightText).monospacedDigit() }
                         .width(min: 50, ideal: 64).customizationID("weight")
                     TableColumn("Место среди всех страниц", value: \PageRow.weightRank) { Text($0.weightRankText).monospacedDigit() }
                         .width(min: 50, ideal: 80).customizationID("weightRank")
+                    TableColumn("Ответ, мс", value: \PageRow.responseMs) { Text("\($0.responseMs)").monospacedDigit() }
+                        .width(min: 50, ideal: 70).customizationID("time")
+                    TableColumn("КБ", value: \PageRow.sizeKB) { Text(String(format: "%.1f", $0.sizeKB)).monospacedDigit() }
+                        .width(min: 40, ideal: 56).customizationID("size")
                 }
                 Group {
                     TableColumn("Исх. внутр.", value: \PageRow.outInternal) { Text("\($0.outInternal)").monospacedDigit() }
@@ -168,8 +198,10 @@ struct PagesTableView: View {
                     TableColumn("Слов", value: \PageRow.words) { Text("\($0.words)").monospacedDigit() }
                         .width(min: 40, ideal: 56).customizationID("words")
                     TableColumn("Sitemap", value: \PageRow.inSitemap) { Text($0.inSitemap) }.width(min: 40, ideal: 56).customizationID("sitemap")
-                    TableColumn("Проблем", value: \PageRow.issuesCount) { Text("\($0.issuesCount)").monospacedDigit() }
-                        .width(min: 44, ideal: 60).customizationID("issues")
+                    TableColumn("Тип", value: \PageRow.contentType) { Text($0.contentType) }
+                        .width(min: 60, ideal: 90).customizationID("type").defaultVisibility(.hidden)
+                    TableColumn("Правило robots.txt", value: \PageRow.robotsRule) { Text($0.robotsRule).help($0.robotsRule) }
+                        .width(min: 80, ideal: 180).customizationID("robotsRule").defaultVisibility(.hidden)
                 }
             }
         case .meta:
@@ -195,9 +227,8 @@ struct PagesTableView: View {
                     TableColumn("Canonical URL", value: \PageRow.canonical) { URLCell(url: $0.canonical, origin: session.displayOrigin) }
                         .width(min: 120, ideal: 220).customizationID("canonical")
                     TableColumn("Meta robots", value: \PageRow.metaRobots) { Text($0.metaRobots) }.width(min: 80, ideal: 120).customizationID("robots")
-                    TableColumn("Индексируемость", value: \PageRow.indexability) { r in
-                        Text(r.indexability).foregroundStyle(r.indexable ? Color.primary : Color.orange)
-                    }.width(min: 90, ideal: 130).customizationID("indexability")
+                    TableColumn("Индексируемость", value: \PageRow.indexability) { r in IndexabilityText(row: r) }
+                        .width(min: 90, ideal: 170).customizationID("indexability")
                 }
             }
         case .headings:
@@ -245,14 +276,33 @@ struct URLCell: View {
 struct StatusText: View {
     let row: PageRow
     var body: some View {
-        Text(row.statusText)
-            .monospacedDigit()
-            .foregroundStyle(color)
-            .help(row.statusText)
+        if row.state == .blockedByRobots {
+            // Кода нет: страница не загружалась (P-730-7). Смысл – в «Индексируемости», здесь знак и подсказка.
+            HStack(spacing: 3) {
+                Image(systemName: "lock.fill").imageScale(.small)
+                Text("–")
+            }
+            .foregroundStyle(.secondary)
+            .help("Закрыто в robots.txt: не загружалась")
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Закрыто в robots.txt")
+        } else {
+            Text(row.statusText)
+                .monospacedDigit()
+                .foregroundStyle(StatusColor.of(row.status, failed: row.state == .failed))
+                .help(row.statusText)
+        }
     }
+}
 
-    var color: Color {
-        row.statusText == "robots.txt" ? .secondary : StatusColor.of(row.status, failed: row.status == 0)
+/// Индексируемость в колонке: короткий статус, полный – в подсказке (P-730-7).
+struct IndexabilityText: View {
+    let row: PageRow
+    var body: some View {
+        Text(row.indexabilityShort)
+            .lineLimit(1)
+            .foregroundStyle(row.indexable ? Color.primary : Color.orange)
+            .help(row.indexability)
     }
 }
 

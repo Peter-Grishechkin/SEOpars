@@ -734,18 +734,15 @@ public actor Crawler {
 extension CrawlStats {
     mutating func add(_ p: PageRecord) {
         crawled += 1
-        switch p.state {
+        switch ResponseClass.of(state: p.state, status: p.statusCode) {
         case .blockedByRobots: blocked += 1
-        case .failed: errors += 1
-        case .fetched:
-            switch p.statusCode {
-            case 200..<300: status2xx += 1
-            case 300..<400: status3xx += 1
-            case 429: rateLimited += 1
-            case 400..<500: status4xx += 1
-            case 500..<600: status5xx += 1
-            default: break
-            }
+        case .noResponse: errors += 1
+        case .ok: status2xx += 1
+        case .redirect: status3xx += 1
+        case .notChecked: rateLimited += 1
+        case .clientError: status4xx += 1
+        case .serverError: status5xx += 1
+        case .other: break
         }
     }
 }

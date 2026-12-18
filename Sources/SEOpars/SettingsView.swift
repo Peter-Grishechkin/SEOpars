@@ -289,9 +289,10 @@ struct ExportMenu: View {
                 ForEach(CSVDelimiter.allCases, id: \.rawValue) { Text($0.title).tag($0.rawValue) }
             }
         } label: {
-            Label("Экспорт", systemImage: "square.and.arrow.up")
+            Label("Экспорт обхода", systemImage: "square.and.arrow.up")
         }
         .fixedSize()
+        .help("Экспорт обхода: таблицы и отчёты в CSV. Только текущая таблица – «Экспорт таблицы» во вкладке (⌘E)")
     }
 }
 
