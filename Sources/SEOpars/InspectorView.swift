@@ -27,12 +27,16 @@ struct InspectorView: View {
             Divider()
             if let id = pageId, let page = session.page(id) {
                 HStack {
-                    Picker("", selection: $tab) {
-                        ForEach(InspectorTab.allCases) { t in Text(title(t, id)).tag(t) }
+                    // Текстовые кнопки, а не второй ряд сегментов (P-737): главный переключатель – вкладки обхода.
+                    HStack(spacing: 8) {
+                        ForEach(InspectorTab.allCases) { t in
+                            InspectorTabButton(title: title(t, id), selected: t == tab) { tab = t }
+                        }
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
                     .fixedSize()
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("Вкладки инспектора")
+                    .padding(.trailing, 12)  // иначе адрес читается как ещё одна вкладка
                     Text(session.displayURL(id))
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -73,6 +77,28 @@ struct InspectorView: View {
         case .headings: "\(t.title) · \(session.page(id)?.html?.headings.count ?? 0)"
         default: t.title
         }
+    }
+}
+
+/// Вкладка инспектора: выбранную отличают черта под названием и цвет текста, для VoiceOver – признак «выбрано».
+struct InspectorTabButton: View {
+    let title: String
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .foregroundStyle(selected ? .primary : .secondary)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 4)
+                .overlay(alignment: .bottom) {
+                    if selected { Rectangle().fill(.tint).frame(height: 2) }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 

@@ -230,21 +230,23 @@ struct CrawlView: View {
                 StatsBar(session: session)
                 Divider()
             }
-            Picker("", selection: $app.crawlTab) {
-                ForEach(CrawlTab.allCases) { t in
-                    Text(tabTitle(t)).tag(t)
-                }
+            // Узкое окно: когда счётчики не помещаются, остаются одни названия – все восемь вкладок видны целиком.
+            ViewThatFits(in: .horizontal) {
+                CrawlTabBar(selection: $app.crawlTab, titles: CrawlTab.allCases.map(tabTitle))
+                CrawlTabBar(selection: $app.crawlTab, titles: CrawlTab.allCases.map(\.title))
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             VSplitView {
+                // Приоритет отдаёт таблице всю свободную высоту (P-707): инспектор открывается минимальным,
+                // а высоту, выставленную делителем, NSSplitView держит сам, пока открыт этот обход.
                 tabContent
                     .frame(minHeight: 200, maxHeight: .infinity)
+                    .layoutPriority(1)
                 if app.showInspector {
                     InspectorView(session: session, pageId: $selectedPage)
-                        .frame(minHeight: 160, idealHeight: 280, maxHeight: .infinity)
+                        .frame(minHeight: 160, maxHeight: .infinity)
                 }
             }
         }
@@ -290,6 +292,47 @@ struct CrawlView: View {
         case .graph: LinkGraphView(session: session, selection: $selectedPage)
         case .redirects: RedirectsView(session: session, selection: $selectedPage)
         case .issues: IssuesView(session: session, selection: $selectedPage)
+        }
+    }
+}
+
+/// Вкладки обхода сегментами по ширине своего текста (P-737). Picker(.segmented) и с .fixedSize() делает все сегменты
+/// равными самому длинному: со счётчиком «Страницы · 12345» это 1007 точек против 640 здесь.
+struct CrawlTabBar: NSViewRepresentable {
+    @Binding var selection: CrawlTab
+    let titles: [String]
+
+    func makeCoordinator() -> Coordinator { Coordinator(selection: $selection) }
+
+    func makeNSView(context: Context) -> NSSegmentedControl {
+        let control = NSSegmentedControl(labels: titles, trackingMode: .selectOne,
+                                         target: context.coordinator, action: #selector(Coordinator.select))
+        control.segmentDistribution = .fit
+        control.cell?.setAccessibilityLabel("Вкладки обхода")
+        return control
+    }
+
+    func updateNSView(_ control: NSSegmentedControl, context: Context) {
+        context.coordinator.selection = $selection
+        // Счётчики растут во время обхода: меняются только подписи, сам элемент остаётся.
+        for (i, title) in titles.enumerated() where control.label(forSegment: i) != title {
+            control.setLabel(title, forSegment: i)
+        }
+        control.selectedSegment = CrawlTab.allCases.firstIndex(of: selection) ?? 0
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSSegmentedControl, context: Context) -> CGSize? {
+        nsView.intrinsicContentSize
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var selection: Binding<CrawlTab>
+
+        init(selection: Binding<CrawlTab>) { self.selection = selection }
+
+        @objc func select(_ control: NSSegmentedControl) {
+            selection.wrappedValue = CrawlTab.allCases[control.selectedSegment]
         }
     }
 }
