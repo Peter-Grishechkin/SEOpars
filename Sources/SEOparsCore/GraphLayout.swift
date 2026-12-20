@@ -18,17 +18,30 @@ public struct GraphSnapshot: Sendable {
         /// Положение после раскладки, примерно в квадрате [-1, 1].
         public var x = 0.0
         public var y = 0.0
+        /// Радиус в точках при масштабе `GraphLayout.referenceScale`.
+        public var radius = 0.0
+        /// Страниц в узле: больше 0 – свёрнутый раздел (`url` – его название, `pageId` – не страница).
+        public var members = 0
+        public var isGroup: Bool { members > 0 }
     }
 
     public struct Edge: Sendable, Hashable {
         public var a: Int32
         public var b: Int32
+        /// Есть ссылка a → b и ссылка b → a (без nofollow). Хотя бы одно – true.
+        public var forward = true
+        public var backward = false
+        /// Связей между страницами, склеенных в эту: больше 1 только у свёрнутых разделов.
+        public var count: Int32 = 1
     }
 
-    /// Свой у каждого расчёта: по нему вью понимает, что граф не менялся, и не перерисовывает связи.
+    /// Свой у каждого вида: по нему вью понимает, что граф не менялся, и не перерисовывает связи.
     public var id = UUID()
+    /// Свой у каждого расчёта раскладки: у сдвига узлов и свёрнутых разделов он остаётся прежним.
+    public var layoutId = UUID()
+    /// По убыванию веса.
     public var nodes: [Node] = []
-    /// Пары узлов `nodes` без направления: связь есть, если хоть одна из страниц ссылается на другую без nofollow.
+    /// Пары узлов `nodes`: связь есть, если хоть одна из страниц ссылается на другую без nofollow.
     public var edges: [Edge] = []
     /// Разделы легенды по убыванию суммарного веса страниц на графе.
     public var sections: [String] = []
@@ -37,9 +50,112 @@ public struct GraphSnapshot: Sendable {
     /// Страниц с весом всего.
     public var total = 0
     public var leaks = WeightLeaks()
+    public var sizes = NodeSizes([])
+    /// Страниц на графе в каждом разделе, -1 – «прочие». Раздел из одной страницы не сворачивается.
+    public var sectionPages: [Int: Int] = [:]
+
+    /// Входящие, исходящие и взаимные связи узла (взаимная – ни в одном из двух первых чисел).
+    public func linkCounts(of node: Int) -> (incoming: Int, outgoing: Int, mutual: Int) {
+        var r = (incoming: 0, outgoing: 0, mutual: 0)
+        for e in edges where Int(e.a) == node || Int(e.b) == node {
+            if e.forward && e.backward { r.mutual += 1 } else if e.forward == (Int(e.a) == node) { r.outgoing += 1 } else { r.incoming += 1 }
+        }
+        return r
+    }
+
+    /// Имя раздела по индексу узла: -1 – «прочие».
+    public func sectionName(_ i: Int) -> String { i >= 0 && i < sections.count ? sections[i] : Self.otherSections }
+    public static let otherSections = "прочие"
+
+    /// Вид графа: разделы из `collapsed` (по названию) свёрнуты в один узел, узлы из `moved` (по `pageId`) стоят
+    /// там, куда их перетащили. Раскладка не пересчитывается. Вес группы – сумма весов показанных страниц,
+    /// место – середина раздела с учётом веса, связи между группами склеены.
+    public func arranged(collapsed: Set<String>, moved: [Int32: SIMD2<Double>]) -> GraphSnapshot {
+        var s = self
+        s.id = UUID()
+        for i in s.nodes.indices { if let p = moved[s.nodes[i].pageId] { (s.nodes[i].x, s.nodes[i].y) = (p.x, p.y) } }
+        let folded = Set(sectionPages.filter { $0.value > 1 && collapsed.contains(sectionName($0.key)) }.keys)
+        guard !folded.isEmpty else { return s }
+
+        var groups: [Int: Node] = [:]
+        var kept: [(old: Int, node: Node)] = []
+        for (i, n) in s.nodes.enumerated() {
+            guard folded.contains(n.section) else { kept.append((i, n)); continue }
+            var g = groups[n.section] ?? Node(pageId: Self.groupId(n.section), url: sectionName(n.section), section: n.section, weight: 0, rank: 0)
+            g.x += n.x * n.weight
+            g.y += n.y * n.weight
+            g.weight += n.weight
+            g.members += 1
+            groups[n.section] = g
+        }
+        var all = kept.map { (old: Int?.some($0.old), node: $0.node) }
+        for var g in groups.values {
+            let at = moved[g.pageId] ?? SIMD2(g.x, g.y) / max(g.weight, 1e-12)
+            (g.x, g.y, g.radius) = (at.x, at.y, sizes.radius(g.weight))
+            all.append((nil, g))
+        }
+        all.sort { $0.node.weight != $1.node.weight ? $0.node.weight > $1.node.weight : $0.node.pageId < $1.node.pageId }
+        s.nodes = all.map(\.node)
+        // Группа встаёт посреди чужих узлов: они расступаются, с запасом под её подпись. Сдвинутые руками стоят.
+        // Узлов много – раздвигаются только соседи групп: все пары на главном потоке заняли бы заметное время.
+        let at = GraphLayout.separated(s.nodes.map { ($0.x, $0.y) }, radii: s.nodes.map { $0.isGroup ? $0.radius + 14 : $0.radius },
+                                       around: s.nodes.count > 200 ? s.nodes.indices.filter { s.nodes[$0].isGroup } : nil,
+                                       pinned: Set(s.nodes.indices.filter { moved[s.nodes[$0].pageId] != nil }))
+        for i in s.nodes.indices { (s.nodes[i].x, s.nodes[i].y) = at[i] }
+        var slot = [Int32](repeating: -1, count: nodes.count), groupSlot: [Int: Int32] = [:]
+        for (i, e) in all.enumerated() { if let o = e.old { slot[o] = Int32(i) } else { groupSlot[e.node.section] = Int32(i) } }
+        for i in nodes.indices where slot[i] < 0 { slot[i] = groupSlot[nodes[i].section] ?? -1 }
+
+        var merged: [SIMD2<Int32>: Edge] = [:]
+        for e in edges {
+            let a = slot[Int(e.a)], b = slot[Int(e.b)]
+            if a == b { continue }
+            let straight = a < b
+            var m = merged[SIMD2(min(a, b), max(a, b))] ?? Edge(a: min(a, b), b: max(a, b), forward: false, backward: false, count: 0)
+            m.forward = m.forward || (straight ? e.forward : e.backward)
+            m.backward = m.backward || (straight ? e.backward : e.forward)
+            m.count += e.count
+            merged[SIMD2(m.a, m.b)] = m
+        }
+        s.edges = merged.values.sorted { $0.a != $1.a ? $0.a < $1.a : $0.b < $1.b }
+        return s
+    }
+
+    /// Отрицательный: с id страниц не пересекается. Раздел «прочие» (-1) – -2, первый раздел – -3.
+    public static func groupId(_ section: Int) -> Int32 { Int32(-3 - section) }
+}
+
+/// Размер узла по весу (P-706-2). Вес на сайте расходится в десятки раз, и от корня из доли наибольшего веса
+/// почти все узлы выходили одинаково мелкими. Поэтому шкала логарифмическая: от 5-го процентиля до наибольшего
+/// веса, размах не меньше 8 раз – иначе на сайте с почти равными страницами разница была бы преувеличена.
+public struct NodeSizes: Sendable {
+    public static let minRadius = 3.0
+    /// Узлы занимают не больше этой доли круга раскладки: иначе на плотном графе они закрывают друг друга.
+    static let maxFill = 0.25
+    var low = 1.0
+    var range = log(8.0)
+    public private(set) var maxRadius = 26.0
+
+    public init(_ weights: [Double]) {
+        let w = weights.filter { $0 > 0 }.sorted()
+        guard let top = w.last else { return }
+        low = w[w.count / 20]
+        range = max(log(top / low), log(8))
+        let disc = GraphLayout.referenceScale * GraphLayout.referenceScale * Self.maxFill
+        while maxRadius > 10, w.reduce(0, { $0 + radius($1) * radius($1) }) > disc { maxRadius -= 1 }
+    }
+
+    /// Больше `maxRadius` – только у свёрнутых разделов: их вес – сумма.
+    public func radius(_ weight: Double) -> Double {
+        let t = max(0, log(max(weight, 1e-12) / low) / range)
+        return min(40, Self.minRadius + (maxRadius - Self.minRadius) * t)
+    }
 }
 
 public enum GraphLayout {
+    /// Точек экрана на единицу раскладки, для которых считаются радиусы: окно графа высотой около 730 точек.
+    public static let referenceScale = 330.0
+
     /// Цветов в легенде: больше на графе не различить.
     public static let maxSections = 8
 
@@ -79,23 +195,73 @@ public enum GraphLayout {
                                       weight: pr.weight[n], rank: Int(pr.rank[n]), depth: a.metrics[id]?.depth)
         }
         s.nodes = top.enumerated().map { node($1, section: names[$0]) }
+        s.sectionPages = s.nodes.reduce(into: [:]) { $0[$1.section, default: 0] += 1 }
+        s.sizes = NodeSizes(s.nodes.map(\.weight))
+        for i in s.nodes.indices { s.nodes[i].radius = s.sizes.radius(s.nodes[i].weight) }
 
-        var edges = Set<GraphSnapshot.Edge>()
-        for (i, t) in top.enumerated() {
-            for src in g.incoming(t) where slot[Int(src)] >= 0 {
+        // Ссылка j → i: у пары (меньший, больший) «вперёд» – от меньшего к большему.
+        var edges: [SIMD2<Int32>: GraphSnapshot.Edge] = [:]
+        for (t, n) in top.enumerated() {
+            let i = Int32(t)
+            for src in g.incoming(n) where slot[Int(src)] >= 0 {
                 let j = slot[Int(src)]
-                edges.insert(GraphSnapshot.Edge(a: min(Int32(i), j), b: max(Int32(i), j)))
+                let key = SIMD2(min(i, j), max(i, j))
+                var e = edges[key] ?? GraphSnapshot.Edge(a: key.x, b: key.y, forward: false, backward: false)
+                if j < i { e.forward = true } else { e.backward = true }
+                edges[key] = e
             }
         }
-        s.edges = edges.sorted { $0.a != $1.a ? $0.a < $1.a : $0.b < $1.b }
+        s.edges = edges.values.sorted { $0.a != $1.a ? $0.a < $1.a : $0.b < $1.b }
 
-        let pos = layout(count: s.nodes.count, edges: s.edges, iterations: iterations)
+        let pos = fitted(separated(layout(count: s.nodes.count, edges: s.edges, iterations: iterations), radii: s.nodes.map(\.radius)))
         for i in s.nodes.indices { (s.nodes[i].x, s.nodes[i].y) = pos[i] }
 
         s.orphans = orphanIds.compactMap { id in
             g.node(ofPage: id).map { node($0, section: section(of: data.url(id))) }
         }.sorted { $0.url < $1.url }
         return s
+    }
+
+    /// Раздвигает узлы, которые закрывают друг друга: иначе крупные сходятся в центре в одно пятно, и ни веса
+    /// внутри, ни самих узлов не видно. Радиусы – в точках при `referenceScale`. `around` – раздвигать только от этих
+    /// узлов (nil – все пары), `pinned` – не двигать.
+    static func separated(_ pos: [(Double, Double)], radii: [Double], around: [Int]? = nil, pinned: Set<Int> = [], passes: Int = 200) -> [(Double, Double)] {
+        var p = pos.map { SIMD2($0.0, $0.1) }
+        let r = radii.map { ($0 + 1) / referenceScale }
+        let centers = Set(around ?? [])
+        for _ in 0..<passes {
+            var touched = false
+            for i in around ?? Array(p.indices) {
+                for j in (around == nil ? i + 1 : 0)..<max(p.count, i + 1) {
+                    if around != nil, j == i || (j < i && centers.contains(j)) { continue }
+                    let need = r[i] + r[j]
+                    var d = p[i] - p[j]
+                    if abs(d.x) >= need || abs(d.y) >= need { continue }
+                    var len = (d * d).sum().squareRoot()
+                    if len >= need { continue }
+                    if len < 1e-9 { d = SIMD2(Double((i * 7 + j) % 13 - 6), 1) * 1e-6; len = (d * d).sum().squareRoot() }
+                    // Крупный узел двигается меньше мелкого, закреплённый – никак.
+                    let held = (pinned.contains(i), pinned.contains(j))
+                    if held == (true, true) { continue }
+                    let push = d / len * (need - len), share = held.0 ? 0 : held.1 ? 1 : r[j] / need
+                    p[i] += push * share
+                    p[j] -= push * (1 - share)
+                    touched = true
+                }
+            }
+            if !touched { break }
+        }
+        return p.map { ($0.x, $0.y) }
+    }
+
+    /// Вписывает раскладку в [-1, 1]. Страница с одной ссылкой улетает далеко от остальных, и ради неё весь граф
+    /// сжимался бы в середину: дальше 1,3 расстояния, на котором лежат 90 % узлов, никто не стоит.
+    static func fitted(_ pos: [(Double, Double)]) -> [(Double, Double)] {
+        let d = pos.map { hypot($0.0, $0.1) }
+        guard let last = d.sorted().dropFirst(d.count * 9 / 10).first, last > 0 else { return pos }
+        let p = zip(pos, d).map { p, d in d > 1.3 * last ? (p.0 * 1.3 * last / d, p.1 * 1.3 * last / d) : p }
+        let k = 0.95 / (p.map { max(abs($0.0), abs($0.1)) }.max() ?? 0.95)
+        return p.map { ($0.0 * k, $0.1 * k) }
     }
 
     /// Силовая раскладка Фрюхтермана – Рейнгольда: узлы отталкиваются, связанные притягиваются, притяжение

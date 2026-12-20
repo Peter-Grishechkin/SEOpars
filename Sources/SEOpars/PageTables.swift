@@ -14,9 +14,9 @@ enum PageTableKind: String {
         }
     }
 
-    var csvColumns: [CSVColumn<PageRow>] {
+    @MainActor func csvColumns(_ session: CrawlSession) -> [CSVColumn<PageRow>] {
         switch self {
-        case .pages: CSVColumns.pages
+        case .pages: Export.pageColumns(session)
         case .meta: CSVColumns.meta
         case .headings: CSVColumns.headings
         }
@@ -104,6 +104,7 @@ struct PagesTableView: View {
     @State private var filter: PageFilter = .all
     @State private var sortOrder: [KeyPathComparator<PageRow>] = []
     @FocusState private var searchFocused: Bool
+    @AppStorage("weightScale") private var weightScale = WeightScale.average
     @SceneStorage("columns.pages.v2") private var pagesColumns: TableColumnCustomization<PageRow>
     @SceneStorage("columns.meta") private var metaColumns: TableColumnCustomization<PageRow>
     @SceneStorage("columns.headings") private var headingsColumns: TableColumnCustomization<PageRow>
@@ -154,8 +155,12 @@ struct PagesTableView: View {
         .onChange(of: app.exportTableRequest) { export(displayed) }
     }
 
+    func weightText(_ r: PageRow) -> String {
+        r.weight < 0 ? "–" : weightScale.format(r.weight, pages: session.analysis.pageRank?.graph.nodeCount ?? 0)
+    }
+
     func export(_ rows: [PageRow]) {
-        Export.save(rows, columns: kind.csvColumns, name: "\(kind.rawValue).csv")
+        Export.save(rows, columns: kind.csvColumns(session), name: "\(kind.rawValue).csv")
     }
 
     @ViewBuilder func table(_ rows: [PageRow]) -> some View {
@@ -181,8 +186,8 @@ struct PagesTableView: View {
                 Group {
                     TableColumn("Уник. вход.", value: \PageRow.uniqueInlinks) { Text("\($0.uniqueInlinks)").monospacedDigit() }
                         .width(min: 50, ideal: 70).customizationID("uinlinks")
-                    TableColumn("Вес", value: \PageRow.weight) { Text($0.weightText).monospacedDigit() }
-                        .width(min: 50, ideal: 64).customizationID("weight")
+                    TableColumn("Вес", value: \PageRow.weight) { Text(weightText($0)).monospacedDigit() }
+                        .width(min: 50, ideal: 80).customizationID("weight")
                     TableColumn("Место среди всех страниц", value: \PageRow.weightRank) { Text($0.weightRankText).monospacedDigit() }
                         .width(min: 50, ideal: 80).customizationID("weightRank")
                     TableColumn("Ответ, мс", value: \PageRow.responseMs) { Text("\($0.responseMs)").monospacedDigit() }

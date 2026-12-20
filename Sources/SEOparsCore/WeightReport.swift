@@ -189,14 +189,14 @@ public enum WeightReport {
         return donors.prefix(topDonorCount).map { (URLNormalizer.display(data.url(g.pages[$0.0])), $0.1) }
     }
 
-    public static let columns: [CSVColumn<WeightReportRow>] = {
+    static func columns(scale: WeightScale, graphPages: Int) -> [CSVColumn<WeightReportRow>] {
         @Sendable func n(_ v: Int?) -> String { v.map(String.init) ?? "" }
         return [
             .init("URL из списка") { $0.input },
             .init("URL в обходе") { $0.url },
             .init("Примечание") { $0.note },
             .init("Код") { $0.status },
-            .init("Вес", byDelimiter: { $0.weight.map(PageRow.formatWeight).map($1.decimal) ?? "" }),
+            .init(scale.columnTitle, byDelimiter: { r, d in r.weight.map { d.decimal(scale.format($0, pages: graphPages)) } ?? "" }),
             .init("Место среди всех страниц") { n($0.rank) },
             .init("Глубина") { n($0.depth) },
             .init("Входящие ссылки") { n($0.inlinks) },
@@ -207,18 +207,18 @@ public enum WeightReport {
             .init("Пустых анкоров") { n($0.emptyAnchors) },
             .init("Неинформативных анкоров") { n($0.nonDescriptiveAnchors) },
             .init("Топ-доноры (вклад в вес)", byDelimiter: { row, d in
-                row.topDonors.map { "\($0.url) (\(d.decimal(PageRow.formatWeight($0.weight))))" }.joined(separator: " | ")
+                row.topDonors.map { "\($0.url) (\(d.decimal(scale.format($0.weight, pages: graphPages))))" }.joined(separator: " | ")
             }),
             .init("Анкоры") { $0.anchors },
         ]
-    }()
+    }
 
     /// Файл со списком → CSV. Возвращает число строк и сколько адресов не нашлось.
     @discardableResult
     public static func write(list: [String], data: CrawlData, analysis: CrawlAnalysis,
-                             delimiter: CSVDelimiter = .semicolon, to url: URL) throws -> (rows: Int, notFound: Int) {
+                             delimiter: CSVDelimiter = .semicolon, scale: WeightScale = .average, to url: URL) throws -> (rows: Int, notFound: Int) {
         let rows = build(list, data: data, analysis: analysis)
-        try CSVWriter.write(rows, columns: columns, delimiter: delimiter, to: url)
+        try CSVWriter.write(rows, columns: columns(scale: scale, graphPages: analysis.pageRank?.graph.nodeCount ?? 0), delimiter: delimiter, to: url)
         return (rows.count, rows.filter { $0.url.isEmpty }.count)
     }
 }

@@ -221,6 +221,7 @@ struct CrawlView: View {
     let session: CrawlSession
     @State private var selectedPage: Int32?
     @State private var showSettings = false
+    @State private var graphArrangement = GraphArrangement()
 
     var body: some View {
         @Bindable var app = app
@@ -289,7 +290,7 @@ struct CrawlView: View {
         case .meta: PagesTableView(session: session, kind: .meta, selection: $selectedPage)
         case .headings: PagesTableView(session: session, kind: .headings, selection: $selectedPage)
         case .links: LinksView(session: session, selection: $selectedPage)
-        case .graph: LinkGraphView(session: session, selection: $selectedPage)
+        case .graph: LinkGraphView(session: session, arrangement: graphArrangement, selection: $selectedPage)
         case .redirects: RedirectsView(session: session, selection: $selectedPage)
         case .issues: IssuesView(session: session, selection: $selectedPage)
         }

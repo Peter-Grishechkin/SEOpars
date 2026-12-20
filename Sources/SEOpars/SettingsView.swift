@@ -287,7 +287,7 @@ struct ExportMenu: View {
         Menu {
             Button("Всё в папку (CSV)…") { Export.exportAll(session) }
             Divider()
-            Button("Страницы") { Export.save(session.rows, columns: CSVColumns.pages, name: "pages.csv") }
+            Button("Страницы") { Export.save(session.rows, columns: Export.pageColumns(session), name: "pages.csv") }
             Button("Мета-теги") { Export.save(session.rows, columns: CSVColumns.meta, name: "meta.csv") }
             Button("Заголовки (сводка)") { Export.save(session.rows, columns: CSVColumns.headings, name: "headings.csv") }
             Button("Заголовки (все по порядку)") {
@@ -310,6 +310,7 @@ struct ExportMenu: View {
             Picker("Разделитель", selection: $delimiter) {
                 ForEach(CSVDelimiter.allCases, id: \.rawValue) { Text($0.title).tag($0.rawValue) }
             }
+            WeightScalePicker()
         } label: {
             Label("Экспорт обхода", systemImage: "square.and.arrow.up")
         }
@@ -322,6 +323,15 @@ struct ExportMenu: View {
 enum Export {
     static var delimiter: CSVDelimiter {
         CSVDelimiter(rawValue: UserDefaults.standard.string(forKey: "csvDelimiter") ?? ";") ?? .semicolon
+    }
+
+    /// Шкала веса (P-706-8): одна на граф, таблицу, инспектор и CSV.
+    static var weightScale: WeightScale {
+        WeightScale(rawValue: UserDefaults.standard.string(forKey: "weightScale") ?? "") ?? .average
+    }
+
+    static func pageColumns(_ session: CrawlSession) -> [CSVColumn<PageRow>] {
+        CSVColumns.pages(scale: weightScale, graphPages: session.analysis.pageRank?.graph.nodeCount ?? 0)
     }
 
     /// Спрашивает, куда сохранить, и пишет файл в фоне: большая выгрузка не подвешивает окно (P-426).
@@ -377,13 +387,13 @@ enum Export {
         guard panel.runModal() == .OK, let dir = panel.url else { return }
         let host = CrawlScope.host(of: session.data.url(session.data.startId ?? 0)).map { Punycode.decodeHost($0) } ?? "crawl"
         let folder = dir.appendingPathComponent(datedName("\(host).csv").replacingOccurrences(of: ".csv", with: ""), isDirectory: true)
-        let d = delimiter
+        let (d, pageColumns) = (delimiter, pageColumns(session))
         let (rows, redirects, data, display, issues) = (session.rows, session.redirectRows, session.data, session.displayURLs(), issueLines(session))
         Task {
             do {
                 try await Task.detached(priority: .userInitiated) {
                     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                    try CSVWriter.write(rows, columns: CSVColumns.pages, delimiter: d, to: folder.appendingPathComponent("pages.csv"))
+                    try CSVWriter.write(rows, columns: pageColumns, delimiter: d, to: folder.appendingPathComponent("pages.csv"))
                     try CSVWriter.write(rows, columns: CSVColumns.meta, delimiter: d, to: folder.appendingPathComponent("meta.csv"))
                     try CSVWriter.write(rows, columns: CSVColumns.headings, delimiter: d, to: folder.appendingPathComponent("headings.csv"))
                     try CSVColumns.writeHeadingOutline(data, delimiter: d, to: folder.appendingPathComponent("headings-outline.csv"))
@@ -419,8 +429,8 @@ enum Export {
             alert.runModal()
             return
         }
-        let (data, analysis, d) = (session.data, session.analysis, delimiter)
-        save(name: "weights.csv") { try WeightReport.write(list: list, data: data, analysis: analysis, delimiter: d, to: $0) }
+        let (data, analysis, d, scale) = (session.data, session.analysis, delimiter, weightScale)
+        save(name: "weights.csv") { try WeightReport.write(list: list, data: data, analysis: analysis, delimiter: d, scale: scale, to: $0) }
     }
 
     static func openInBrowser(_ url: String) {

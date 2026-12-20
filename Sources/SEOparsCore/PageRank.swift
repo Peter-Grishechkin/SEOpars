@@ -77,6 +77,42 @@ public struct PageRankResult: Sendable {
     public var leaks: WeightLeaks
 }
 
+/// Шкала, в которой вес показывается в окне и CSV (P-706-8). Считается и хранится он всегда в `average`.
+public enum WeightScale: String, CaseIterable, Sendable {
+    /// PageRank × число страниц: 1 – средняя страница.
+    case average
+    /// Сам PageRank: сумма весов всех страниц – 1.
+    case sum
+
+    public var title: String {
+        switch self {
+        case .average: "1 – средняя страница"
+        case .sum: "сумма весов – 1"
+        }
+    }
+
+    /// Заголовок колонки CSV: по файлу должно быть видно, в какой шкале число.
+    public var columnTitle: String { self == .average ? "Вес" : "Вес (сумма 1)" }
+
+    /// `weight` – в шкале `average`, `pages` – страниц в графе. Точность у шкал одна: тысячная доля веса средней
+    /// страницы, поэтому у суммы 1 знаков больше (5 000 страниц – семь, средняя страница – 0.0002000).
+    public func format(_ weight: Double, pages: Int) -> String {
+        switch self {
+        case .average: return PageRow.formatWeight(weight)
+        case .sum:
+            let n = Double(max(pages, 1))
+            return String(format: "%.*f", 3 + Int(log10(n).rounded(.up)), weight / n)
+        }
+    }
+
+    /// Две значащие цифры – для числа внутри узла графа: «46», «1.3», «0.15», «0.00021».
+    public func short(_ weight: Double, pages: Int) -> String {
+        let v = self == .sum ? weight / Double(max(pages, 1)) : weight
+        guard v > 0 else { return "0" }
+        return String(format: "%.*f", max(0, 1 - Int(log10(v).rounded(.down))), v)
+    }
+}
+
 public enum PageRank {
     public static let damping = 0.85
     /// Доля веса, которую передаёт один шаг редиректа (решение Петра 2026-12-17: 90 %). Цепочка из двух – 81 %.

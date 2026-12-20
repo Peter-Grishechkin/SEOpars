@@ -103,6 +103,7 @@ struct InspectorTabButton: View {
 }
 
 struct SummaryPane: View {
+    @AppStorage("weightScale") private var weightScale = WeightScale.average
     let session: CrawlSession
     let page: PageRecord
 
@@ -185,7 +186,7 @@ struct SummaryPane: View {
         add("Глубина", m?.depth.map(String.init) ?? "– (не найдена по ссылкам от стартовой)")
         add("Входящие ссылки", "\(m?.inlinks ?? 0), с уникальных страниц: \(m?.uniqueInlinks ?? 0)")
         if let w = m?.weight, let rank = m?.weightRank, let total = session.analysis.pageRank?.graph.nodeCount {
-            add("Вес по ссылкам", "\(PageRow.formatWeight(w)) (1 – средняя страница), место \(rank) из \(total)")
+            add("Вес по ссылкам", "\(weightScale.format(w, pages: total)) (\(weightScale.title)), место \(rank) из \(total)")
         }
         add("Исходящие", "внутренних \(m?.outInternal ?? 0), внешних \(m?.outExternal ?? 0)")
         let sitemapFiles = (session.data.sitemapFiles[page.id] ?? []).map(URLNormalizer.display)

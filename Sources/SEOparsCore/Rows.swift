@@ -324,7 +324,10 @@ public enum CSVWriter {
 }
 
 public enum CSVColumns {
-    public static let pages: [CSVColumn<PageRow>] = [
+    public static let pages = pages(scale: .average, graphPages: 0)
+
+    /// `graphPages` – страниц в графе ссылок (`LinkGraph.nodeCount`): нужно шкале с суммой 1.
+    public static func pages(scale: WeightScale, graphPages: Int) -> [CSVColumn<PageRow>] { [
         .init("URL") { $0.url },
         .init("Код") { $0.statusText },
         .init("Индексируемость") { $0.indexability },
@@ -335,7 +338,7 @@ public enum CSVColumns {
         .init("Глубина") { $0.depthText },
         .init("Входящие") { String($0.inlinks) },
         .init("Уникальные входящие") { String($0.uniqueInlinks) },
-        .init("Вес", byDelimiter: { $0.weight < 0 ? "" : $1.decimal($0.weightText) }),
+        .init(scale.columnTitle, byDelimiter: { $0.weight < 0 ? "" : $1.decimal(scale.format($0.weight, pages: graphPages)) }),
         .init("Место среди всех страниц") { $0.weightRank == .max ? "" : $0.weightRankText },
         .init("Исходящие внутренние") { String($0.outInternal) },
         .init("Исходящие внешние") { String($0.outExternal) },
@@ -344,7 +347,7 @@ public enum CSVColumns {
         .init("Редирект на") { $0.redirectTarget },
         .init("Кодировка") { $0.charset },
         .init("Проблем") { String($0.issuesCount) },
-    ]
+    ] }
 
     public static let meta: [CSVColumn<PageRow>] = [
         .init("URL") { $0.url },
