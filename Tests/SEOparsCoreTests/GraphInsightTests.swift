@@ -229,6 +229,49 @@ import Testing
         #expect(s.arranged(collapsed: ["/b/"], moved: [:]).clusters.allSatisfy { $0.section != b })
     }
 
+    /// Больше страниц на графе – больше групп и глубже уровни: группы строятся по показанным страницам.
+    @Test func groupingFollowsPageCount() throws {
+        // /shop/ → 3 категории → по 4 папки → по 40 страниц; страницы всех папок вперемешку, чтобы попасть в любой топ.
+        var paths = ["/"]
+        for i in 0..<40 { for c in 0..<3 { for f in 0..<4 { paths.append("/shop/c\(c)/f\(f)/\(i)") } } }
+        for i in 0..<30 { paths.append("/blog/\(i)") }
+        let (d, a) = Self.site(paths, links: (1..<paths.count).map { (0, $0) })
+        func graph(_ limit: Int) throws -> GraphSnapshot { try #require(GraphLayout.snapshot(d, a, limit: limit, iterations: 10)) }
+        let few = try graph(61), all = try graph(1000)
+        // 60 страниц: в категории по 20 – подразделов хватает. 480: по 160 – видны и папки внутри.
+        #expect(few.clusters.map(\.level).max() == 1 && few.clusters.filter { $0.level == 1 }.count == 3)
+        #expect(all.clusters.filter { $0.level == 1 }.count == 3 && all.clusters.filter { $0.level == 2 }.count == 12)
+        #expect(all.clusters.filter { $0.level == 2 }.allSatisfy { $0.pages == 40 })
+        for c in all.clusters where c.level > 0 {
+            // Группа – внутри своей старшей, а страницы – внутри самой глубокой своей.
+            let home = try #require(all.clusters.first { $0.level == c.level - 1 && c.name.hasPrefix($0.name) })
+            #expect(hypot(c.x - home.x, c.y - home.y) + c.radius <= home.radius + 1e-9, "\(c.name)")
+            for n in all.nodes { #expect((hypot(n.x - c.x, n.y - c.y) <= c.radius) == n.url.contains(c.name), "\(n.url) – \(c.name)") }
+        }
+        // Сдвиги руками относятся к одной раскладке: у другого числа страниц отпечаток другой, у повторного расчёта – тот же.
+        #expect(try few.signature != all.signature && all.signature == graph(1000).signature)
+    }
+
+    /// Всё лежит в одной папке (`/ru/`): она ничего не делит, видны группы внутри неё.
+    @Test func singleFolderIsSkipped() throws {
+        let paths = (0..<3).flatMap { s in (0..<10).map { "/ru/s/g\(s)/\($0)" } }
+        let (d, a) = Self.site(["/"] + paths, links: (1...paths.count).map { (0, $0) })
+        let s = try #require(GraphLayout.snapshot(d, a, limit: 100, iterations: 5))
+        #expect(s.sections == ["/ru/"])
+        #expect(Set(s.clusters.filter { $0.level == 1 }.map(\.name)) == ["/ru/s/g0/", "/ru/s/g1/", "/ru/s/g2/"])
+    }
+
+    /// Разделов больше, чем цветов: лишние – в «прочих», но каждый своим островом, а главная – рядом россыпью.
+    @Test func extraSectionsKeepTheirIslands() throws {
+        let paths = ["/"] + (0..<9).flatMap { s in (0..<(12 - s)).map { $0 == 0 ? "/s\(s)/" : "/s\(s)/\($0)" } }
+        let (d, a) = Self.site(paths, links: (1..<paths.count).map { (0, $0) })
+        let s = try #require(GraphLayout.snapshot(d, a, limit: 200, iterations: 20))
+        #expect(s.sections.count == GraphLayout.maxSections)
+        let extra = s.clusters.filter { $0.isSub && $0.section == -1 }
+        #expect(extra.count == 2 && extra.allSatisfy { !s.sections.contains($0.name) && $0.name.hasPrefix("/s") })
+        #expect(extra.reduce(1) { $0 + $1.pages } == s.sectionPages[-1])
+    }
+
     @Test func circlesArePacked() {
         let r = [5.0, 3, 3, 2, 1, 1, 8, 4], c = GraphLayout.packed(r, aspect: 1.5), disc = GraphLayout.enclosing(c, r)
         for i in r.indices {
@@ -290,6 +333,92 @@ import Testing
         #expect(all.nodes.first { $0.url == "/b/" }.map { $0.x == 1 && $0.y == 1 } == true)
         let crossing = s.edges.filter { s.nodes[Int($0.a)].section != s.nodes[Int($0.b)].section }.count
         #expect(all.edges.reduce(0) { $0 + Int($1.count) } == crossing)
+    }
+
+    // MARK: Большой граф
+
+    static func randomEdges(_ n: Int, _ count: Int) -> [GraphSnapshot.Edge] {
+        var seed: UInt64 = 42
+        func next(_ limit: Int) -> Int { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return Int(seed >> 33) % limit }
+        var pairs: Set<Int> = []
+        for _ in 0..<count {
+            let a = next(n), b = next(n)
+            if a != b { pairs.insert(min(a, b) * n + max(a, b)) }
+        }
+        return pairs.sorted().map { GraphSnapshot.Edge(a: Int32($0 / n), b: Int32($0 % n)) }
+    }
+
+    /// Графические ядра считают те же силы, что процессор: на маленьком графе, где считает процессор, ответы совпадают.
+    @Test func gpuLayoutMatchesCPU() throws {
+        let n = 120, edges = Self.randomEdges(n, 400), steps = 5, start = GraphLayout.spiral(n)
+        let attraction = min(1, 6 / max(1, 2 * Double(edges.count) / Double(n)))
+        guard let fast = GPULayout.run(x: start.x, y: start.y, edges: edges, k: (4.0 / Double(n)).squareRoot(), attraction: attraction, gravity: 2.5,
+                                       temperature: { 0.1 * (1 - Double($0) / Double(steps)) + 0.002 }, iterations: steps) else { return }
+        let cpu = GraphLayout.layout(count: n, edges: edges, iterations: steps)
+        let cx = fast.x.reduce(0, +) / Double(n), cy = fast.y.reduce(0, +) / Double(n)
+        let scale = 0.95 / zip(fast.x, fast.y).map { max(abs($0 - cx), abs($1 - cy)) }.max()!
+        for i in 0..<n { #expect(hypot((fast.x[i] - cx) * scale - cpu[i].0, (fast.y[i] - cy) * scale - cpu[i].1) < 1e-3) }
+    }
+
+    @Test func bigLayoutIsStable() {
+        let n = 900, edges = Self.randomEdges(n, 3000)
+        let a = GraphLayout.layout(count: n, edges: edges, iterations: 60), b = GraphLayout.layout(count: n, edges: edges, iterations: 60)
+        #expect(zip(a, b).allSatisfy { $0.0 == $1.0 && $0.1 == $1.1 })
+        #expect(a.allSatisfy { abs($0.0) <= 1 && abs($0.1) <= 1 })
+        // Узлы разных размеров, от 3 до 30 точек, после раздвижки не закрывают друг друга.
+        let radii = (0..<n).map { $0 < 60 ? 30.0 : 3 + Double($0 % 7) }
+        let p = GraphLayout.separated(a.map { ($0.0 * 1.6, $0.1 * 1.6) }, radii: radii)
+        var covered = 0
+        for i in 0..<n {
+            for j in (i + 1)..<n {
+                let distance = hypot(p[i].0 - p[j].0, p[i].1 - p[j].1) * GraphLayout.referenceScale
+                if distance < (radii[i] + radii[j]) * 0.97 { covered += 1 }
+            }
+        }
+        #expect(covered == 0)
+    }
+
+    @Test func pairsAndBundlesKeepEveryLink() throws {
+        let links = Self.silo + [(5, 20), (20, 5), (21, 6), (7, 40)]
+        let (d, a) = Self.site(Self.sectionPaths, links: links, menu: Self.heads)
+        let s = try #require(GraphLayout.snapshot(d, a, limit: 100, iterations: 5))
+        // Направленные ссылки графа – те же, что у расчёта веса.
+        let g = try #require(a.pageRank).graph
+        var expected: Set<SIMD2<Int32>> = [], found = expected
+        for t in 0..<g.nodeCount { for f in g.incoming(t) { expected.insert(SIMD2(g.pages[Int(f)], g.pages[t])) } }
+        for e in s.edges {
+            let x = s.nodes[Int(e.a)].pageId, y = s.nodes[Int(e.b)].pageId
+            if e.forward { found.insert(SIMD2(x, y)) }
+            if e.backward { found.insert(SIMD2(y, x)) }
+        }
+        #expect(found == expected && s.edges.allSatisfy { $0.a < $0.b })
+        // Общие линии: меню и текст вместе, каждая ссылка между разделами – один раз.
+        let section = Dictionary(uniqueKeysWithValues: s.nodes.map { ($0.pageId, $0.section) })
+        #expect(s.bundles.reduce(0) { $0 + $1.count } == expected.filter { section[$0.x] != section[$0.y] }.count)
+        #expect(!s.isDense)
+        for i in s.nodes.indices { #expect(Array(s.links(of: i)).count == s.edges.filter { Int($0.a) == i || Int($0.b) == i }.count) }
+    }
+
+    @Test func sectionOpensAsItsOwnGraph() throws {
+        #expect(GraphLayout.section(of: "https://site.test/catalog/phones/x1", in: "/catalog/") == "/catalog/phones/")
+        #expect(GraphLayout.section(of: "https://site.test/catalog/x1", in: "/catalog/") == "/catalog/")
+        #expect(GraphLayout.section(of: "https://site.test/catalog/", in: "/catalog/") == "/catalog/")
+        #expect(GraphLayout.parent(of: "/catalog/phones/") == "/catalog/" && GraphLayout.parent(of: "/catalog/") == "/")
+        let paths = Self.sectionPaths + (0..<6).map { "/a/x/\($0)" } + (0..<4).map { "/a/y/\($0)" } + ["/e/", "/e/1", "/e/2", "/cart/"]
+        let (d, a) = Self.site(paths, links: Self.silo + [(0, 71), (71, 72), (71, 73)], menu: Self.heads + [74])
+        let s = try #require(GraphLayout.snapshot(d, a, limit: 200, root: "/a/", iterations: 5))
+        #expect(s.root == "/a/" && s.available == 25 && s.nodes.count == 25 && s.total == a.pageRank?.graph.nodeCount)
+        #expect(s.nodes.allSatisfy { $0.url.contains("/a/") })
+        #expect(Set(s.sections) == ["/a/", "/a/x/", "/a/y/"] && s.sectionPages[-1] == nil)
+        let inX = try #require(s.nodes.first { $0.url.contains("/a/x/") }), own = try #require(s.nodes.first { $0.url.hasSuffix("/a/p1") })
+        #expect(s.section(toOpen: inX) == "/a/x/" && s.section(toOpen: own) == nil)
+        // На графе всего сайта из раздела /e/ видна одна страница: она в «прочих», но раздел открывается. Корзина – нет.
+        let top = try #require(GraphLayout.snapshot(d, a, limit: 200, iterations: 5))
+        let few = (1...top.nodes.count).lazy.compactMap { GraphLayout.snapshot(d, a, limit: $0, iterations: 1) }.first { g in g.nodes.contains { $0.url.contains("/e/") } }
+        let e = try #require(few?.nodes.first { $0.url.contains("/e/") })
+        #expect(e.section == -1 && few?.section(toOpen: e) == "/e/")
+        #expect(top.section(toOpen: try #require(top.nodes.first { $0.url.hasSuffix("/cart/") })) == nil)
+        #expect(GraphLayout.snapshot(d, a, limit: 200, root: "/нет/", iterations: 1)?.nodes.isEmpty == true)
     }
 
     // MARK: Шкала веса

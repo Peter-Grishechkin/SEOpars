@@ -40,13 +40,42 @@ public struct GraphSnapshot: Sendable {
         public var name: String
         /// Индекс в `sections`, -1 – «прочие».
         public var section: Int
-        /// Подраздел – второй сегмент пути внутри раздела.
-        public var isSub: Bool
+        /// 0 – раздел, 1 – подраздел в нём, 2 – группа в подразделе и так далее.
+        public var level: Int
+        public var isSub: Bool { level > 0 }
         public var pages: Int
         /// Центр и радиус в единицах раскладки.
         public var x = 0.0
         public var y = 0.0
         public var radius = 0.0
+    }
+
+    /// Все ссылки между двумя разделами, для общей линии: меню, подвал и ссылки из текста.
+    public struct Bundle: Sendable, Equatable {
+        /// Индексы в `sections`, -1 – «прочие». `a` < `b`.
+        public var a: Int
+        public var b: Int
+        public var count: Int
+    }
+
+    /// Связи каждого узла: индексы в `edges` подряд. Без них выбор страницы перебирал бы миллионы связей каждый кадр.
+    public struct Incidence: Sendable {
+        var start: [Int32] = [0]
+        var edge: [Int32] = []
+
+        init(nodes: Int, edges: [Edge]) {
+            start = [Int32](repeating: 0, count: nodes + 1)
+            for e in edges { start[Int(e.a) + 1] += 1; start[Int(e.b) + 1] += 1 }
+            for i in 0..<nodes { start[i + 1] += start[i] }
+            var fill = start
+            edge = [Int32](repeating: 0, count: 2 * edges.count)
+            for (k, e) in edges.enumerated() {
+                edge[Int(fill[Int(e.a)])] = Int32(k)
+                fill[Int(e.a)] += 1
+                edge[Int(fill[Int(e.b)])] = Int32(k)
+                fill[Int(e.b)] += 1
+            }
+        }
     }
 
     /// Свой у каждого вида: по нему вью понимает, что граф не менялся, и не перерисовывает связи.
@@ -61,21 +90,53 @@ public struct GraphSnapshot: Sendable {
     public var sections: [String] = []
     /// Страниц с весом всего.
     public var total = 0
+    /// Из них можно показать: без сирот, а у графа раздела – только его страницы.
+    public var available = 0
+    /// Сколько страниц просили показать.
+    public var limit = 0
+    /// Что показано: `/` – весь сайт, `/catalog/` – один раздел.
+    public var root = "/"
+    /// Ссылок между разделами. Когда всех связей слишком много (`isDense`), рисуются они, а не каждая связь.
+    public var bundles: [Bundle] = []
+    public var isDense = false
+    var incidence = Incidence(nodes: 0, edges: [])
     public var sizes = NodeSizes([])
-    /// Сначала разделы, потом подразделы. Пусто, если группа на графе одна.
+    /// Сначала разделы, потом подразделы, за ними – группы глубже. Пусто, если группа на графе одна.
     public var clusters: [Cluster] = []
     /// Половина ширины раскладки; половина высоты – 1.
     public var halfWidth = 1.0
     /// Страниц на графе в каждом разделе, -1 – «прочие». Раздел из одной страницы не сворачивается.
     public var sectionPages: [Int: Int] = [:]
+    /// Страницы из «прочих», у которых на сайте есть свой раздел: в легенду он не поместился или на графе из него одна
+    /// страница. Открыть его всё равно можно.
+    var hiddenSections: [Int32: String] = [:]
+
+    /// Раздел страницы, который можно открыть отдельным графом. Страницы прямо в открытом разделе – уже здесь.
+    public func section(toOpen node: Node) -> String? {
+        let name = node.section >= 0 ? sectionName(node.section) : hiddenSections[node.pageId]
+        return name == root ? nil : name
+    }
+
+    /// Отпечаток раскладки: другое число страниц, другой раздел или новые страницы – другой отпечаток, а те же данные дают
+    /// тот же. По нему видно, что узлы, сдвинутые руками, относятся к прежней раскладке.
+    public var signature: Int {
+        var h = Hasher()
+        for n in nodes { h.combine(n.pageId); h.combine(n.x); h.combine(n.y) }
+        return h.finalize()
+    }
 
     /// Входящие, исходящие и взаимные связи узла (взаимная – ни в одном из двух первых чисел).
     public func linkCounts(of node: Int) -> (incoming: Int, outgoing: Int, mutual: Int) {
         var r = (incoming: 0, outgoing: 0, mutual: 0)
-        for e in edges where Int(e.a) == node || Int(e.b) == node {
+        for e in links(of: node) {
             if e.forward && e.backward { r.mutual += 1 } else if e.forward == (Int(e.a) == node) { r.outgoing += 1 } else { r.incoming += 1 }
         }
         return r
+    }
+
+    /// Связи одного узла.
+    public func links(of node: Int) -> LazyMapSequence<ArraySlice<Int32>, Edge> {
+        incidence.edge[Int(incidence.start[node])..<Int(incidence.start[node + 1])].lazy.map { edges[Int($0)] }
     }
 
     /// Имя раздела по индексу узла: -1 – «прочие».
@@ -131,18 +192,26 @@ public struct GraphSnapshot: Sendable {
         for (i, e) in all.enumerated() { if let o = e.old { slot[o] = Int32(i) } else { groupSlot[e.node.section] = Int32(i) } }
         for i in nodes.indices where slot[i] < 0 { slot[i] = groupSlot[nodes[i].section] ?? -1 }
 
-        var merged: [SIMD2<Int32>: Edge] = [:]
+        // Порядок страниц не изменился, поэтому связи без групп остаются по порядку. Связи групп склеиваются по второму концу.
+        var plain: [Edge] = [], merged: [Int32: [Edge?]] = [:]
+        plain.reserveCapacity(edges.count)
+        for g in groupSlot.values { merged[g] = [Edge?](repeating: nil, count: all.count) }
+        let isGroup = s.nodes.map(\.isGroup)
         for e in edges {
             let a = slot[Int(e.a)], b = slot[Int(e.b)]
             if a == b { continue }
-            let straight = a < b
-            var m = merged[SIMD2(min(a, b), max(a, b))] ?? Edge(a: min(a, b), b: max(a, b), forward: false, backward: false, count: 0)
-            m.forward = m.forward || (straight ? e.forward : e.backward)
-            m.backward = m.backward || (straight ? e.backward : e.forward)
-            m.count += e.count
-            merged[SIMD2(m.a, m.b)] = m
+            let low = min(a, b), high = max(a, b), straight = a < b
+            let there = straight ? e.forward : e.backward, back = straight ? e.backward : e.forward
+            guard isGroup[Int(low)] || isGroup[Int(high)] else {
+                plain.append(Edge(a: low, b: high, forward: there, backward: back, count: e.count))
+                continue
+            }
+            let g = isGroup[Int(low)] ? low : high, other = Int(g == low ? high : low)
+            let old = merged[g]![other]
+            merged[g]![other] = Edge(a: low, b: high, forward: there || old?.forward == true, backward: back || old?.backward == true, count: e.count + (old?.count ?? 0))
         }
-        s.edges = merged.values.sorted { $0.a != $1.a ? $0.a < $1.a : $0.b < $1.b }
+        s.edges = plain + merged.keys.sorted().flatMap { merged[$0]!.compactMap { $0 } }
+        s.incidence = Incidence(nodes: s.nodes.count, edges: s.edges)
         return s
     }
 
@@ -184,41 +253,60 @@ public enum GraphLayout {
     /// Цветов в легенде: больше на графе не различить.
     public static let maxSections = 7
 
-    /// Раздел адреса – первый сегмент пути: `/catalog/phones` → `/catalog/`, главная и файлы в корне – `/`.
-    public static func section(of url: String) -> String {
-        guard let path = URLComponents(string: url)?.percentEncodedPath else { return "/" }
-        let parts = path.split(separator: "/", omittingEmptySubsequences: true)
-        guard parts.count > 1 || path.hasSuffix("/"), let first = parts.first else { return "/" }
-        let s = String(first)
-        return "/" + (s.removingPercentEncoding ?? s) + "/"
+    private static func segments(of url: String) -> (parts: [String], slash: Bool) {
+        guard let path = URLComponents(string: url)?.percentEncodedPath else { return ([], true) }
+        return (path.split(separator: "/", omittingEmptySubsequences: true).map { $0.removingPercentEncoding ?? String($0) }, path.hasSuffix("/"))
     }
 
-    /// Подраздел – два первых сегмента: `/catalog/phones/x1` и сама `/catalog/phones` → `/catalog/phones/`.
-    static func subsection(of url: String) -> String? {
-        guard let path = URLComponents(string: url)?.percentEncodedPath else { return nil }
-        let parts = path.split(separator: "/", omittingEmptySubsequences: true).prefix(2).map(String.init)
-        return parts.count == 2 ? "/" + parts.map { $0.removingPercentEncoding ?? $0 }.joined(separator: "/") + "/" : nil
+    private static func folder(_ parts: ArraySlice<String>) -> String { parts.isEmpty ? "/" : "/" + parts.joined(separator: "/") + "/" }
+
+    /// Сегментов в адресе раздела: у `/` – 0, у `/catalog/` – 1.
+    static func level(_ root: String) -> Int { root.split(separator: "/").count }
+
+    /// Раздел адреса – сегмент пути после `root`: `/catalog/phones` → `/catalog/`, главная и файлы в корне – `/`.
+    /// Внутри `/catalog/`: `/catalog/phones/x1` → `/catalog/phones/`, а `/catalog/` и `/catalog/x1` – сам `/catalog/`.
+    public static func section(of url: String, in root: String = "/") -> String {
+        let (parts, slash) = segments(of: url), next = level(root) + 1
+        return parts.count > next || (parts.count == next && slash) ? folder(parts[..<next]) : folder(parts[..<min(next - 1, parts.count)])
     }
 
-    /// Самые весомые `limit` страниц и рёбра между ними, с раскладкой. nil – веса нет (режим списка URL).
-    public static func snapshot(_ data: CrawlData, _ a: CrawlAnalysis, limit: Int, iterations: Int = 300) -> GraphSnapshot? {
+    /// Раздел, внутри которого лежит `root`: у `/catalog/phones/` – `/catalog/`.
+    public static func parent(of root: String) -> String { folder(root.split(separator: "/").map(String.init).dropLast()) }
+
+    /// Связей больше – на графе вместо каждой рисуются общие линии между разделами. 60 тысяч линий – около 20 мс (замер
+    /// 2026-12-20), это один кадр; дальше граф замирал бы при каждой смене масштаба, а линии сливались бы в серое пятно.
+    static let maxLines = 60_000
+    /// Больше на график не берётся и в режиме «Все».
+    public static let maxNodes = 20_000
+
+    /// Самые весомые `limit` страниц и рёбра между ними, с раскладкой. `root` – раздел, который показать вместо всего сайта:
+    /// его подразделы тогда – острова со своими цветами. nil – веса нет (режим списка URL).
+    public static func snapshot(_ data: CrawlData, _ a: CrawlAnalysis, limit: Int, root: String = "/", iterations: Int = 300) -> GraphSnapshot? {
         guard let pr = a.pageRank else { return nil }
         let g = pr.graph
         var s = GraphSnapshot()
         s.total = g.nodeCount
         // Сироты на холст не идут: связей у них нет, раскладка унесла бы их к краю.
         let orphanIds = Set(a.issues[.orphanPages] ?? [])
-        let top = (0..<g.nodeCount).filter { !orphanIds.contains(g.pages[$0]) }
-            .sorted { pr.weight[$0] != pr.weight[$1] ? pr.weight[$0] > pr.weight[$1] : g.pages[$0] < g.pages[$1] }.prefix(limit)
+        let above = parent(of: root)
+        let candidates = (0..<g.nodeCount).filter { !orphanIds.contains(g.pages[$0]) && (root == "/" || section(of: data.url(g.pages[$0]), in: above) == root) }
+        s.root = root
+        s.limit = limit
+        s.available = candidates.count
+        let top = Array(candidates.sorted { pr.weight[$0] != pr.weight[$1] ? pr.weight[$0] > pr.weight[$1] : g.pages[$0] < g.pages[$1] }.prefix(min(limit, maxNodes)))
         var slot = [Int32](repeating: -1, count: g.nodeCount)
         for (i, n) in top.enumerated() { slot[n] = Int32(i) }
 
         // Разделы: по сумме веса показанных страниц, в легенду – первые maxSections. Раздел из одной страницы – не раздел:
         // такие страницы (главная, контакты, корзина) стоят вместе, в «прочих».
-        let names = top.map { section(of: data.url(g.pages[$0])) }
-        var sum: [String: Double] = [:]
-        let pagesIn = Dictionary(grouping: names, by: { $0 }).mapValues(\.count)
-        for (i, n) in top.enumerated() where pagesIn[names[i], default: 0] > 1 { sum[names[i], default: 0] += pr.weight[n] }
+        // Внутри раздела одиночные – это его собственные страницы, они под его именем.
+        var names = top.map { section(of: data.url(g.pages[$0]), in: root) }
+        var sum: [String: Double] = [:], pagesIn = Dictionary(grouping: names, by: { $0 }).mapValues(\.count)
+        if root != "/" {
+            for i in names.indices where pagesIn[names[i]] == 1 { names[i] = root }
+            pagesIn = Dictionary(grouping: names, by: { $0 }).mapValues(\.count)
+        }
+        for (i, n) in top.enumerated() where pagesIn[names[i], default: 0] > 1 || names[i] == root && root != "/" { sum[names[i], default: 0] += pr.weight[n] }
         s.sections = sum.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }.prefix(maxSections).map(\.key)
         let sectionIndex = Dictionary(uniqueKeysWithValues: s.sections.enumerated().map { ($1, $0) })
 
@@ -229,87 +317,171 @@ public enum GraphLayout {
         }
         s.nodes = top.enumerated().map { node($1, section: names[$0]) }
         s.sectionPages = s.nodes.reduce(into: [:]) { $0[$1.section, default: 0] += 1 }
+        if s.sectionPages[-1] != nil {
+            let whole = Dictionary(grouping: candidates.map { section(of: data.url(g.pages[$0]), in: root) }, by: { $0 }).mapValues(\.count)
+            for (i, n) in s.nodes.enumerated() where n.section < 0 && names[i] != root && whole[names[i], default: 0] > 1 { s.hiddenSections[n.pageId] = names[i] }
+        }
         s.sizes = NodeSizes(s.nodes.map(\.weight))
 
-        // Ссылка j → i: у пары (меньший, больший) «вперёд» – от меньшего к большему.
-        var edges: [SIMD2<Int32>: GraphSnapshot.Edge] = [:]
-        for (t, n) in top.enumerated() {
-            let i = Int32(t)
-            for src in g.incoming(n) where slot[Int(src)] >= 0 {
-                let j = slot[Int(src)]
-                let key = SIMD2(min(i, j), max(i, j))
-                var e = edges[key] ?? GraphSnapshot.Edge(a: key.x, b: key.y, forward: false, backward: false)
-                if j < i { e.forward = true } else { e.backward = true }
-                edges[key] = e
-            }
-        }
-        s.edges = edges.values.sorted { $0.a != $1.a ? $0.a < $1.a : $0.b < $1.b }
+        s.edges = pairs(top.map { g.incoming($0).lazy.map { slot[Int($0)] }.filter { $0 >= 0 } })
+        s.incidence = GraphSnapshot.Incidence(nodes: s.nodes.count, edges: s.edges)
+        s.isDense = s.edges.count > maxLines
+        s.bundles = bundles(s)
 
         arrange(&s, iterations: iterations)
         return s
     }
 
+    /// Связи пар узлов по входящим каждого: по возрастанию (a, b), a < b. «Вперёд» – ссылка a → b.
+    static func pairs(_ incoming: [[Int32]]) -> [GraphSnapshot.Edge] {
+        let n = incoming.count
+        var start = [Int32](repeating: 0, count: n + 1)
+        for list in incoming { for j in list { start[Int(j) + 1] += 1 } }
+        for i in 0..<n { start[i + 1] += start[i] }
+        var fill = start, out = [Int32](repeating: 0, count: Int(start[n]))
+        for (i, list) in incoming.enumerated() { for j in list { out[Int(fill[Int(j)])] = Int32(i); fill[Int(j)] += 1 } }
+        // Для каждого a – вторые концы b > a: 1 – есть ссылка a → b, 2 – b → a.
+        var seen = [UInt8](repeating: 0, count: n), ends: [Int32] = [], edges: [GraphSnapshot.Edge] = []
+        edges.reserveCapacity(out.count)
+        for a in 0..<n {
+            ends.removeAll(keepingCapacity: true)
+            func mark(_ b: Int32, _ bit: UInt8) {
+                guard Int(b) > a else { return }
+                if seen[Int(b)] == 0 { ends.append(b) }
+                seen[Int(b)] |= bit
+            }
+            for b in out[Int(start[a])..<Int(start[a + 1])] { mark(b, 1) }
+            for b in incoming[a] { mark(b, 2) }
+            ends.sort()
+            for b in ends {
+                edges.append(GraphSnapshot.Edge(a: Int32(a), b: b, forward: seen[Int(b)] & 1 != 0, backward: seen[Int(b)] & 2 != 0))
+                seen[Int(b)] = 0
+            }
+        }
+        return edges
+    }
+
+    private static func bundles(_ s: GraphSnapshot) -> [GraphSnapshot.Bundle] {
+        let side = s.sections.count + 1, section = s.nodes.map { $0.section + 1 }
+        var count = [Int](repeating: 0, count: side * side)
+        for e in s.edges {
+            let a = section[Int(e.a)], b = section[Int(e.b)]
+            if a != b { count[min(a, b) * side + max(a, b)] += (e.forward ? 1 : 0) + (e.backward ? 1 : 0) }
+        }
+        return count.indices.filter { count[$0] > 0 }.map { GraphSnapshot.Bundle(a: $0 / side - 1, b: $0 % side - 1, count: count[$0]) }
+    }
+
     // MARK: Острова
 
-    /// Подраздел – от стольких страниц, и не больше стольких в разделе: остальные стоят в разделе россыпью.
-    static let minSubsection = 3
-    static let maxSubsections = 12
+    /// Группа внутри раздела – папка адреса от стольких страниц.
+    static let minGroup = 3
+    /// Подраздел, в котором показано столько страниц, делится дальше, по следующей папке. Поэтому групп и уровней тем
+    /// больше, чем больше страниц на графе: в топ-500 хватает подразделов, на 20 000 видны и папки внутри них.
+    static let splitFrom = 100
+    /// Папок в одной группе не больше: остальные страницы стоят в ней россыпью.
+    static let maxGroups = 60
     /// Во сколько раз раскладка шире, чем выше: окно графа вытянуто по горизонтали.
     static let aspect = 1.5
     /// Просвет между узлами соседних островов и место под подпись острова, в точках при `referenceScale`.
     static let clusterGap = 9.0
 
-    /// Раскладка островами: страницы раздела стоят вместе, внутри раздела – подразделы. Силовая раскладка на весь граф
-    /// группы не показывает: сквозное меню связывает каждую страницу с каждой, и получается ровный круг. Поэтому она
-    /// работает внутри острова – по всем ссылкам между его страницами, а острова встают вплотную, крупные – в середине.
-    /// shortcut: раздел без подразделов в адресах (все товары в `/catalog/product/`) остаётся одним островом; делить
-    /// его по ссылкам – когда понадобится.
+    /// Папка адреса: её страницы россыпью и папки внутри.
+    private struct Folder {
+        var name: String
+        var level: Int
+        var loose: [Int] = []
+        var inner: [Folder] = []
+        var members: [Int] { loose + inner.flatMap(\.members) }
+    }
+
+    /// Делит страницы папки `name` по следующему сегменту пути. `paths` – сегменты адресов всех узлов.
+    private static func folder(_ name: String, _ members: [Int], level: Int, _ paths: [[String]]) -> Folder {
+        var f = Folder(name: name, level: level)
+        let depth = Self.level(name) + 1
+        let inner = level > 0 && members.count < splitFrom ? [:]
+            : Dictionary(grouping: members.filter { paths[$0].count >= depth }, by: { folder(paths[$0][..<depth]) })
+        fill(&f, members, inner, paths)
+        return f
+    }
+
+    /// Крупные папки – группами, мелочь и собственные страницы – россыпью. Папка, в которой лежит всё, не делит ничего:
+    /// вместо неё – сразу то, что внутри.
+    private static func fill(_ f: inout Folder, _ members: [Int], _ groups: [String: [Int]], _ paths: [[String]]) {
+        if let only = groups.first(where: { $0.value.count == members.count }) {
+            let deeper = folder(only.key, members, level: f.level, paths)
+            (f.loose, f.inner) = (deeper.loose, deeper.inner)
+            return
+        }
+        let chosen = groups.filter { $0.value.count >= minGroup }
+            .sorted { $0.value.count != $1.value.count ? $0.value.count > $1.value.count : $0.key < $1.key }.prefix(maxGroups)
+        let taken = Set(chosen.flatMap(\.value))
+        f.loose = members.filter { !taken.contains($0) }
+        f.inner = chosen.map { folder($0.key, $0.value, level: f.level + 1, paths) }
+    }
+
+    /// Раскладка островами: страницы раздела стоят вместе, внутри раздела – подразделы, внутри крупных подразделов – их
+    /// папки. Группы строятся заново по тем страницам, что показаны. Силовая раскладка на весь граф группы не показывает:
+    /// сквозное меню связывает каждую страницу с каждой, и получается ровный круг. Поэтому она работает внутри острова –
+    /// по всем ссылкам между его страницами, а острова встают вплотную, крупные – в середине.
+    /// shortcut: папка без папок внутри (все товары в `/catalog/product/`) остаётся одним островом; делить её по ссылкам –
+    /// когда понадобится.
     static func arrange(_ s: inout GraphSnapshot, iterations: Int) {
         let n = s.nodes.count
         guard n > 0 else { return }
-        let radii = s.nodes.map { s.sizes.radius($0.weight) }
-        // Раздел → его подразделы и страницы россыпью.
-        struct Leaf { var name: String?; var members: [Int] }
-        var leaves: [Leaf] = [], sections: [(section: Int, leaves: [Int])] = []
-        for (section, members) in Dictionary(grouping: s.nodes.indices, by: { s.nodes[$0].section }).sorted(by: { $0.key < $1.key }) {
-            let sub = members.map { section < 0 ? nil : subsection(of: s.nodes[$0].url) }
-            let named = Dictionary(grouping: sub.indices.filter { sub[$0] != nil }, by: { sub[$0]! }).filter { $0.value.count >= minSubsection && $0.value.count < members.count }
-                .sorted { $0.value.count != $1.value.count ? $0.value.count > $1.value.count : $0.key < $1.key }.prefix(maxSubsections)
-            let first = leaves.count
-            leaves += named.map { Leaf(name: $0.key, members: $0.value.map { members[$0] }) }
-            let taken = Set(named.flatMap { $0.value })
-            let loose = members.indices.filter { !taken.contains($0) }.map { members[$0] }
-            if !loose.isEmpty { leaves.append(Leaf(name: nil, members: loose)) }
-            sections.append((section, Array(first..<leaves.count)))
+        let radii = s.nodes.map { s.sizes.radius($0.weight) }, paths = s.nodes.map { segments(of: $0.url).parts }
+        let sections: [(section: Int, folder: Folder)] = Dictionary(grouping: s.nodes.indices, by: { s.nodes[$0].section }).sorted { $0.key < $1.key }.map { section, members in
+            guard section < 0 else { return (section, folder(s.sectionName(section), members, level: 0, paths)) }
+            // В «прочих» – разделы, которым не хватило цвета: у них свои острова, а одиночные страницы – россыпью.
+            var rest = Folder(name: GraphSnapshot.otherSections, level: 0)
+            let own = members.map { self.section(of: s.nodes[$0].url, in: s.root) }
+            fill(&rest, members, Dictionary(grouping: members.indices.filter { own[$0] != s.root }, by: { own[$0] }).mapValues { $0.map { members[$0] } }, paths)
+            return (section, rest)
         }
+        // Ссылки внутри каждой россыпи.
+        var leaves: [[Int]] = []
+        func collect(_ f: Folder) { if !f.loose.isEmpty { leaves.append(f.loose) }; f.inner.forEach(collect) }
+        sections.forEach { collect($0.folder) }
         var leafOf = [Int](repeating: 0, count: n), slot = leafOf
-        for (l, leaf) in leaves.enumerated() { for (k, i) in leaf.members.enumerated() { (leafOf[i], slot[i]) = (l, k) } }
+        for (l, leaf) in leaves.enumerated() { for (k, i) in leaf.enumerated() { (leafOf[i], slot[i]) = (l, k) } }
         var inner = [[GraphSnapshot.Edge]](repeating: [], count: leaves.count)
         for e in s.edges where leafOf[Int(e.a)] == leafOf[Int(e.b)] {
             inner[leafOf[Int(e.a)]].append(GraphSnapshot.Edge(a: Int32(slot[Int(e.a)]), b: Int32(slot[Int(e.b)])))
         }
 
-        // Внутри острова: силовая раскладка, сжатая до площади узлов, и раздвижка. Всё в точках.
-        var at = [SIMD2<Double>](repeating: .zero, count: n), leafRadius: [Double] = []
-        for (l, leaf) in leaves.enumerated() {
-            let r = leaf.members.map { radii[$0] }
-            let size = (r.reduce(0) { $0 + ($1 + 2) * ($1 + 2) } / 0.75).squareRoot() / referenceScale
-            let spread = fitted(layout(count: r.count, edges: inner[l], iterations: iterations)).map { ($0.0 * size, $0.1 * size) }
-            let p = separated(spread, radii: r.map { $0 + 1 }).map { SIMD2($0.0, $0.1) * referenceScale }
-            let disc = enclosing(p, r)
-            leafRadius.append(disc.radius)
-            for (k, i) in leaf.members.enumerated() { at[i] = p[k] - disc.center }
+        // Всё в точках, от середины своей группы. Группа ставит внутри себя россыпь и папки и сдвигает их целиком.
+        var at = [SIMD2<Double>](repeating: .zero, count: n), clusters: [GraphSnapshot.Cluster] = []
+        func place(_ f: Folder, _ section: Int) -> Double {
+            var discs: [Double] = [], parts: [(members: [Int], clusters: Range<Int>)] = []
+            if !f.loose.isEmpty {
+                // Силовая раскладка, сжатая до площади узлов, и раздвижка.
+                let r = f.loose.map { radii[$0] }, size = (r.reduce(0) { $0 + ($1 + 2) * ($1 + 2) } / 0.75).squareRoot() / referenceScale
+                let spread = fitted(layout(count: r.count, edges: inner[leafOf[f.loose[0]]], iterations: iterations)).map { ($0.0 * size, $0.1 * size) }
+                let p = separated(spread, radii: r.map { $0 + 1 }).map { SIMD2($0.0, $0.1) * referenceScale }, disc = enclosing(p, r)
+                for (k, i) in f.loose.enumerated() { at[i] = p[k] - disc.center }
+                discs.append(disc.radius + 2)
+                parts.append((f.loose, 0..<0))
+            }
+            for child in f.inner {
+                let from = clusters.count, radius = place(child, section), members = child.members
+                clusters.append(.init(name: child.name, section: section, level: child.level, pages: members.count, radius: radius + 3))
+                discs.append(radius + clusterGap)
+                parts.append((members, from..<clusters.count))
+            }
+            let c = packed(discs), disc = enclosing(c, discs)
+            for (k, part) in parts.enumerated() {
+                let shift = c[k] - disc.center
+                for i in part.members { at[i] += shift }
+                for i in part.clusters { clusters[i].x += shift.x; clusters[i].y += shift.y }
+            }
+            return disc.radius
         }
-        // Подразделы – в раздел, разделы – в граф.
-        var leafAt = [SIMD2<Double>](repeating: .zero, count: leaves.count), sectionRadius: [Double] = []
-        for (_, ls) in sections {
-            let rs = ls.map { leafRadius[$0] + (leaves[$0].name == nil ? 2 : clusterGap) }
-            let c = packed(rs)
-            let disc = enclosing(c, rs)
-            for (k, l) in ls.enumerated() { leafAt[l] = c[k] - disc.center }
-            sectionRadius.append(disc.radius + 3)
+        var ranges: [Range<Int>] = [], outer: [Double] = []
+        for (section, f) in sections {
+            let from = clusters.count, radius = place(f, section)
+            clusters.append(.init(name: f.name, section: section, level: 0, pages: f.members.count, radius: radius + 3))
+            ranges.append(from..<clusters.count)
+            outer.append(radius + 3 + clusterGap)
         }
-        let outer = sectionRadius.map { $0 + clusterGap }
         let centers = packed(outer, aspect: aspect)
         let (low, high) = bounds(centers, outer)
         let middle = (low + high) / 2, half = (high - low) / 2
@@ -317,19 +489,14 @@ public enum GraphLayout {
         s.halfWidth = max(1, half.x / unit)
         // Узлов мало – острова расходятся на всё окно, но сами узлы больше обычного не растут.
         s.sizes.scale = min(1, referenceScale / unit)
-        for (k, (section, ls)) in sections.enumerated() {
-            let c = (centers[k] - middle) / unit
-            for l in ls {
-                let q = c + leafAt[l] / unit
-                for i in leaves[l].members { (s.nodes[i].x, s.nodes[i].y) = (q.x + at[i].x / unit, q.y + at[i].y / unit) }
-                guard let name = leaves[l].name else { continue }
-                s.clusters.append(.init(name: name, section: section, isSub: true, pages: leaves[l].members.count, x: q.x, y: q.y, radius: (leafRadius[l] + 3) / unit))
+        for (k, (_, f)) in sections.enumerated() {
+            let c = centers[k] - middle
+            for i in f.members { (s.nodes[i].x, s.nodes[i].y) = ((c.x + at[i].x) / unit, (c.y + at[i].y) / unit) }
+            for i in ranges[k] {
+                (clusters[i].x, clusters[i].y, clusters[i].radius) = ((c.x + clusters[i].x) / unit, (c.y + clusters[i].y) / unit, clusters[i].radius / unit)
             }
-            s.clusters.append(.init(name: s.sectionName(section), section: section, isSub: false, pages: s.sectionPages[section, default: 0],
-                                    x: c.x, y: c.y, radius: sectionRadius[k] / unit))
         }
-        s.clusters = s.clusters.filter { !$0.isSub } + s.clusters.filter(\.isSub)
-        if s.clusters.count == 1 { s.clusters = [] }
+        s.clusters = clusters.count == 1 ? [] : clusters.enumerated().sorted { ($0.element.level, $0.offset) < ($1.element.level, $1.offset) }.map(\.element)
         for i in s.nodes.indices { s.nodes[i].radius = s.sizes.radius(s.nodes[i].weight) }
     }
 
@@ -359,7 +526,9 @@ public enum GraphLayout {
 
     /// Круги вплотную без наложений: от крупного к мелкому, каждый касается двух уже стоящих – там, где весь набор
     /// остаётся самым тесным: в круге или, если задан `aspect`, в прямоугольнике с такими сторонами.
-    /// O(n⁴): рассчитано на десяток-другой кругов.
+    /// O(n⁴): рассчитано на десяток-другой кругов; когда их больше `tightest`, мелкие встают просто поближе к середине.
+    private static let tightest = 16
+
     static func packed(_ r: [Double], aspect: Double? = nil) -> [SIMD2<Double>] {
         var c = [SIMD2<Double>](repeating: .zero, count: r.count), placed: [Int] = []
         for i in r.indices.sorted(by: { r[$0] != r[$1] ? r[$0] > r[$1] : $0 < $1 }) {
@@ -368,6 +537,7 @@ public enum GraphLayout {
             // Запасное место – справа от всех: годится всегда.
             let others = placed.map { c[$0] }, radii = placed.map { r[$0] } + [r[i]]
             func size(_ p: SIMD2<Double>) -> Double {
+                if placed.count > tightest { return 0 }
                 guard let aspect else { return enclosing(others + [p], radii, steps: 40).radius }
                 let (low, high) = bounds(others + [p], radii)
                 return max(high.y - low.y, (high.x - low.x) / aspect) / 2
@@ -398,33 +568,86 @@ public enum GraphLayout {
     /// Раздвигает узлы, которые закрывают друг друга: иначе крупные сходятся в центре в одно пятно, и ни веса
     /// внутри, ни самих узлов не видно. Радиусы – в точках при `referenceScale`. `around` – раздвигать только от этих
     /// узлов (nil – все пары), `pinned` – не двигать.
-    static func separated(_ pos: [(Double, Double)], radii: [Double], around: [Int]? = nil, pinned: Set<Int> = [], passes: Int = 200) -> [(Double, Double)] {
+    static func separated(_ pos: [(Double, Double)], radii: [Double], around: [Int]? = nil, pinned: Set<Int> = [], passes: Int = 800) -> [(Double, Double)] {
         var p = pos.map { SIMD2($0.0, $0.1) }
         let r = radii.map { ($0 + 1) / referenceScale }
-        let centers = Set(around ?? [])
+        /// Раздвигает пару, если она налезает. Крупный узел двигается меньше мелкого, закреплённый – никак.
+        func part(_ i: Int, _ j: Int) -> Bool {
+            let need = r[i] + r[j]
+            var d = p[i] - p[j]
+            if abs(d.x) >= need || abs(d.y) >= need { return false }
+            var len = (d * d).sum().squareRoot()
+            if len >= need { return false }
+            if len < 1e-9 { d = SIMD2(Double((i * 7 + j) % 13 - 6), 1) * 1e-6; len = (d * d).sum().squareRoot() }
+            let held = (pinned.contains(i), pinned.contains(j))
+            if held == (true, true) { return false }
+            let push = d / len * (need - len), share = held.0 ? 0 : held.1 ? 1 : r[j] * r[j] / (r[i] * r[i] + r[j] * r[j])
+            p[i] += push * share
+            p[j] -= push * (1 - share)
+            return true
+        }
+        guard let around else {
+            for _ in 0..<passes {
+                var touched = false
+                for (i, j) in neighbours(p, r) where part(i, j) { touched = true }
+                if !touched { break }
+            }
+            return p.map { ($0.x, $0.y) }
+        }
+        let centers = Set(around)
         for _ in 0..<passes {
             var touched = false
-            for i in around ?? Array(p.indices) {
-                for j in (around == nil ? i + 1 : 0)..<max(p.count, i + 1) {
-                    if around != nil, j == i || (j < i && centers.contains(j)) { continue }
-                    let need = r[i] + r[j]
-                    var d = p[i] - p[j]
-                    if abs(d.x) >= need || abs(d.y) >= need { continue }
-                    var len = (d * d).sum().squareRoot()
-                    if len >= need { continue }
-                    if len < 1e-9 { d = SIMD2(Double((i * 7 + j) % 13 - 6), 1) * 1e-6; len = (d * d).sum().squareRoot() }
-                    // Крупный узел двигается меньше мелкого, закреплённый – никак.
-                    let held = (pinned.contains(i), pinned.contains(j))
-                    if held == (true, true) { continue }
-                    let push = d / len * (need - len), share = held.0 ? 0 : held.1 ? 1 : r[j] / need
-                    p[i] += push * share
-                    p[j] -= push * (1 - share)
-                    touched = true
-                }
+            for i in around {
+                for j in p.indices where j != i && !(j < i && centers.contains(j)) && part(i, j) { touched = true }
             }
             if !touched { break }
         }
         return p.map { ($0.x, $0.y) }
+    }
+
+    /// Пары узлов, которые налезают друг на друга. Узлы одного размера (с точностью до двух раз) лежат в своей сетке,
+    /// ячейка – с самый крупный из них: каждый смотрит только на соседние ячейки, а не на все остальные узлы.
+    private static func neighbours(_ p: [SIMD2<Double>], _ r: [Double]) -> [(Int, Int)] {
+        guard let smallest = r.min(), smallest > 0 else { return [] }
+        let level = r.map { Int(log2($0 / smallest)) }
+        struct Grid { var cell: Double; var low: SIMD2<Double>; var columns: Int; var rows: Int; var head: [Int32] }
+        var grids: [Int: Grid] = [:], next = [Int32](repeating: -1, count: p.count)
+        for (k, members) in Dictionary(grouping: p.indices, by: { level[$0] }) {
+            let low = members.reduce(p[members[0]]) { pointwiseMin($0, p[$1]) }, high = members.reduce(p[members[0]]) { pointwiseMax($0, p[$1]) }
+            let size = high - low, area = max(size.x, 1e-9) * max(size.y, 1e-9)
+            // Узлы разбросаны редко – ячейки крупнее, чтобы пустых было не больше, чем узлов.
+            let cell = max(2 * members.reduce(0) { max($0, r[$1]) }, (area / Double(4 * members.count)).squareRoot(), max(size.x, size.y) / 4096)
+            var g = Grid(cell: cell, low: low, columns: Int(size.x / cell) + 1, rows: Int(size.y / cell) + 1, head: [])
+            g.head = [Int32](repeating: -1, count: g.columns * g.rows)
+            for i in members.reversed() {
+                let q = (p[i] - low) / cell, c = Int(q.y) * g.columns + Int(q.x)
+                next[i] = g.head[c]
+                g.head[c] = Int32(i)
+            }
+            grids[k] = g
+        }
+        let order = grids.keys.sorted()
+        var pairs: [(Int, Int)] = []
+        for i in p.indices {
+            for k in order where k <= level[i] {
+                let g = grids[k]!, reach = r[i] + g.cell / 2
+                let from = (p[i] - reach - g.low) / g.cell, to = (p[i] + reach - g.low) / g.cell
+                guard to.x >= 0, to.y >= 0, from.x < Double(g.columns), from.y < Double(g.rows) else { continue }
+                for row in Int(max(0, from.y))...min(g.rows - 1, Int(to.y)) {
+                    for column in Int(max(0, from.x))...min(g.columns - 1, Int(to.x)) {
+                        var j = g.head[row * g.columns + column]
+                        while j >= 0 {
+                            let other = Int(j)
+                            j = next[other]
+                            if other == i || (k == level[i] && other < i) { continue }
+                            let d = p[i] - p[other], need = r[i] + r[other]
+                            if (d * d).sum() < need * need { pairs.append((i, other)) }
+                        }
+                    }
+                }
+            }
+        }
+        return pairs
     }
 
     /// Вписывает раскладку в [-1, 1]. Страница с одной ссылкой улетает далеко от остальных, и ради неё весь граф
@@ -437,22 +660,29 @@ public enum GraphLayout {
         return p.map { ($0.0 * k, $0.1 * k) }
     }
 
+    static func spiral(_ n: Int) -> (x: [Double], y: [Double]) {
+        let golden = Double.pi * (3 - 5.0.squareRoot()), r = (0..<n).map { 0.9 * (Double($0) / Double(n)).squareRoot() }
+        return (r.enumerated().map { $1 * cos(Double($0) * golden) }, r.enumerated().map { $1 * sin(Double($0) * golden) })
+    }
+
     /// Силовая раскладка Фрюхтермана – Рейнгольда: узлы отталкиваются, связанные притягиваются, притяжение
     /// к центру держит несвязанные части рядом. На плотном графе (сквозное меню: у каждой страницы десятки связей)
     /// притяжение по рёбрам ослаблено по средней степени, иначе всё сжимается в точку. В конце раскладка
     /// вписывается в квадрат [-1, 1]. Начало – спираль по порядку узлов (самые весомые в центре), поэтому
-    /// результат один и тот же при каждом расчёте. O(n²) на шаг: рассчитано на сотни узлов.
+    /// результат один и тот же при каждом расчёте. O(n²) на шаг: от `GPULayout.minNodes` узлов – на графических ядрах.
     public static func layout(count n: Int, edges: [GraphSnapshot.Edge], iterations: Int) -> [(Double, Double)] {
         guard n > 1 else { return Array(repeating: (0, 0), count: n) }
-        let golden = Double.pi * (3 - 5.0.squareRoot())
-        var x = (0..<n).map { 0.9 * (Double($0) / Double(n)).squareRoot() * cos(Double($0) * golden) }
-        var y = (0..<n).map { 0.9 * (Double($0) / Double(n)).squareRoot() * sin(Double($0) * golden) }
+        var (x, y) = spiral(n)
         let k = (4.0 / Double(n)).squareRoot()  // площадь квадрата [-1, 1] – 4
         let attraction = min(1, 6 / max(1, 2 * Double(edges.count) / Double(n)))
         let gravity = 2.5
+        func temperature(_ step: Int) -> Double { 0.1 * (1 - Double(step) / Double(iterations)) + 0.002 }
+        let fast = n < GPULayout.minNodes ? nil
+            : GPULayout.run(x: x, y: y, edges: edges, k: k, attraction: attraction, gravity: gravity, temperature: temperature, iterations: iterations)
+        if let fast { (x, y) = fast }
         var dx = [Double](repeating: 0, count: n), dy = dx
-        for step in 0..<iterations {
-            let temperature = 0.1 * (1 - Double(step) / Double(iterations)) + 0.002
+        for step in 0..<(fast == nil ? iterations : 0) {
+            let temperature = temperature(step)
             for i in 0..<n { dx[i] = -gravity * x[i]; dy[i] = -gravity * y[i] }
             for i in 0..<n {
                 for j in (i + 1)..<n {
