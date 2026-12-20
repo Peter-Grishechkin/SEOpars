@@ -127,6 +127,8 @@ public actor Crawler {
     private var nextSlot = ContinuousClock.now
     private var robotsCache: [String: RobotsTxt] = [:]
     private var robotsTasks: [String: Task<RobotsTxt, Never>] = [:]
+    /// robots.txt стартового сайта из файла обхода – на случай, если при продолжении он не загрузится (P-747-13).
+    private var savedRobots: (origin: String, robots: RobotsTxt)?
 
     private var pendingBatch = CrawlBatch()
     private var pendingWrite = StoreWrite()
@@ -176,8 +178,10 @@ public actor Crawler {
             seen = done.union(r.queue.map(\.id))
             sitemapSet = Set(r.sitemapIds)
             state = r.state
-            if let text = r.robotsText, config.userAgentPreset == .yandexbot {
-                normalizer.cleanParams = RobotsTxt(text: text).cleanParams
+            if let text = r.robotsText, !text.isEmpty {
+                let robots = RobotsTxt(text: text)
+                if config.userAgentPreset == .yandexbot { normalizer.cleanParams = robots.cleanParams }
+                if let sid = r.startId, let origin = CrawlScope.origin(of: r.urls[Int(sid)]) { savedRobots = (origin, robots) }
             }
             stats.queued = queueMain.count + queueSecondary.count
         }
@@ -402,6 +406,7 @@ public actor Crawler {
         if let t = robotsTasks[origin] { return await t.value }
         let fetcher = self.fetcher
         let ua = config.userAgent
+        let saved = savedRobots?.origin == origin ? savedRobots?.robots : nil
         let task = Task<RobotsTxt, Never> {
             guard let url = URL(string: origin + "/robots.txt") else { return RobotsTxt() }
             var current = url
@@ -413,6 +418,11 @@ public actor Crawler {
                 }
                 if res.statusCode == 200 {
                     return RobotsTxt(text: HTMLTextDecoder.decode(res.body, contentType: res.contentType).text)
+                }
+                // 429, 5xx и обрыв не значат, что правил нет: действуют сохранённые. 404 и другие 4xx – значат.
+                if let saved, res.error != nil || res.statusCode == 429 || res.statusCode >= 500 {
+                    pendingBatch.messages.append("robots.txt сейчас не загружается (\(res.error ?? "код \(res.statusCode)")): действуют правила, сохранённые в файле обхода")
+                    return saved
                 }
                 return RobotsTxt()
             }

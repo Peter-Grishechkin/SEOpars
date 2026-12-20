@@ -862,6 +862,34 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         #expect(try page("/moved").state == .fetched && page("/moved").statusCode == 301)
     }
 
+    /// P-747-13: файл открыт заново, а robots.txt не загружается – запреты и Crawl-delay берутся из файла обхода.
+    /// 404 значит, что robots.txt убрали: правил больше нет.
+    @Test(arguments: [429, 503, 0, 404]) @MainActor func savedRobotsUsedOnResume(_ code: Int) async throws {
+        Self.site()
+        StubProtocol.routes["/robots.txt"]?.2 = "User-agent: *\nCrawl-delay: 0.02\nDisallow: /private\n"
+        var cfg = CrawlConfig()
+        cfg.startURL = "http://stub.test/"
+        cfg.delayMs = 0
+        cfg.concurrency = 1
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-tests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = try #require(try await Self.pausedCrawl(cfg, in: dir).fileURL)
+
+        // 0 – обрыв посреди ответа 200.
+        StubProtocol.routes["/robots.txt"]?.0 = code == 0 ? 200 : code
+        StubProtocol.broken = code == 0 ? ["/robots.txt"] : []
+        defer { StubProtocol.broken = [] }
+        let session = try CrawlSession.open(file, protocolClasses: [StubProtocol.self])
+        session.resume()
+        await session.waitUntilIdle()
+        #expect(session.state == .finished && session.data.pages.count == 33)
+        let kept = code != 404
+        let blocked = session.data.pages.filter { $0.state == .blockedByRobots }.map { session.url($0.id) }
+        #expect(blocked == (kept ? ["http://stub.test/private"] : []))
+        #expect(await session.crawler?.delay == .milliseconds(kept ? 20 : 0))
+        #expect(session.messages.contains { $0.hasPrefix("robots.txt сейчас не загружается") } == kept)
+    }
+
     // MARK: P-7: один файл .seocrawl без -wal и -shm
 
     /// Копирует только сам файл обхода, пока сессия держит его открытым на запись (как приложение).
