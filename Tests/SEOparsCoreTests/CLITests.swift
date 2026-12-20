@@ -10,11 +10,13 @@ import Testing
 
     struct Result { var code: Int32; var out: String; var err: String; var files: [String] }
 
-    func run(_ arguments: [String]) throws -> Result {
+    /// `list` – содержимое файла list.txt в папке запуска.
+    func run(_ arguments: [String], list: String? = nil) throws -> Result {
         try #require(FileManager.default.isExecutableFile(atPath: Self.binary.path), "Нет \(Self.binary.path)")
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-cli-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
+        try list?.write(to: dir.appendingPathComponent("list.txt"), atomically: true, encoding: .utf8)
         let p = Process()
         p.executableURL = Self.binary
         p.arguments = arguments
@@ -56,6 +58,25 @@ import Testing
         (["report", "--csv", "out", "--bar", "x.seocrawl"], "Неизвестный ключ: --bar"),
         // Раньше файлом считался первый аргумент, и сюда попадал «--csv».
         (["report", "--csv", "out", "nope.seocrawl"], "nope.seocrawl"),
+        // Неверное значение раньше молча пропускалось, и обход шёл с настройками по умолчанию (P-220).
+        (["crawl", "https://example.com/", "--depth", "abc"], "Неверное значение --depth: abc. Нужно целое число не меньше 0."),
+        (["crawl", "https://example.com/", "--depth", "-1"], "Неверное значение --depth: -1"),
+        (["crawl", "https://example.com/", "--threads", "0"], "Неверное значение --threads: 0. Нужно целое число не меньше 1."),
+        (["crawl", "https://example.com/", "--threads", "abc"], "Неверное значение --threads: abc"),
+        (["crawl", "https://example.com/", "--delay", "-5"], "Неверное значение --delay: -5. Нужно целое число не меньше 0."),
+        (["crawl", "https://example.com/", "--delay", "abc"], "Неверное значение --delay: abc"),
+        (["crawl", "https://example.com/", "--ua", "foo"], "Неверное значение --ua: foo. Допустимые: seopars, googlebot, yandexbot."),
+        (["crawl", "https://example.com/", "--ua", "custom"], "Неверное значение --ua: custom"),
+        (["crawl", "https://example.com/", "--scope", "foo"], "Неверное значение --scope: foo. Допустимые: host, subdomains, subfolder."),
+        (["crawl", "https://example.com/", "--exclude", "/ok/", "--exclude", "(amp"], "Ошибка в регулярном выражении --exclude: (amp"),
+        (["crawl", "--list", "нет.txt"], "Не читается список адресов: нет.txt"),
+        // Файла обхода нет, а ошибка – про ключ: значит, ключи проверены до его открытия.
+        (["resume", "nope.seocrawl", "--delay", "abc"], "Неверное значение --delay: abc"),
+        (["resume", "nope.seocrawl", "--delay", "-5"], "Неверное значение --delay: -5"),
+        (["resume", "nope.seocrawl", "--threads", "0"], "Неверное значение --threads: 0"),
+        // Верные значения, в том числе крайние, проходят: ошибка только про --foo.
+        (["crawl", "https://example.com/", "--threads", "1", "--delay", "0", "--depth", "0", "--ua", "yandexbot", "--scope", "subfolder", "--foo"],
+         "Неизвестный ключ: --foo"),
     ])
     func badArgumentsFailWithoutFiles(_ arguments: [String], expected: String) throws {
         let r = try run(arguments)
@@ -63,5 +84,14 @@ import Testing
         #expect(r.err.contains(expected), "\(r.err)")
         #expect(r.out.isEmpty)
         #expect(r.files.isEmpty)
+    }
+
+    @Test(arguments: ["", "\n  \n", "# только комментарий\n"])
+    func emptyListFailsWithoutCrawlFile(_ list: String) throws {
+        let r = try run(["crawl", "--list", "list.txt"], list: list)
+        #expect(r.code == 1)
+        #expect(r.err.contains("В файле list.txt нет адресов."), "\(r.err)")
+        #expect(r.out.isEmpty)
+        #expect(r.files == ["list.txt"])
     }
 }

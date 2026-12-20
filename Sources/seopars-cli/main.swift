@@ -60,6 +60,21 @@ args.removeFirst()
     return v
 }
 
+// Неверное значение ключа – ошибка, а не молчаливый обход с настройками по умолчанию (P-220).
+@MainActor func intOption(_ name: String, min: Int) -> Int? {
+    guard let v = option(name) else { return nil }
+    guard let n = Int(v), n >= min else { fail("Неверное значение \(name): \(v). Нужно целое число не меньше \(min).\(helpHint)") }
+    return n
+}
+
+@MainActor func choiceOption<T: RawRepresentable>(_ name: String, _ allowed: [T]) -> T? where T.RawValue == String {
+    guard let v = option(name) else { return nil }
+    guard let choice = allowed.first(where: { $0.rawValue == v }) else {
+        fail("Неверное значение \(name): \(v). Допустимые: \(allowed.map(\.rawValue).joined(separator: ", ")).\(helpHint)")
+    }
+    return choice
+}
+
 @MainActor func flag(_ name: String) -> Bool {
     guard let i = args.firstIndex(of: name) else { return false }
     args.remove(at: i)
@@ -74,6 +89,13 @@ args.removeFirst()
     }
     if args.count > 1 { fail("Лишний аргумент: \(args[1]).\(helpHint)") }
     return args.first
+}
+
+func readAddressList(_ path: String) -> [String] {
+    guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { fail("Не читается список адресов: \(path)") }
+    let list = WeightReport.readList(text)
+    if list.isEmpty { fail("В файле \(path) нет адресов.") }
+    return list
 }
 
 func runCrawler(_ crawler: Crawler) async {
@@ -96,12 +118,7 @@ func runCrawler(_ crawler: Crawler) async {
 
 func report(_ file: URL, csvDir: String?, weightsList: String? = nil) throws {
     // Список адресов читается до анализа: ошибка в пути – сразу, а не после расчёта.
-    let list: [String]? = weightsList.map { path in
-        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { fail("Не читается список адресов: \(path)") }
-        let list = WeightReport.readList(text)
-        if list.isEmpty { fail("В файле \(path) нет адресов.") }
-        return list
-    }
+    let list = weightsList.map(readAddressList)
     let stored = try CrawlStore.open(at: file, readOnly: true).load()
     let data = CrawlData(stored: stored)
     let a = CrawlAnalyzer.analyze(data)
@@ -157,19 +174,23 @@ do {
     switch command {
     case "crawl":
         var cfg = CrawlConfig()
-        if let v = option("--threads").flatMap(Int.init) { cfg.concurrency = v }
-        if let v = option("--delay").flatMap(Int.init) { cfg.delayMs = v }
-        if let v = option("--depth").flatMap(Int.init) { cfg.maxDepth = v }
-        if let v = option("--ua").flatMap(UserAgentPreset.init(rawValue:)) { cfg.userAgentPreset = v }
-        if let v = option("--scope").flatMap(CrawlScopeKind.init(rawValue:)) { cfg.scope = v }
+        if let v = intOption("--threads", min: 1) { cfg.concurrency = v }
+        if let v = intOption("--delay", min: 0) { cfg.delayMs = v }
+        if let v = intOption("--depth", min: 0) { cfg.maxDepth = v }
+        // custom – только в приложении: задать свою строку User-Agent в CLI нечем.
+        if let v = choiceOption("--ua", UserAgentPreset.allCases.filter { $0 != .custom }) { cfg.userAgentPreset = v }
+        if let v = choiceOption("--scope", CrawlScopeKind.allCases) { cfg.scope = v }
         if flag("--no-robots") { cfg.respectRobots = false }
         if flag("--no-sitemap") { cfg.useSitemap = false }
         if let v = option("--sitemap") { cfg.sitemapURL = v }
-        while let ex = option("--exclude") { cfg.excludePatterns.append(ex) }
+        while let ex = option("--exclude") {
+            // Crawler молча отбрасывает выражение с ошибкой.
+            if (try? NSRegularExpression(pattern: ex)) == nil { fail("Ошибка в регулярном выражении --exclude: \(ex)\(helpHint)") }
+            cfg.excludePatterns.append(ex)
+        }
         if let listFile = option("--list") {
             cfg.mode = .list
-            cfg.listURLs = (try? String(contentsOfFile: listFile, encoding: .utf8))?
-                .components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } ?? []
+            cfg.listURLs = readAddressList(listFile)
         }
         let outPath = option("--out")
         let csv = option("--csv")
@@ -188,7 +209,7 @@ do {
 
     case "resume":
         let csv = option("--csv")
-        let delay = option("--delay").flatMap(Int.init), threads = option("--threads").flatMap(Int.init)
+        let delay = intOption("--delay", min: 0), threads = intOption("--threads", min: 1)
         guard let path = positional() else { fail("Не указан файл.\(helpHint)") }
         let file = URL(fileURLWithPath: path)
         let store = try CrawlStore.open(at: file)
