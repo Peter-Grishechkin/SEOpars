@@ -84,6 +84,11 @@ public final class Fetcher: Sendable {
             if result.statusCode == 0 {
                 result.responseTimeMs = Self.ms(since: start)
                 result.error = Self.describe(error)
+            } else if (200..<300).contains(result.statusCode) {
+                // Соединение оборвалось посреди тела (P-747-3): содержимого нет, и страница – «Нет ответа», а не 200
+                // без проблем. Остальным кодам тело не нужно: 404, 429 и редирект остаются собой.
+                result.statusCode = 0
+                result.error = Self.describe(error)
             }
         }
         return result

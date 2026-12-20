@@ -327,6 +327,8 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var userAgents: [String: String] = [:]
     /// Запрос к этому пути ждёт сигнала, прежде чем ответить: обход останавливается в известном месте, без таймингов (P-661).
     nonisolated(unsafe) static var gate: (path: String, reached: DispatchSemaphore, open: DispatchSemaphore)?
+    /// Пути, где соединение рвётся посреди тела: заголовки и часть ответа уже пришли (P-747-3).
+    nonisolated(unsafe) static var broken: Set<String> = []
     /// Все запросы по порядку, если тест завёл список.
     nonisolated(unsafe) static var log: [String]?
     static let lock = NSLock()
@@ -355,6 +357,10 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         let resp = HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: "HTTP/1.1", headerFields: headers)!
         client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: raw ?? Data(body.utf8))
+        if Self.broken.contains(path) {
+            client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+            return
+        }
         client?.urlProtocolDidFinishLoading(self)
     }
 
@@ -825,6 +831,35 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         let advice = session.messages.filter { $0.contains("Сайт ограничивает частоту запросов") }
         #expect(advice.count == 1)
         #expect(advice.first?.contains("(сейчас 1 мс)") == true && advice.first?.contains("(сейчас 2)") == true)
+    }
+
+    // MARK: P-747: обрыв ответа и robots.txt при продолжении
+
+    /// P-747-3: ответ 200 оборвался посреди тела – страница «Нет ответа», а не 200 без содержимого и проблем.
+    /// Другим кодам тело не нужно: 404 и редирект остаются собой.
+    @Test @MainActor func brokenBodyIsNoResponse() async throws {
+        Self.site()
+        StubProtocol.broken = ["/p1", "/p2", "/moved"]
+        defer { StubProtocol.broken = [] }
+        StubProtocol.routes["/p2"] = (404, ["Content-Type": "text/html"], "<h1>404</h1>")
+        StubProtocol.routes["/moved"] = (301, ["Content-Type": "text/html", "Location": "/p1"], "<h1>301</h1>")
+        var cfg = CrawlConfig()
+        cfg.startURL = "http://stub.test/"
+        cfg.delayMs = 0
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-tests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let session = CrawlSession(config: cfg, protocolClasses: [StubProtocol.self])
+        try session.start(in: dir)
+        await session.waitUntilIdle()
+        func page(_ path: String) throws -> PageRecord {
+            try #require(session.data.pages.first { session.url($0.id) == "http://stub.test" + path })
+        }
+        let cut = try page("/p1")
+        #expect(cut.state == .failed && cut.statusCode == 0 && cut.error == "Соединение прервано")
+        #expect(session.analysis.issues[.connectionError] == [cut.id])
+        #expect(session.stats.errors == 1)
+        #expect(try page("/p2").state == .fetched && page("/p2").statusCode == 404)
+        #expect(try page("/moved").state == .fetched && page("/moved").statusCode == 301)
     }
 
     // MARK: P-7: один файл .seocrawl без -wal и -shm

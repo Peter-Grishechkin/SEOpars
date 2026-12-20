@@ -444,7 +444,7 @@ public enum PageState: String, Codable, Sendable {
     case fetched
     /// Запрещена в robots.txt, не загружалась.
     case blockedByRobots
-    /// Ошибка соединения: нет кода ответа.
+    /// Ошибка соединения: нет кода ответа или ответ 2xx оборвался посреди тела.
     case failed
 }
 
