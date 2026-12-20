@@ -21,7 +21,7 @@ public final class CrawlSession {
     public private(set) var analysisIsFinal = true
     public private(set) var lastError: String?
 
-    @ObservationIgnored private var crawler: Crawler?
+    @ObservationIgnored private(set) var crawler: Crawler?
     @ObservationIgnored private var readStore: CrawlStore?
     @ObservationIgnored private var eventsTask: Task<Void, Never>?
     @ObservationIgnored private var startTask: Task<Void, Never>?
@@ -85,7 +85,8 @@ public final class CrawlSession {
     public func resume() {
         guard let crawler, canResume else { return }
         state = .running
-        startTask = Task { await crawler.start() }
+        let (concurrency, delayMs) = (data.config.concurrency, data.config.delayMs)
+        startTask = Task { await crawler.start(concurrency: concurrency, delayMs: delayMs) }
     }
 
     public func pause() {
@@ -230,10 +231,27 @@ public final class CrawlSession {
     public func updateThresholds(_ t: Thresholds) {
         config.thresholds = t
         data.config.thresholds = t
-        if let url = fileURL, let store = try? CrawlStore.open(at: url) {
-            try? store.saveConfig(data.config)
-        }
+        saveConfig()
         scheduleAnalysis()
+    }
+
+    /// Новая скорость начатого обхода (P-661): сразу пишется в файл, обходчик получает её в `resume()`.
+    /// Пока обход идёт или продолжать нечего, не меняется.
+    public func updateSpeed(concurrency: Int, delayMs: Int) {
+        guard canResume, concurrency != data.config.concurrency || delayMs != data.config.delayMs else { return }
+        config.concurrency = concurrency
+        config.delayMs = delayMs
+        data.config.concurrency = concurrency
+        data.config.delayMs = delayMs
+        saveConfig()
+    }
+
+    /// Всегда пишет `data.config` целиком: в нём и пороги, и скорость, поэтому одно сохранение не затирает другое.
+    private func saveConfig() {
+        guard let url = fileURL else { return }
+        do { try CrawlStore.open(at: url).saveConfig(data.config) } catch {
+            messages.append("Не удалось сохранить настройки обхода: \(error)")
+        }
     }
 }
 

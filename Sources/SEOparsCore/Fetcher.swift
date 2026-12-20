@@ -35,6 +35,13 @@ public final class Fetcher: Sendable {
         session = URLSession(configuration: cfg, delegate: NoRedirectDelegate(), delegateQueue: nil)
     }
 
+    /// Те же настройки, другой предел соединений: у готовой URLSession его не сменить (P-661).
+    init(_ other: Fetcher, maxConnections: Int) {
+        let cfg = other.session.configuration
+        cfg.httpMaximumConnectionsPerHost = max(1, maxConnections)
+        session = URLSession(configuration: cfg, delegate: NoRedirectDelegate(), delegateQueue: nil)
+    }
+
     deinit { session.invalidateAndCancel() }
 
     /// Загружает адрес. Тело читается только если `wantBody` вернул true для Content-Type.

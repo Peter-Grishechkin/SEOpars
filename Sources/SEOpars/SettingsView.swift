@@ -18,8 +18,7 @@ struct SettingsView: View {
                     Stepper(config.maxDepth == 0 ? "Глубина: без ограничения" : "Глубина: до \(config.maxDepth)", value: $config.maxDepth, in: 0...50)
                 }
                 Section("Скорость") {
-                    Stepper("Потоков: \(config.concurrency)", value: $config.concurrency, in: 1...10)
-                    Stepper("Пауза между запросами: \(config.delayMs) мс", value: $config.delayMs, in: 0...10_000, step: 100)
+                    SpeedSteppers(config: $config)
                     Stepper("Тайм-аут: \(config.timeoutSeconds) с", value: $config.timeoutSeconds, in: 5...120, step: 5)
                     Text("Пауза общая для всех потоков. Если в robots.txt задан Crawl-delay больше паузы, используется он.")
                         .font(.caption).foregroundStyle(.secondary)
@@ -63,6 +62,17 @@ struct SettingsView: View {
             .padding(12)
         }
         .frame(width: 620, height: 680)
+    }
+}
+
+/// Потоки и пауза: в настройках нового обхода и у обхода на паузе (P-661). Число вне пределов (обход из CLI)
+/// показывается как есть и меняется только по нажатию.
+struct SpeedSteppers: View {
+    @Binding var config: CrawlConfig
+
+    var body: some View {
+        Stepper("Потоков: \(config.concurrency)", value: $config.concurrency, in: 1...10)
+        Stepper("Пауза между запросами: \(config.delayMs) мс", value: $config.delayMs, in: 0...10_000, step: 100)
     }
 }
 
@@ -211,7 +221,7 @@ struct LinesEditor: View {
     }
 }
 
-/// Пороги уже сделанного обхода: меняются без повторного обхода.
+/// Пороги уже сделанного обхода меняются без повторного обхода, скорость – пока он стоит и есть что продолжать (P-661).
 struct ThresholdsSheet: View {
     let session: CrawlSession
     @State private var thresholds = Thresholds()
@@ -225,13 +235,24 @@ struct ThresholdsSheet: View {
                 Section("Настройки этого обхода") {
                     LabeledContent("Границы", value: config.scope.title)
                     LabeledContent("Глубина", value: config.maxDepth == 0 ? "без ограничения" : "\(config.maxDepth)")
-                    LabeledContent("Потоков / пауза", value: "\(config.concurrency) / \(config.delayMs) мс")
+                    if session.canResume {
+                        SpeedSteppers(config: $config)
+                        Text("Новая скорость действует после «Продолжить». Если в robots.txt задан Crawl-delay больше паузы, используется он.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        let c = session.data.config
+                        LabeledContent("Потоков / пауза", value: "\(c.concurrency) / \(c.delayMs) мс")
+                        if session.isRunning {
+                            Text("Чтобы сменить скорость, поставьте обход на паузу.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                     LabeledContent("Робот", value: config.userAgentPreset.title)
                     LabeledContent("robots.txt", value: config.respectRobots ? "учитывается" : "игнорируется")
                     LabeledContent("Sitemap", value: config.useSitemap ? (config.sitemapURL.isEmpty ? "авто" : config.sitemapURL) : "не загружается")
                     if !config.excludePatterns.isEmpty { LabeledContent("Исключить", value: config.excludePatterns.joined(separator: ", ")) }
                     if !config.includePatterns.isEmpty { LabeledContent("Только", value: config.includePatterns.joined(separator: ", ")) }
-                    Text("Чтобы обойти сайт с другими настройками, начните новый обход (⌘N): настройки этого подставятся.")
+                    Text("Чтобы обойти сайт с другими границами, роботом или фильтрами, начните новый обход (⌘N): настройки этого подставятся.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -240,6 +261,7 @@ struct ThresholdsSheet: View {
                 Spacer()
                 Button("Отмена") { dismiss() }
                 Button("Применить") {
+                    session.updateSpeed(concurrency: config.concurrency, delayMs: config.delayMs)
                     session.updateThresholds(thresholds)
                     dismiss()
                 }

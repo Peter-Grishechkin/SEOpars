@@ -92,9 +92,10 @@ public enum SourceLoad: Sendable, Equatable {
 
 /// Обходчик сайта. Владеет очередью и пишет в файл обхода; интерфейсу отдаёт пачки через `events`.
 public actor Crawler {
-    public nonisolated let config: CrawlConfig
+    /// После создания меняется только скорость – потоки и пауза, и только между прогонами (`start`, P-661).
+    public private(set) var config: CrawlConfig
     public nonisolated let events: AsyncStream<CrawlBatch>
-    nonisolated let fetcher: Fetcher
+    private(set) var fetcher: Fetcher
     nonisolated let token: String
     let store: CrawlStore?
     private let continuation: AsyncStream<CrawlBatch>.Continuation
@@ -122,7 +123,7 @@ public actor Crawler {
     private var lastEmittedState: CrawlState = .idle
     private var completions: [ContinuousClock.Instant] = []
 
-    private var delay: Duration
+    private(set) var delay: Duration
     private var nextSlot = ContinuousClock.now
     private var robotsCache: [String: RobotsTxt] = [:]
     private var robotsTasks: [String: Task<RobotsTxt, Never>] = [:]
@@ -135,7 +136,7 @@ public actor Crawler {
 
     // Ответы 429 (P-4, решение Петра 2026-12-16): адрес возвращается в очередь до `maxRateLimitRetries` раз,
     // все потоки ждут `Retry-After` (без заголовка – `defaultRateLimitPause`); «массово» – больше 10 % из
-    // последних 100 ответов, тогда в журнал один раз пишется совет снизить скорость.
+    // последних 100 ответов, тогда в журнал один раз (и ещё раз после смены скорости) пишется совет снизить скорость.
     static let maxRateLimitRetries = 3
     static let defaultRateLimitPause: Duration = .seconds(5)
     /// Больше не ждём, даже если сайт просит: иначе «Пауза» и «Стоп» ждали бы вместе с потоком.
@@ -192,12 +193,26 @@ public actor Crawler {
 
     // MARK: - Управление
 
-    /// Запускает обход или продолжает его после паузы.
-    public func start() {
+    /// Запускает обход или продолжает его после паузы. Новая скорость (P-661) применяется здесь же, пока потоков нет:
+    /// очередь, счётчики повторов и пауза после 429 остаются как были.
+    public func start(concurrency: Int? = nil, delayMs: Int? = nil) {
         guard runTask == nil else { return }
+        setSpeed(concurrency: concurrency ?? config.concurrency, delayMs: delayMs ?? config.delayMs)
         pauseRequested = false
         stopRequested = false
         runTask = Task { await self.run() }
+    }
+
+    private func setSpeed(concurrency: Int, delayMs: Int) {
+        guard concurrency != config.concurrency || delayMs != config.delayMs else { return }
+        if concurrency != config.concurrency { fetcher = Fetcher(fetcher, maxConnections: concurrency) }
+        config.concurrency = concurrency
+        config.delayMs = delayMs
+        // Crawl-delay больше новой паузы вернёт `refreshRobotsOnResume`.
+        delay = .milliseconds(max(0, delayMs))
+        // Доля 429 считается заново: если сайт ограничивает и на новой скорости, совет появится ещё раз с новыми числами.
+        recentRateLimited = []
+        rateLimitAdvised = false
     }
 
     public func pause() {
@@ -488,6 +503,7 @@ public actor Crawler {
     }
 
     private nonisolated func process(_ job: Job) async {
+        let config = await self.config
         guard let url = URL(string: job.url) else {
             var rec = PageRecord(id: job.item.id, url: job.url, state: .failed)
             rec.error = "Некорректный URL"
@@ -512,7 +528,8 @@ public actor Crawler {
 
     /// Один запрос страницы – общий для обхода и для загрузки исходного кода в инспекторе.
     private nonisolated func fetchPage(_ url: URL) async -> FetchResult {
-        await fetcher.fetch(url, userAgent: config.userAgent, maxBytes: config.maxBodyBytes, wantBody: Self.wantsBody)
+        let (fetcher, config) = await (self.fetcher, self.config)
+        return await fetcher.fetch(url, userAgent: config.userAgent, maxBytes: config.maxBodyBytes, wantBody: Self.wantsBody)
     }
 
     /// text/plain тоже скачивается: в нём бывает HTML с неверным Content-Type (№ 103).
@@ -535,7 +552,7 @@ public actor Crawler {
         guard Self.wantsBody(res.contentType) else { return .failed("Это не HTML-страница: Content-Type – \(res.contentType)") }
         guard !res.body.isEmpty else { return .failed("Ответ пришёл без содержимого") }
         let text = HTMLTextDecoder.decode(res.body, contentType: res.contentType).text
-        return .loaded(text: text, at: Date(), truncatedAt: res.truncated ? config.maxBodyBytes : nil)
+        return .loaded(text: text, at: Date(), truncatedAt: res.truncated ? await config.maxBodyBytes : nil)
     }
 
     /// Учитывает ответ в доле 429 и, если это 429, придерживает все потоки и возвращает адрес в конец очереди.
@@ -552,8 +569,9 @@ public actor Crawler {
         if !rateLimitAdvised, recentRateLimited.count >= 20, hits * 10 > recentRateLimited.count {
             rateLimitAdvised = true
             pendingBatch.messages.append("Сайт ограничивает частоту запросов: код 429 у \(hits) из последних \(recentRateLimited.count) ответов. "
-                + "Такие адреса переобходятся до \(Self.maxRateLimitRetries) раз с паузой. Чтобы обход шёл ровнее, увеличьте паузу "
-                + "(сейчас \(config.delayMs) мс) и уменьшите число потоков (сейчас \(config.concurrency)).")
+                + "Такие адреса переобходятся до \(Self.maxRateLimitRetries) раз с паузой. Чтобы обход шёл ровнее, поставьте его на паузу, "
+                + "в «Порогах и настройках» увеличьте паузу между запросами (сейчас \(config.delayMs) мс) и уменьшите число потоков "
+                + "(сейчас \(config.concurrency)), затем продолжите. В CLI – resume с ключами --delay и --threads.")
         }
 
         let id = job.item.id

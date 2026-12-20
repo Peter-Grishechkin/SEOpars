@@ -325,6 +325,10 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var hits: [String: Int] = [:]
     /// User-Agent последнего запроса к пути.
     nonisolated(unsafe) static var userAgents: [String: String] = [:]
+    /// Запрос к этому пути ждёт сигнала, прежде чем ответить: обход останавливается в известном месте, без таймингов (P-661).
+    nonisolated(unsafe) static var gate: (path: String, reached: DispatchSemaphore, open: DispatchSemaphore)?
+    /// Все запросы по порядку, если тест завёл список.
+    nonisolated(unsafe) static var log: [String]?
     static let lock = NSLock()
 
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "stub.test" }
@@ -337,11 +341,17 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         if raw != nil { (code, headers) = (200, Self.routes[path]?.1 ?? ["Content-Type": "application/gzip"]) }
         Self.lock.lock()
         Self.userAgents[path] = request.value(forHTTPHeaderField: "User-Agent")
+        Self.log?.append(path)
+        let gate = Self.gate?.path == path ? Self.gate : nil
         if let limit = Self.rateLimited[path] {
             Self.hits[path, default: 0] += 1
             if Self.hits[path]! <= limit { (code, headers, body) = (429, ["Content-Type": "text/html", "Retry-After": "0"], "<h1>429</h1>") }
         }
         Self.lock.unlock()
+        if let gate {
+            gate.reached.signal()
+            _ = gate.open.wait(timeout: .now() + 30)
+        }
         let resp = HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: "HTTP/1.1", headerFields: headers)!
         client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: raw ?? Data(body.utf8))
@@ -664,6 +674,157 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         #expect(session.state == .finished)
         #expect(session.data.pages.count == 33)
         #expect(Set(session.data.pages.map(\.id)).count == 33)
+    }
+
+    // MARK: P-661: скорость начатого обхода
+
+    /// Начинает обход в один поток и ставит его на паузу ровно на запросе `/p5`: страница дописывается, следующая не берётся.
+    @MainActor static func pausedCrawl(_ cfg: CrawlConfig, in dir: URL) async throws -> CrawlSession {
+        let gate = (path: "/p5", reached: DispatchSemaphore(value: 0), open: DispatchSemaphore(value: 0))
+        StubProtocol.gate = gate
+        defer { StubProtocol.gate = nil }
+        let session = CrawlSession(config: cfg, protocolClasses: [StubProtocol.self])
+        try session.start(in: dir)
+        let reached = await withCheckedContinuation { c in
+            DispatchQueue.global().async { c.resume(returning: gate.reached.wait(timeout: .now() + 30) == .success) }
+        }
+        #expect(reached)
+        // Пока обход идёт, скорость не меняется.
+        session.updateSpeed(concurrency: 7, delayMs: 700)
+        #expect(session.data.config.concurrency == 1 && session.config.concurrency == 1)
+        await session.crawler?.pause()
+        gate.open.signal()
+        await session.waitUntilIdle()
+        return session
+    }
+
+    /// Пауза → смена скорости → продолжение: те же файл и обходчик, страницы не потеряны и не запрошены дважды.
+    @Test @MainActor func speedChangedOnPause() async throws {
+        Self.site()
+        StubProtocol.log = []
+        defer { StubProtocol.log = nil }
+        var cfg = CrawlConfig()
+        cfg.startURL = "http://stub.test/"
+        cfg.delayMs = 0
+        cfg.concurrency = 1
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-tests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let session = try await Self.pausedCrawl(cfg, in: dir)
+        let file = try #require(session.fileURL)
+        let crawler = try #require(session.crawler)
+        // Главная и /p1…/p5.
+        #expect(session.state == .paused && session.canResume)
+        #expect(session.data.pages.count == 6)
+
+        // «Применить»: скорость и пороги сохраняются по очереди и не затирают друг друга.
+        var thresholds = session.data.config.thresholds
+        thresholds.titleMax = 77
+        session.updateSpeed(concurrency: 4, delayMs: 1)
+        session.updateThresholds(thresholds)
+        var expected = cfg
+        expected.concurrency = 4
+        expected.delayMs = 1
+        expected.thresholds.titleMax = 77
+        #expect(session.data.config == expected && session.config == expected)
+        #expect(try CrawlStore.open(at: file, readOnly: true).load().config == expected)
+
+        session.resume()
+        await session.waitUntilIdle()
+        #expect(session.crawler === crawler && session.fileURL == file)
+        #expect(await crawler.config.concurrency == 4)
+        #expect(await crawler.config.delayMs == 1)
+        #expect(await crawler.delay == .milliseconds(1))
+        #expect(await crawler.fetcher.session.configuration.httpMaximumConnectionsPerHost == 4)
+        #expect(session.state == .finished && !session.canResume)
+        #expect(session.data.pages.count == 33)
+        #expect(Set(session.data.pages.map(\.id)).count == 33)
+        // Каждый адрес запрошен один раз (страниц 33, /private закрыт в robots.txt, плюс robots.txt и sitemap.xml).
+        let log = StubProtocol.log ?? []
+        #expect(log.count == 34 && Set(log).count == 34)
+        // «Загрузить исходный код» (P-425) работает и с новым Fetcher.
+        guard case .loaded = await session.loadSource(for: try #require(session.data.startId)) else {
+            Issue.record("исходный код не загрузился")
+            return
+        }
+
+        let reopened = try CrawlSession.open(file, protocolClasses: [StubProtocol.self])
+        await reopened.waitUntilIdle()
+        #expect(reopened.data.config == expected && reopened.config == expected)
+        #expect(reopened.data.pages.count == 33 && reopened.stats.queued == 0)
+        // Продолжать нечего – и менять нечего.
+        reopened.updateSpeed(concurrency: 2, delayMs: 200)
+        #expect(reopened.data.config == expected)
+    }
+
+    /// Прерванный обход из CLI со значениями вне пределов интерфейса: «Применить» без изменений их не портит.
+    /// Crawl-delay больше новой паузы остаётся главным, меньше – уступает ей.
+    @Test @MainActor func speedChangedAfterInterruption() async throws {
+        Self.site()
+        StubProtocol.routes["/robots.txt"]?.2 = "User-agent: *\nCrawl-delay: 0.02\nDisallow: /private\n"
+        var cfg = CrawlConfig()
+        cfg.startURL = "http://stub.test/"
+        cfg.delayMs = 0
+        cfg.concurrency = 1
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-tests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = try #require(try await Self.pausedCrawl(cfg, in: dir).fileURL)
+        // Приложение упало во время обхода.
+        let store = try CrawlStore.open(at: file)
+        cfg.concurrency = 20
+        cfg.delayMs = 12_345
+        try store.saveConfig(cfg)
+        try store.saveState(.running)
+
+        let same = try CrawlSession.open(file, protocolClasses: [StubProtocol.self])
+        #expect(same.state == .interrupted && same.canResume)
+        same.updateSpeed(concurrency: same.data.config.concurrency, delayMs: same.data.config.delayMs)
+        same.updateThresholds(same.data.config.thresholds)
+        #expect(try store.load().config == cfg)
+
+        same.updateSpeed(concurrency: 3, delayMs: 5)
+        let session = try CrawlSession.open(file, protocolClasses: [StubProtocol.self])
+        #expect(session.data.config.concurrency == 3 && session.data.config.delayMs == 5)
+        session.updateSpeed(concurrency: 2, delayMs: 10)
+        session.resume()
+        await session.waitUntilIdle()
+        let crawler = try #require(session.crawler)
+        #expect(await crawler.config.concurrency == 2)
+        #expect(await crawler.delay == .milliseconds(20))
+        #expect(session.state == .finished)
+        #expect(session.data.pages.count == 33)
+        #expect(Set(session.data.pages.map(\.id)).count == 33)
+        #expect(try store.load().queue.isEmpty)
+    }
+
+    /// Смена скорости не обнуляет счётчик повторов 429, а совет после неё даётся заново и с новыми числами.
+    @Test @MainActor func speedChangeKeepsRateLimitRetries() async throws {
+        let html = ["Content-Type": "text/html; charset=utf-8"]
+        let always = (1...10).map { "/p\($0)" }
+        let body = "<html><body>" + always.map { "<a href=\"\($0)\">\($0)</a>" }.joined() + "</body></html>"
+        StubProtocol.routes = ["/robots.txt": (200, ["Content-Type": "text/plain"], ""), "/": (200, html, body)]
+        StubProtocol.hits = [:]
+        StubProtocol.rateLimited = Dictionary(uniqueKeysWithValues: always.map { ($0, Int.max) })
+        defer { StubProtocol.rateLimited = [:] }
+        var cfg = CrawlConfig()
+        cfg.startURL = "http://stub.test/"
+        cfg.delayMs = 0
+        cfg.concurrency = 1
+        cfg.useSitemap = false
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-tests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        // Пауза на первой попытке /p5: /p1…/p5 уже ответили 429 по разу и вернулись в очередь.
+        let session = try await Self.pausedCrawl(cfg, in: dir)
+        #expect(session.state == .paused && session.data.pages.count == 1)
+        #expect(session.stats.queued == 10)
+        session.updateSpeed(concurrency: 2, delayMs: 1)
+        session.resume()
+        await session.waitUntilIdle()
+        #expect(session.data.pages.count == 11 && session.stats.rateLimited == 10)
+        // Первая попытка и три повтора, считая попытки до паузы.
+        #expect(always.allSatisfy { StubProtocol.hits[$0] == 4 })
+        let advice = session.messages.filter { $0.contains("Сайт ограничивает частоту запросов") }
+        #expect(advice.count == 1)
+        #expect(advice.first?.contains("(сейчас 1 мс)") == true && advice.first?.contains("(сейчас 2)") == true)
     }
 
     // MARK: P-7: один файл .seocrawl без -wal и -shm
