@@ -386,7 +386,7 @@ struct StatsBar: View {
             stat("Нет ответа", s.errors, .red)
             stat("robots.txt", s.blocked)
             if session.isRunning {
-                Text(String(format: "%.1f URL/с", s.urlsPerSecond)).monospacedDigit().foregroundStyle(.secondary)
+                Text(String(format: "%.1f URL/с", s.urlsPerSecond).decimalComma).monospacedDigit().foregroundStyle(.secondary)
                     .fixedSize()
             }
             Spacer(minLength: 8)

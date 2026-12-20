@@ -44,8 +44,6 @@ import Testing
             #expect(f["URL"] == "https://site.test/v1.2/7.525")
         }
         #expect(semicolon["Тип"] == "text/html v=1.2" && comma["Тип"] == "text/html; v=1.2")
-        // В окне – по-прежнему с точкой.
-        #expect(r.weightText == "7.525")
     }
 
     @Test(arguments: CSVDelimiter.allCases) func textKeepsDots(_ d: CSVDelimiter) throws {

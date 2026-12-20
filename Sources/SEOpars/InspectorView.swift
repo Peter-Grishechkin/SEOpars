@@ -182,11 +182,11 @@ struct SummaryPane: View {
         }
         add("Тип / кодировка", type)
         add("Время ответа", "\(page.responseTimeMs) мс")
-        add("Размер", String(format: "%.1f КБ", Double(page.sizeBytes) / 1024) + (page.truncated ? " (обрезано)" : ""))
+        add("Размер", String(format: "%.1f КБ", Double(page.sizeBytes) / 1024).decimalComma + (page.truncated ? " (обрезано)" : ""))
         add("Глубина", m?.depth.map(String.init) ?? "– (не найдена по ссылкам от стартовой)")
         add("Входящие ссылки", "\(m?.inlinks ?? 0), с уникальных страниц: \(m?.uniqueInlinks ?? 0)")
         if let w = m?.weight, let rank = m?.weightRank, let total = session.analysis.pageRank?.graph.nodeCount {
-            add("Вес по ссылкам", "\(weightScale.format(w, pages: total)) (\(weightScale.title)), место \(rank) из \(total)")
+            add("Вес по ссылкам", "\(weightScale.text(w, pages: total)) (\(weightScale.title)), место \(rank) из \(total)")
         }
         add("Исходящие", "внутренних \(m?.outInternal ?? 0), внешних \(m?.outExternal ?? 0)")
         let sitemapFiles = (session.data.sitemapFiles[page.id] ?? []).map(URLNormalizer.display)

@@ -92,19 +92,19 @@ public struct SiteStructure: Sendable {
         case tree, silo, hub, mesh, linear
         public var title: String {
             switch self {
-            case .tree: "дерево"
-            case .silo: "силосы"
-            case .hub: "хаб со спицами"
-            case .mesh: "сетка"
-            case .linear: "линейная"
+            case .tree: "Дерево"
+            case .silo: "Силосы"
+            case .hub: "Хаб со спицами"
+            case .mesh: "Сетка"
+            case .linear: "Линейная"
             }
         }
         public var explanation: String {
             switch self {
-            case .tree: "Ссылки в тексте идут в основном от родителя к потомку и обратно: раздел → подраздел → страница."
-            case .silo: "Страницы раздела ссылаются друг на друга, на другие разделы – почти нет."
-            case .hub: "Несколько главных страниц и спицы вокруг: спицы связаны со своим хабом в обе стороны, а между собой – мало."
-            case .mesh: "Страницы разных разделов ссылаются друг на друга без заданного порядка."
+            case .tree: "Ссылки идут от раздела к подразделу и странице и обратно."
+            case .silo: "Страницы ссылаются внутри своего раздела и почти не ссылаются на другие."
+            case .hub: "Вокруг главных страниц стоят спицы: они связаны с хабом, но почти не связаны между собой."
+            case .mesh: "Страницы разных разделов ссылаются друг на друга без порядка."
             case .linear: "Страницы идут цепочкой: каждая ведёт к следующей."
             }
         }
@@ -114,9 +114,9 @@ public struct SiteStructure: Sendable {
         case flat, medium, deep
         public var title: String {
             switch self {
-            case .flat: "плоская"
-            case .medium: "средняя"
-            case .deep: "глубокая"
+            case .flat: "Плоская"
+            case .medium: "Средняя"
+            case .deep: "Глубокая"
             }
         }
     }
@@ -158,21 +158,21 @@ public struct SiteStructure: Sendable {
     static let mixShare = 0.75
     static let listLimit = 20
 
-    /// «Похоже на силосы», «Смешанная: силосы и сетка», «Тип не определить».
+    /// «Тип: Силосы», «Тип: Силосы + сетка», «Тип: Не определён».
     public var title: String {
-        guard let kind else { return "Тип не определить" }
-        return second.map { "Смешанная: \(kind.title) и \($0.title)" } ?? "Похоже на тип «\(kind.title)»"
+        guard let kind else { return "Тип: Не определён" }
+        return "Тип: " + kind.title + (second.map { " + " + $0.title.lowercased() } ?? "")
     }
 
     public var facts: [String] {
         guard pageCount > 0 else { return [] }
         func p(_ v: Double) -> String { String(format: "%.0f\u{00A0}%%", v * 100) }
         var r: [String] = []
-        if let depth { r.append("По глубине \(depth.title): \(p(nearShare)) страниц не дальше 2 кликов") }
-        r.append(String(format: "Ссылок вне меню на страницу: %.1f", linksPerPage))
+        if let depth { r.append("Глубина: \(depth.title) · \(p(nearShare)) страниц в 2 кликах от главной") }
+        r.append("Ссылок вне меню: " + String(format: "%.1f", linksPerPage).decimalComma + " на страницу")
         if linksPerPage >= Self.minLinksPerPage {
-            r.append("Внутри своего раздела: \(p(withinSections)) этих ссылок")
-            r.append("Между родителем и потомком: \(p(vertical))")
+            r.append("Ссылки внутри разделов: \(p(withinSections))")
+            r.append("Ссылки вверх и вниз по дереву: \(p(vertical))")
         }
         return r
     }
@@ -192,7 +192,7 @@ public struct SiteStructure: Sendable {
             PageNote(pageId: id(i), url: URLNormalizer.display(data.url(id(i))), weight: weight(i), note: text)
         }
         guard n >= minPages else {
-            s.reason = "Страниц с кодом 200 меньше \(minPages)."
+            s.reason = "Мало данных: страниц с кодом 200 меньше \(minPages)."
             return s
         }
 
@@ -202,7 +202,7 @@ public struct SiteStructure: Sendable {
         s.depth = s.nearShare >= flatShare ? .flat : far >= deepShare ? .deep : .medium
         s.linksPerPage = Double(g.edgeCount) / Double(n)
         guard s.linksPerPage >= minLinksPerPage else {
-            s.reason = "Вне меню, шапки и подвала страницы почти не ссылаются друг на друга: сайт держится на меню."
+            s.reason = "Сайт держится на меню: в тексте страницы почти не ссылаются друг на друга."
             return s
         }
         let edges = Double(g.edgeCount)
@@ -282,7 +282,7 @@ public struct SiteStructure: Sendable {
         let order = Kind.allCases.sorted { (s.scores[$0] ?? 0) > (s.scores[$1] ?? 0) }
         let best = s.scores[order[0]] ?? 0
         guard best >= minScore else {
-            s.reason = "Ни одна схема не выражена: ссылки вне меню не складываются в дерево, разделы или хабы."
+            s.reason = "Ссылки в тексте не складываются ни в одну схему."
             return s
         }
         s.kind = order[0]
@@ -302,21 +302,21 @@ public struct SiteStructure: Sendable {
         let all = Array(0..<n)
         switch order[0] {
         case .tree:
-            fill("Узлы дерева", top(all.filter { children[$0] > 1 }) { Double(children[$0]) }, { "потомков: \(children[$0])" },
-                 "Вне дерева: по ссылкам из текста не дойти", top(all.filter { level[$0] < 0 }, by: weight), { _ in "ведёт только меню или ничего" })
+            fill("Страницы-родители", top(all.filter { children[$0] > 1 }) { Double(children[$0]) }, { "потомков: \(children[$0])" },
+                 "Вне дерева", top(all.filter { level[$0] < 0 }, by: weight), { _ in "по ссылкам из текста не дойти" })
         case .silo:
             let heads = real.keys.compactMap { name in top(all.filter { g.section[$0] == name }, by: weight).first }
-            fill("Опорные страницы разделов", top(heads, by: weight), { "раздел \(g.section[$0]), страниц: \(sizes[g.section[$0]] ?? 0)" },
-                 "Связывают разделы между собой", top(all.filter { $0 != g.root && foreign[$0] > 0 }) { Double(foreign[$0]) }, { "ссылок с другими разделами: \(foreign[$0])" })
+            fill("Главные страницы разделов", top(heads, by: weight), { "раздел \(g.section[$0]), страниц: \(sizes[g.section[$0]] ?? 0)" },
+                 "Связывают разделы", top(all.filter { $0 != g.root && foreign[$0] > 0 }) { Double(foreign[$0]) }, { "ссылок с другими разделами: \(foreign[$0])" })
         case .hub:
             fill("Хабы", top(all.filter { spokesOf[$0] > 0 }) { Double(spokesOf[$0]) }, { "спиц: \(spokesOf[$0])" },
-                 "Не ссылаются на свой хаб", top(all.filter { oneWay[$0] > 0 }, by: weight), { _ in "хаб ссылается на неё, а она на него – нет" })
+                 "Без ссылки на хаб", top(all.filter { oneWay[$0] > 0 }, by: weight), { _ in "хаб ссылается на неё, а она на него – нет" })
         case .mesh:
             fill("Больше всего связей", top(all) { Double(neighbours[$0].count) }, { "связана со страницами: \(neighbours[$0].count)" },
-                 "Почти не связаны с остальными", top(all.filter { neighbours[$0].count <= 1 }, by: weight), { "связей вне меню: \(neighbours[$0].count)" })
+                 "Почти без связей", top(all.filter { neighbours[$0].count <= 1 }, by: weight), { "связей вне меню: \(neighbours[$0].count)" })
         case .linear:
             fill("Начала цепочек", top(all.filter { children[$0] == 1 && (parent[$0] < 0 || parent[$0] == g.root || children[parent[$0]] != 1) }, by: weight), { _ in "первая страница цепочки" },
-                 "Самые далёкие страницы цепочек", top(all.filter { level[$0] > data.config.thresholds.maxClickDepth }) { Double(level[$0]) }, { "шагов от главной: \(level[$0])" })
+                 "Самые далёкие страницы", top(all.filter { level[$0] > data.config.thresholds.maxClickDepth }) { Double(level[$0]) }, { "шагов от главной: \(level[$0])" })
         }
         return s
     }

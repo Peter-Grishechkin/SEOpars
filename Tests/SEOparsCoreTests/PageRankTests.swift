@@ -174,7 +174,7 @@ import Testing
 
         var d = Self.graphCrawl()
         d.sitemapIds = [3, 9]
-        // /orphan – в sitemap, входящих нет: на холст не идёт, только в полосу сирот.
+        // /orphan – в sitemap, входящих нет: на холст не идёт, только в подсказки.
         d.urls[9] = "https://site.test/orphan"
         d.pageIndex[9] = d.pages.count
         d.pages.append(SFChecksTests.page(9, "https://site.test/orphan"))
@@ -182,11 +182,11 @@ import Testing
         let s = try #require(GraphLayout.snapshot(d, a, limit: 4, iterations: 50))
         #expect(s.total == 8)
         #expect(s.nodes.map(\.pageId) == [0, 1, 4, 7])
-        #expect(s.orphans.map(\.pageId) == [9])
+        #expect(try #require(GraphLayout.snapshot(d, a, limit: 10, iterations: 1)).nodes.allSatisfy { $0.pageId != 9 })
         // Рёбра без направления между показанными: 0–1 (в обе стороны – одно), 1–4, 0–4, 4–7.
         let pairs = Set(s.edges.map { [s.nodes[Int($0.a)].pageId, s.nodes[Int($0.b)].pageId] })
         #expect(pairs == [[0, 1], [1, 4], [0, 4], [4, 7]])
-        #expect(s.nodes.allSatisfy { abs($0.x) <= 1 && abs($0.y) <= 1 })
+        #expect(s.nodes.allSatisfy { abs($0.x) <= s.halfWidth && abs($0.y) <= 1 })
         // Раскладка одна и та же при каждом расчёте.
         let again = try #require(GraphLayout.snapshot(d, a, limit: 4, iterations: 50))
         #expect(zip(s.nodes, again.nodes).allSatisfy { $0.x == $1.x && $0.y == $1.y })

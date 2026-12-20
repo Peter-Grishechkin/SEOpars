@@ -59,7 +59,6 @@ public struct PageRow: Identifiable, Sendable, Hashable {
     public var charset: String
 
     public var depthText: String { depth < 0 ? "—" : String(depth) }
-    public var weightText: String { weight < 0 ? "–" : Self.formatWeight(weight) }
     public var weightRankText: String { weightRank == .max ? "–" : String(weightRank) }
 
     /// Три знака после точки, как размер в КБ.

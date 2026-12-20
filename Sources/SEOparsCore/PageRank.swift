@@ -86,8 +86,8 @@ public enum WeightScale: String, CaseIterable, Sendable {
 
     public var title: String {
         switch self {
-        case .average: "1 – средняя страница"
-        case .sum: "сумма весов – 1"
+        case .average: "средняя = 1"
+        case .sum: "сумма = 1"
         }
     }
 
@@ -105,12 +105,20 @@ public enum WeightScale: String, CaseIterable, Sendable {
         }
     }
 
-    /// Две значащие цифры – для числа внутри узла графа: «46», «1.3», «0.15», «0.00021».
+    /// То же для окна – с запятой. В CSV запятую или точку ставит разделитель (`CSVDelimiter.decimal`).
+    public func text(_ weight: Double, pages: Int) -> String { format(weight, pages: pages).decimalComma }
+
+    /// Две значащие цифры – для числа внутри узла графа: «46», «1,3», «0,15», «0,00021».
     public func short(_ weight: Double, pages: Int) -> String {
         let v = self == .sum ? weight / Double(max(pages, 1)) : weight
         guard v > 0 else { return "0" }
-        return String(format: "%.*f", max(0, 1 - Int(log10(v).rounded(.down))), v)
+        return String(format: "%.*f", max(0, 1 - Int(log10(v).rounded(.down))), v).decimalComma
     }
+}
+
+extension String {
+    /// Число для окна: дробная часть – через запятую.
+    public var decimalComma: String { replacingOccurrences(of: ".", with: ",") }
 }
 
 public enum PageRank {

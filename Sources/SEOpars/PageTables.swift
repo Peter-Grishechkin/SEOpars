@@ -156,7 +156,7 @@ struct PagesTableView: View {
     }
 
     func weightText(_ r: PageRow) -> String {
-        r.weight < 0 ? "–" : weightScale.format(r.weight, pages: session.analysis.pageRank?.graph.nodeCount ?? 0)
+        r.weight < 0 ? "–" : weightScale.text(r.weight, pages: session.analysis.pageRank?.graph.nodeCount ?? 0)
     }
 
     func export(_ rows: [PageRow]) {
@@ -192,7 +192,7 @@ struct PagesTableView: View {
                         .width(min: 50, ideal: 80).customizationID("weightRank")
                     TableColumn("Ответ, мс", value: \PageRow.responseMs) { Text("\($0.responseMs)").monospacedDigit() }
                         .width(min: 50, ideal: 70).customizationID("time")
-                    TableColumn("КБ", value: \PageRow.sizeKB) { Text(String(format: "%.1f", $0.sizeKB)).monospacedDigit() }
+                    TableColumn("КБ", value: \PageRow.sizeKB) { Text(String(format: "%.1f", $0.sizeKB).decimalComma).monospacedDigit() }
                         .width(min: 40, ideal: 56).customizationID("size")
                 }
                 Group {

@@ -43,6 +43,11 @@ import Testing
         #expect(s.oddCount == 0)
         // Уровни 0–4: на последнем 81 страница из 121 – глубже трёх кликов.
         #expect(s.depth == .deep)
+        #expect(s.title == "Тип: Дерево" && s.facts.first == "Глубина: Глубокая · 11\u{00A0}% страниц в 2 кликах от главной")
+        #expect(s.facts.contains("Ссылок вне меню: 2,0 на страницу"))
+        var mixed = s
+        mixed.second = .mesh
+        #expect(mixed.title == "Тип: Дерево + сетка")
     }
 
     @Test func silosAreSilos() throws {
@@ -90,7 +95,7 @@ import Testing
 
     @Test func typeIsNotGuessedWithoutLinks() throws {
         let menuOnly = try Self.detect(Self.site(Self.sectionPaths, links: [], menu: Self.heads))
-        #expect(menuOnly.kind == nil && menuOnly.reason.contains("меню") && menuOnly.title == "Тип не определить")
+        #expect(menuOnly.kind == nil && menuOnly.reason.contains("меню") && menuOnly.title == "Тип: Не определён")
         let small = try Self.detect(Self.site(["/", "/a", "/b"], links: [(0, 1), (0, 2)]))
         #expect(small.kind == nil && !small.reason.isEmpty)
         let list = PageRankTests.graphCrawl(mode: .list)
@@ -108,7 +113,7 @@ import Testing
         #expect(weak.group == .starved && weak.total == 1)
         #expect(weak.pages.map(\.pageId) == [60])
         // Донор – страница того же раздела, которая на 60 ещё не ссылается.
-        #expect(weak.pages[0].note.contains("входящих: 1") && weak.pages[0].note.contains("поставить ссылку с /d/"))
+        #expect(weak.pages[0].note.contains("входящих: 1") && weak.pages[0].note.contains("добавьте ссылку с /d/"))
         #expect(!weak.pages[0].note.contains("/d/p13"))
         #expect(advice.first { $0.id == "orphans" }?.pages.map(\.pageId) == [61])
     }
@@ -118,7 +123,11 @@ import Testing
         let advice = LinkAdvice.build(d, a)
         let leaks = try #require(a.pageRank).leaks
         let nofollow = try #require(advice.first { $0.id == "nofollow" })
-        #expect(nofollow.title.contains(String(format: "%.1f\u{00A0}%%", leaks.nofollow * 100)))
+        #expect(nofollow.value == String(format: "%.1f\u{00A0}%% веса", leaks.nofollow * 100).replacingOccurrences(of: ".", with: ","))
+        // Потери – первыми и от большей к меньшей.
+        let wasted = advice.prefix { $0.group == .wasted }
+        #expect(wasted.count > 1 && wasted.count == advice.filter { $0.group == .wasted }.count)
+        #expect(zip(wasted, wasted.dropFirst()).allSatisfy { $0.share >= $1.share })
         #expect(Set(nofollow.pages.map(\.pageId)) == [0, 7])
         #expect(advice.first { $0.id == "broken" }?.pages.map(\.pageId) == [8])
         #expect(advice.first { $0.id == "notCrawled" }?.pages.map(\.pageId) == [1])
@@ -136,6 +145,8 @@ import Testing
         let advice = { (s: (CrawlData, CrawlAnalysis)) in LinkAdvice.build(s.0, s.1) }(Self.site(paths, links: links, menu: [1, 31, 46, 61]))
         let excess = try #require(advice.first { $0.group == .excess })
         #expect(excess.pages.map(\.pageId) == [61] && excess.pages[0].note.contains("служебная"))
+        // Корзина без исходящих ссылок: в «Страницы без ссылок» второй раз не попадает.
+        #expect(!advice.contains { $0.id == "deadEnds" && $0.pages.contains { $0.pageId == 61 } })
         #expect(advice.first { $0.id == "head /b/" }?.total == 14)
         #expect(!advice.contains { $0.id == "head /a/" })
         #expect(advice.filter { $0.id.hasPrefix("isolated") }.count == 4)
@@ -169,13 +180,67 @@ import Testing
         let r = [60, 5, 1, 0.3].map(z.radius)
         // Разница видна на каждом шаге, а не только у главной.
         #expect(zip(r, r.dropFirst()).allSatisfy { $0 > $1 * 1.3 }, "\(r)")
-        #expect(abs(r[0] - z.maxRadius) < 1e-9 && r[3] == NodeSizes.minRadius)
+        #expect(abs(r[0] - NodeSizes.maxRadius) < 1e-9 && r[3] == NodeSizes.minRadius)
         // Почти равные страницы – почти равные узлы.
         let even = NodeSizes([1.1, 1, 1, 1, 0.95])
         #expect(even.radius(1.1) - even.radius(0.95) < 2)
-        // Много крупных узлов: радиус меньше, чтобы они поместились.
-        #expect(NodeSizes(Array(repeating: 12, count: 80) + Array(repeating: 0.2, count: 220)).maxRadius < 20)
         #expect(NodeSizes([]).radius(1) >= NodeSizes.minRadius)
+        // Меню на 200 страниц: крупных узлов много, но крупный по-прежнему в разы больше среднего, а средний – мелкого.
+        var menu = NodeSizes(Array(repeating: 16.6, count: 200) + Array(repeating: 2.3, count: 30) + Array(repeating: 0.4, count: 70))
+        for scale in [1, 0.5] {
+            menu.scale = scale
+            #expect(menu.radius(16.6) > 1.7 * menu.radius(2.3) && menu.radius(2.3) > 3 * menu.radius(0.4))
+        }
+    }
+
+    /// Страницы раздела стоят вместе, острова не налезают друг на друга, подразделы – внутри раздела.
+    @Test func sectionsAreIslands() throws {
+        // Раздел /a/ с подразделами /a/x/ и /a/y/; меню связывает всех со всеми, а одиночные /cart/ и /about/ – «прочие».
+        let paths = Self.sectionPaths + ["/a/x/", "/a/y/"] + (0..<6).map { "/a/x/\($0)" } + (0..<4).map { "/a/y/\($0)" } + ["/cart/", "/about/"]
+        let (d, a) = Self.site(paths, links: Self.silo, menu: Self.heads + [61, 62, 73, 74])
+        let s = try #require(GraphLayout.snapshot(d, a, limit: 200, iterations: 60))
+        #expect(Set(s.sections) == ["/a/", "/b/", "/c/", "/d/"] && s.sectionPages[-1] == 3)
+        let big = s.clusters.filter { !$0.isSub }, subs = s.clusters.filter(\.isSub)
+        #expect(big.count == 5 && Dictionary(uniqueKeysWithValues: subs.map { ($0.name, $0.pages) }) == ["/a/x/": 7, "/a/y/": 5])
+        let unit = GraphLayout.referenceScale
+        for (i, c) in big.enumerated() {
+            #expect(abs(c.x) + c.radius <= s.halfWidth + 1e-9 && abs(c.y) + c.radius <= 1 + 1e-9)
+            for other in big[(i + 1)...] { #expect(hypot(c.x - other.x, c.y - other.y) >= c.radius + other.radius) }
+            for n in s.nodes where n.section == c.section { #expect(hypot(n.x - c.x, n.y - c.y) + n.radius / unit <= c.radius + 1e-9, "\(n.url)") }
+        }
+        for c in subs {
+            let home = try #require(big.first { $0.section == c.section })
+            #expect(hypot(c.x - home.x, c.y - home.y) + c.radius <= home.radius + 1e-9)
+            for n in s.nodes { #expect((hypot(n.x - c.x, n.y - c.y) <= c.radius) == n.url.contains(c.name), "\(n.url)") }
+        }
+        // Узлы нигде не закрывают друг друга.
+        for i in s.nodes.indices {
+            for j in (i + 1)..<s.nodes.count {
+                #expect(hypot(s.nodes[i].x - s.nodes[j].x, s.nodes[i].y - s.nodes[j].y) * unit >= (s.nodes[i].radius + s.nodes[j].radius) * 0.95)
+            }
+        }
+        // Раздел свернули, перетащили и развернули – остров на новом месте; одна утащенная страница остров не двигает.
+        let b = try #require(s.sections.firstIndex(of: "/b/")), from = try #require(big.first { $0.section == b })
+        var moved = Dictionary(uniqueKeysWithValues: s.nodes.filter { $0.section == b }.map { ($0.pageId, SIMD2($0.x + 0.5, $0.y)) })
+        let to = try #require(s.arranged(collapsed: [], moved: moved).clusters.first { $0.section == b })
+        #expect(abs(to.x - from.x - 0.5) < 1e-9 && abs(to.y - from.y) < 1e-9)
+        moved = [moved.keys.first!: SIMD2(2, 2)]
+        #expect(s.arranged(collapsed: [], moved: moved).clusters.first { $0.section == b }?.x == from.x)
+        #expect(s.arranged(collapsed: ["/b/"], moved: [:]).clusters.allSatisfy { $0.section != b })
+    }
+
+    @Test func circlesArePacked() {
+        let r = [5.0, 3, 3, 2, 1, 1, 8, 4], c = GraphLayout.packed(r, aspect: 1.5), disc = GraphLayout.enclosing(c, r)
+        for i in r.indices {
+            #expect(hypot(c[i].x - disc.center.x, c[i].y - disc.center.y) + r[i] <= disc.radius + 1e-9)
+            for j in (i + 1)..<r.count { #expect(hypot(c[i].x - c[j].x, c[i].y - c[j].y) >= r[i] + r[j] - 1e-6) }
+        }
+        // Плотно: круг вокруг набора не больше чем вдвое просторнее самих кругов.
+        #expect(disc.radius * disc.radius < 2.2 * r.reduce(0) { $0 + $1 * $1 })
+        #expect(GraphLayout.packed([]).isEmpty && GraphLayout.packed([3]) == [.zero])
+        // Два равных круга: середина – между ними.
+        let two = GraphLayout.enclosing([SIMD2(-1, 0), SIMD2(1, 0)], [1, 1])
+        #expect(abs(two.radius - 2) < 0.05)
     }
 
     @Test func nodesDoNotCoverEachOther() {
@@ -219,9 +284,9 @@ import Testing
         for n in g.nodes where !n.isGroup && n.pageId != 5 {
             #expect(hypot(n.x - at.x, n.y - at.y) * GraphLayout.referenceScale > n.radius + at.radius)
         }
-        // Всё свёрнуто: узлов – по числу разделов, счётчик связей не теряется. Раздел «/» из одной страницы – она сама.
+        // Всё свёрнуто: по узлу на раздел и главная – она одна и не в разделе. Счётчик связей не теряется.
         let all = s.arranged(collapsed: Set(s.sections), moved: [GraphSnapshot.groupId(section): SIMD2(1, 1)])
-        #expect(all.nodes.count == s.sections.count && all.nodes.filter { !$0.isGroup }.map(\.pageId) == [0])
+        #expect(all.nodes.count == s.sections.count + 1 && all.nodes.filter { !$0.isGroup }.map(\.pageId) == [0])
         #expect(all.nodes.first { $0.url == "/b/" }.map { $0.x == 1 && $0.y == 1 } == true)
         let crossing = s.edges.filter { s.nodes[Int($0.a)].section != s.nodes[Int($0.b)].section }.count
         #expect(all.edges.reduce(0) { $0 + Int($1.count) } == crossing)
@@ -235,8 +300,9 @@ import Testing
         #expect(WeightScale.sum.format(1, pages: 5000) == "0.0002000")
         #expect(WeightScale.sum.format(0.001, pages: 5000) == "0.0000002")
         #expect(WeightScale.sum.format(1, pages: 1) == "1.000")
-        #expect([123.4, 46.2, 1.26, 0.153].map { WeightScale.average.short($0, pages: 5000) } == ["123", "46", "1.3", "0.15"])
-        #expect(WeightScale.sum.short(1.05, pages: 5000) == "0.00021" && WeightScale.sum.short(0, pages: 5000) == "0")
+        #expect([123.4, 46.2, 1.26, 0.153].map { WeightScale.average.short($0, pages: 5000) } == ["123", "46", "1,3", "0,15"])
+        #expect(WeightScale.average.text(7.5254, pages: 5000) == "7,525")
+        #expect(WeightScale.sum.short(1.05, pages: 5000) == "0,00021" && WeightScale.sum.short(0, pages: 5000) == "0")
         let d = PageRankTests.graphCrawl(), a = CrawlAnalyzer.analyze(d)
         let columns = CSVColumns.pages(scale: .sum, graphPages: 7)
         let column = try #require(columns.first { $0.title == "Вес (сумма 1)" })

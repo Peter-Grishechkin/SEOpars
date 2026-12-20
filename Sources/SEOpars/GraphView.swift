@@ -31,8 +31,8 @@ final class GraphArrangement {
     }
 }
 
-/// Граф перелинковки: самые весомые страницы, размер узла – вес, цвет – раздел, сироты – отдельной полосой,
-/// справа – тип структуры и подсказки. Всё считается в фоне, во время обхода – только когда страниц стало
+/// Граф перелинковки: самые весомые страницы, размер узла – вес, цвет – раздел. На графе – только страницы и ссылки,
+/// под ним – разделы, выводы (подсказки и тип структуры) – в панели справа. Всё считается в фоне, во время обхода – только когда страниц стало
 /// на четверть больше.
 struct LinkGraphView: View {
     let session: CrawlSession
@@ -40,8 +40,10 @@ struct LinkGraphView: View {
     @Binding var selection: Int32?
     @AppStorage("graphLimit") private var limit = 300
     @AppStorage("weightScale") private var scale = WeightScale.average
-    @AppStorage("graphAdvice") private var showAdvice = true
-    @AppStorage("graphFrameRate") private var showFrameRate = false
+    @AppStorage("graphAdvice") private var showPanel = true
+    @AppStorage("graphPanelTab") private var panelTab = InsightTab.advice
+    /// Замер частоты кадров в окне: в интерфейсе его нет, включается `defaults write` (README).
+    @AppStorage("graphFrameMeter") private var showFrameRate = false
     /// Раскладка как посчитана и она же со свёрнутыми разделами и сдвинутыми узлами.
     @State private var base: GraphSnapshot?
     @State private var snapshot: GraphSnapshot?
@@ -93,15 +95,15 @@ struct LinkGraphView: View {
 
     private var controls: some View {
         HStack(spacing: 12) {
-            Picker("Страниц на графе", selection: $limit) {
-                ForEach(Self.limits, id: \.self) { Text("\($0)").tag($0) }
+            Picker("Страниц", selection: $limit) {
+                ForEach(Self.limits, id: \.self) { Text(verbatim: "\($0)").tag($0) }
             }
             .fixedSize()
-            .help("Самые весомые страницы по внутреннему PageRank. Больше 1000 на графе не различить")
+            .help("Сколько самых весомых страниц показать на графе")
             if let s = base {
-                Text("\(s.nodes.count) из \(s.total), связей \(s.edges.count)")
+                Text(verbatim: "показаны \(s.nodes.count) из \(s.total)")
                     .foregroundStyle(.secondary).lineLimit(1)
-                    .help("Показаны \(s.nodes.count) самых весомых страниц из \(s.total) и \(s.edges.count) связей между ними")
+                    .help("Самые весомые страницы. Связей между ними: \(s.edges.count)")
             }
             if computing { ProgressView().controlSize(.small) }
             if !session.analysisIsFinal, snapshot != nil {
@@ -111,43 +113,66 @@ struct LinkGraphView: View {
             }
             Spacer(minLength: 0)
             WeightScalePicker().fixedSize()
-            Menu("Вид") {
-                Button("Свернуть все разделы") {
-                    arrange { b in arrangement.collapsed = Set(b.nodes.map { b.sectionName($0.section) }) }
-                }
-                Button("Развернуть все разделы") {
-                    arrange { b in for name in arrangement.collapsed { arrangement.toggle(name, in: b) } }
-                }
-                .disabled(arrangement.collapsed.isEmpty)
-                Button("Вернуть узлы на место") { arrange { _ in arrangement.moved = [:] } }
-                    .disabled(arrangement.moved.isEmpty)
-                Divider()
-                Toggle("Показывать кадры в секунду", isOn: $showFrameRate)
-            }
-            .fixedSize()
-            .disabled(base == nil)
-            Toggle(isOn: $showAdvice) { Label("Подсказки", systemImage: "lightbulb") }
+            viewMenu
+            Toggle(isOn: $showPanel) { Label("Панель", systemImage: "sidebar.right") }
                 .toggleStyle(.button)
-                .help(showAdvice ? "Скрыть тип структуры и подсказки" : "Показать тип структуры и подсказки по перелинковке")
+                .help(showPanel ? "Скрыть подсказки и структуру сайта" : "Показать подсказки и структуру сайта")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
     }
 
+    private var viewMenu: some View {
+        Menu("Вид") {
+            if let b = base {
+                Menu("Свернуть раздел") {
+                    ForEach(b.legend.filter { b.sectionPages[$0, default: 0] > 1 }, id: \.self) { i in
+                        let name = b.sectionName(i)
+                        Toggle("\(name) · \(b.sectionPages[i, default: 0]) стр.", isOn: Binding(
+                            get: { arrangement.collapsed.contains(name) }, set: { _ in arrange { arrangement.toggle(name, in: $0) } }))
+                    }
+                }
+            }
+            Button("Свернуть все разделы") {
+                arrange { b in arrangement.collapsed = Set(b.nodes.map { b.sectionName($0.section) }) }
+            }
+            Button("Развернуть все разделы") {
+                arrange { b in for name in arrangement.collapsed { arrangement.toggle(name, in: b) } }
+            }
+            .disabled(arrangement.collapsed.isEmpty)
+            Divider()
+            Button("Сбросить расположение") { arrange { _ in arrangement.moved = [:] } }
+                .disabled(arrangement.moved.isEmpty)
+        }
+        .fixedSize()
+        .disabled(base == nil)
+    }
+
     @ViewBuilder private var content: some View {
         if session.config.mode == .list {
-            placeholder("Граф строится только при обходе сайта по ссылкам: в режиме списка URL ссылки неполные.")
+            placeholder("Для списка URL графа нет: нужен обход сайта по ссылкам.")
         } else if let s = snapshot {
             HStack(spacing: 0) {
-                GraphPicture(snapshot: s, origin: session.displayOrigin, sitemapLoaded: !session.data.sitemapIds.isEmpty, weightScale: scale,
+                GraphPicture(snapshot: s, origin: session.displayOrigin, weightScale: scale,
                              collapsed: arrangement.collapsed, selection: $selection,
                              onToggleSection: { name in arrange { arrangement.toggle(name, in: $0) } },
                              onMove: { id, at in arrange { _ in arrangement.moved[id] = at } })
                     .overlay(alignment: .topTrailing) { if showFrameRate { FrameRateLabel().padding(8) } }
-                if showAdvice, let insight {
+                if showPanel, let insight {
                     Divider()
-                    ScrollView {
-                        InsightContent(insight: insight, weightScale: scale, graphPages: s.total, origin: session.displayOrigin, selection: $selection)
+                    VStack(spacing: 0) {
+                        Picker("Панель", selection: $panelTab) {
+                            Text(insight.advice.isEmpty ? "Подсказки" : "Подсказки · \(insight.advice.count)").tag(InsightTab.advice)
+                            Text("Структура").tag(InsightTab.structure)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .padding(.horizontal, 12)
+                        .padding(.top, 8)
+                        ScrollView {
+                            InsightContent(tab: panelTab, insight: insight, sitemapLoaded: !session.data.sitemapIds.isEmpty, weightScale: scale,
+                                           graphPages: s.total, origin: session.displayOrigin, selection: $selection)
+                        }
                     }
                     .frame(width: InsightContent.width)
                     .background(Color(nsColor: .windowBackgroundColor))
@@ -156,7 +181,7 @@ struct LinkGraphView: View {
         } else if computing || session.isRunning {
             placeholder("Строю граф…")
         } else {
-            placeholder("Граф появится, когда обойдутся первые страницы.")
+            placeholder("Граф появится после обхода первых страниц.")
         }
     }
 
@@ -186,11 +211,10 @@ enum LinkColor {
     static let mutual = Color.purple
 }
 
-/// Сам граф: холст, легенда и полоса сирот. Отдельно от вкладки, чтобы снимать его в PNG без окна (`--render-graph`).
+/// Сам граф: холст с карточкой страницы и строка разделов. Отдельно от вкладки, чтобы снимать его в PNG без окна (`--render-graph`).
 struct GraphPicture: View {
     let snapshot: GraphSnapshot
     let origin: String
-    let sitemapLoaded: Bool
     let weightScale: WeightScale
     let collapsed: Set<String>
     @Binding var selection: Int32?
@@ -206,6 +230,10 @@ struct GraphPicture: View {
     /// Узел под мышью, на котором она задержалась: его ссылки показываются вместо ссылок выбранной страницы.
     @State private var hoverLinks: Int32?
     @State private var direction = LinkDirection.all
+    /// Свёрнутый раздел, выбранный щелчком. Отдельно от `selection`: там id страницы, его читает инспектор.
+    @State private var group: Int32?
+    /// Размер карточки выбранной страницы: узлы под ней на мышь не отзываются.
+    @State private var cardSize = CGSize.zero
     /// Раздел, выделенный в легенде: остальные бледнеют.
     @State private var focusSection: Int?
     @State private var raster: EdgeRaster?
@@ -221,33 +249,46 @@ struct GraphPicture: View {
 
     static let zoomRange: ClosedRange<CGFloat> = 0.3...8
     /// Дальше от центра узел не утащить: картинка связей покрывает весь граф и растянулась бы.
-    static let moveLimit = 2.0
+    static let moveLimit = 2.5
 
-    static let palette: [Color] = [.blue, .orange, .green, .pink, .purple, .teal, .yellow, .brown]
+    static let cardInset: CGFloat = 8
+
+    /// Цвета разделов. Синий, оранжевый и фиолетовый заняты направлением ссылок (`LinkColor`). Расчёт 2026-12-20
+    /// (OKLab, модель Мачадо): любые два цвета, и со ссылками тоже, различаются на 15 и больше, при дальтонизме – от 6;
+    /// чёрный текст на каждом – от 4,5:1.
+    static let palette: [Color] = [0x0FBD59, 0xF470C9, 0xB7D34E, 0x65D0C4, 0xDC4264, 0xF4B6ED, 0x7A8201].map { (c: Int) in
+        Color(red: Double(c >> 16 & 255) / 255, green: Double(c >> 8 & 255) / 255, blue: Double(c & 255) / 255)
+    }
     static func color(_ section: Int) -> Color { section >= 0 && section < palette.count ? palette[section] : .gray }
 
-    private var linksOf: Int32? { drag?.node ?? hoverLinks ?? selection }
+    /// Выбранная страница или свёрнутый раздел. Раздел развернули – его узла больше нет.
+    private var picked: Int32? { group.flatMap { id in snapshot.nodes.contains { $0.pageId == id } ? id : nil } ?? selection }
+    private var linksOf: Int32? { drag?.node ?? hoverLinks ?? picked }
+
+    private func pick(_ id: Int32?) {
+        group = nil
+        selection = id
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             canvas
-                .overlay(alignment: .topLeading) { hoverCard.padding(8).allowsHitTesting(false) }
+                .overlay(alignment: .topLeading) { card.padding(Self.cardInset) }
                 .overlay(alignment: .bottomTrailing) { zoomButtons.padding(8) }
             Divider()
-            GraphLegend(snapshot: snapshot, weightScale: weightScale, focus: focusSection, collapsed: collapsed, linksOf: linksOf,
-                        direction: direction, origin: origin,
-                        onFocus: { i in focusSection = focusSection == i ? nil : i }, onToggle: onToggleSection,
-                        onDirection: { d in direction = direction == d ? .all : d })
-                .equatable()
-            Divider()
-            OrphanStrip(snapshot: snapshot, sitemapLoaded: sitemapLoaded, origin: origin, selection: selection) { selection = $0 }
+            GraphLegend(snapshot: snapshot, focus: focusSection, collapsed: collapsed,
+                        onFocus: { i in focusSection = focusSection == i ? nil : i }, onToggle: onToggleSection)
                 .equatable()
         }
+        .onChange(of: selection) { _, new in if new != nil { group = nil } }
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
     /// Масштаб без текущего жеста: по нему рисуется картинка связей.
-    private func baseScale(_ size: CGSize) -> CGFloat { min(size.width, size.height) / 2 * 0.9 * zoom }
+    private func baseScale(_ size: CGSize) -> CGFloat { Self.fit(size, snapshot) * zoom }
+
+    /// Точек на единицу раскладки, при которых граф целиком помещается в окно.
+    static func fit(_ size: CGSize, _ s: GraphSnapshot) -> CGFloat { min(size.width / s.halfWidth, size.height) / 2 * 0.95 }
 
     /// Центр раскладки и точек на единицу. Масштаб – вокруг центра окна: сдвиг растёт вместе с ним.
     private func geometry(_ size: CGSize) -> (center: CGPoint, scale: CGFloat) {
@@ -278,7 +319,7 @@ struct GraphPicture: View {
         GeometryReader { geo in
             let g = geometry(geo.size), rest = restGeometry(geo.size)
             let key = EdgeRaster.Key(snapshot: snapshot, scale: EdgeRaster.quantize(baseScale(geo.size)), dark: colorScheme == .dark)
-            GraphDrawing(snapshot: snapshot, raster: raster ?? initialRaster, selection: selection, linksOf: linksOf, direction: direction,
+            GraphDrawing(snapshot: snapshot, raster: raster ?? initialRaster, selection: picked, linksOf: linksOf, direction: direction,
                          focusSection: focusSection, center: g.center, scale: g.scale, origin: origin, weightScale: weightScale,
                          moving: drag.flatMap { d in d.node.flatMap { id in position(id, d.translation, rest.scale).map { .init(node: id, at: $0) } } })
                 .equatable()
@@ -308,13 +349,14 @@ struct GraphPicture: View {
                     if !Task.isCancelled { hoverLinks = hovered }
                 }
                 .onTapGesture(coordinateSpace: .local) { loc in
-                    guard let id = nearest(loc, g), let n = snapshot.nodes.first(where: { $0.pageId == id }) else { return }
+                    guard let id = nearest(loc, g), let n = snapshot.nodes.first(where: { $0.pageId == id }) else { return pick(nil) }
                     // Отдельный жест на два щелчка задержал бы одиночный.
-                    if NSApp.currentEvent?.clickCount == 2 { onToggleSection(snapshot.sectionName(n.section)) } else if !n.isGroup { selection = id }
+                    if NSApp.currentEvent?.clickCount == 2 { onToggleSection(snapshot.sectionName(n.section)) } else if n.isGroup { group = id } else { pick(id) }
                 }
                 .onContinuousHover { phase in
                     if case .active(let loc) = phase {
-                        hovered = nearest(loc, g)
+                        let covered = picked != nil && CGRect(origin: CGPoint(x: Self.cardInset, y: Self.cardInset), size: cardSize).contains(loc)
+                        hovered = covered ? nil : nearest(loc, g)
                         scroll.start { d in
                             offset.width += d.width
                             offset.height += d.height
@@ -327,7 +369,7 @@ struct GraphPicture: View {
                 }
                 .onDisappear { scroll.stop() }
                 .accessibilityElement()
-                .accessibilityLabel("Граф перелинковки: узлов \(snapshot.nodes.count), связей \(snapshot.edges.count)")
+                .accessibilityLabel("Граф перелинковки: страниц \(snapshot.nodes.count), связей \(snapshot.edges.count)")
                 .accessibilityHint("Те же страницы – в таблице «Страницы», колонка «Вес»")
         }
         .frame(minWidth: 320, minHeight: 200)
@@ -355,18 +397,26 @@ struct GraphPicture: View {
         return best?.0
     }
 
-    @ViewBuilder private var hoverCard: some View {
-        if let id = hovered, let n = snapshot.nodes.first(where: { $0.pageId == id }) {
-            let weight = weightScale.format(n.weight, pages: snapshot.total)
+    @ViewBuilder private var card: some View {
+        if let id = hovered ?? drag?.node ?? picked, snapshot.nodes.contains(where: { $0.pageId == id }) {
+            let isPicked = id == picked
+            GraphCard(snapshot: snapshot, node: id, weightScale: weightScale, origin: origin, direction: direction, isPicked: isPicked,
+                      onDirection: { d in direction = direction == d ? .all : d }, onToggle: onToggleSection, onClose: { pick(nil) })
+                .equatable()
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { if isPicked { cardSize = $0 } }
+                .id(isPicked)
+                // Карточка страницы под мышью щелчков не берёт: иначе она закрыла бы узел, который показывает.
+                .allowsHitTesting(isPicked)
+        } else {
             VStack(alignment: .leading, spacing: 2) {
-                Text(n.isGroup ? "Раздел \(n.url)" : URLNormalizer.pathDisplay(n.url, origin: origin)).font(.callout).lineLimit(1).truncationMode(.middle)
-                Text(n.isGroup ? "страниц на графе: \(n.members) · вес вместе \(weight) · двойной щелчок – развернуть"
-                    : "вес \(weight) · место \(n.rank) из \(snapshot.total) · глубина \(n.depth.map(String.init) ?? "–")")
-                    .font(.caption).foregroundStyle(.secondary)
+                if picked != nil { Text("Выбранной страницы нет на графе.").foregroundStyle(.primary) }
+                Text("Размер круга – вес страницы.")
+                Text("Нажмите на страницу, чтобы увидеть её ссылки.")
             }
-            .padding(6)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
-            .frame(maxWidth: 420, alignment: .leading)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .cardStyle()
+            .allowsHitTesting(false)
         }
     }
 
@@ -407,164 +457,173 @@ final class ScrollPan {
     }
 }
 
-/// Легенда: разделы, ссылки выбранной страницы и доли утечки веса. Отдельное вью со сравнением: при движении мыши
-/// и перетаскивании не пересобирается. Без ScrollView и Button: так легенда видна и в снимке `--render-graph`
-/// (ImageRenderer не рисует элементы AppKit).
-private struct GraphLegend: View, Equatable {
+/// Карточка страницы или свёрнутого раздела на графе: вес, место и ссылки. Отдельное вью со сравнением: число ссылок
+/// считается по всем связям, и при перетаскивании узла оно не пересчитывается каждый кадр.
+private struct GraphCard: View, Equatable {
     let snapshot: GraphSnapshot
+    let node: Int32
     let weightScale: WeightScale
-    let focus: Int?
-    let collapsed: Set<String>
-    let linksOf: Int32?
-    let direction: LinkDirection
     let origin: String
-    let onFocus: (Int) -> Void
-    let onToggle: (String) -> Void
+    let direction: LinkDirection
+    /// Выбрана щелчком: есть кнопка закрытия и выбор направления ссылок. Иначе узел просто под мышью.
+    let isPicked: Bool
     let onDirection: (LinkDirection) -> Void
+    let onToggle: (String) -> Void
+    let onClose: () -> Void
 
     nonisolated static func == (a: Self, b: Self) -> Bool {
-        a.snapshot.id == b.snapshot.id && a.weightScale == b.weightScale && a.focus == b.focus && a.collapsed == b.collapsed
-            && a.linksOf == b.linksOf && a.direction == b.direction && a.origin == b.origin
+        a.snapshot.id == b.snapshot.id && a.node == b.node && a.weightScale == b.weightScale && a.origin == b.origin
+            && a.direction == b.direction && a.isPicked == b.isPicked
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 12) {
-                Text("Разделы:").foregroundStyle(.secondary)
-                ForEach(Array(snapshot.sections.enumerated()), id: \.offset) { i, name in
-                    item(i, name)
-                }
-                if snapshot.nodes.contains(where: { $0.section < 0 }) { item(-1, GraphSnapshot.otherSections) }
-                Spacer(minLength: 0)
-            }
-            links
-            Text("Размер узла и число в нём – вес: \(weightScale.title). \(leaksText)")
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .help("Доли веса всех страниц, которые за один шаг уходят не на страницы сайта")
-        }
-        .font(.caption)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 5)
-    }
-
-    private func item(_ i: Int, _ name: String) -> some View {
-        let isCollapsed = collapsed.contains(name)
-        return HStack(spacing: 4) {
-            HStack(spacing: 4) {
-                Circle().fill(GraphPicture.color(i)).frame(width: 9, height: 9)
-                Text(name).fontWeight(focus == i ? .semibold : .regular)
-                    .lineLimit(1).truncationMode(.middle).frame(maxWidth: 160, alignment: .leading).fixedSize(horizontal: name.count < 24, vertical: false)
-            }
-            .contentShape(Rectangle())
-            .onTapGesture { onFocus(i) }
-            .help(focus == i ? "Показать все разделы" : "Выделить раздел \(name)")
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(.isButton)
-            .accessibilityAction { onFocus(i) }
-            if snapshot.sectionPages[i, default: 0] > 1 {
-                Image(systemName: isCollapsed ? "plus.square" : "minus.square")
-                    .foregroundStyle(.secondary)
-                    .contentShape(Rectangle())
-                    .onTapGesture { onToggle(name) }
-                    .help(isCollapsed ? "Развернуть раздел \(name)" : "Свернуть раздел \(name) в один узел (или двойной щелчок по его узлу)")
-                    .accessibilityLabel(isCollapsed ? "Развернуть раздел \(name)" : "Свернуть раздел \(name)")
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityAction { onToggle(name) }
-            }
-        }
-    }
-
-    @ViewBuilder private var links: some View {
-        if let i = snapshot.nodes.firstIndex(where: { $0.pageId == linksOf }) {
+        if let i = snapshot.nodes.firstIndex(where: { $0.pageId == node }) {
             let n = snapshot.nodes[i], c = snapshot.linkCounts(of: i)
-            HStack(spacing: 12) {
-                Text("Ссылки \(n.isGroup ? n.url : URLNormalizer.pathDisplay(n.url, origin: origin)):")
-                    .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).frame(maxWidth: 320, alignment: .leading).fixedSize(horizontal: n.url.count < 40, vertical: false)
-                link("входящие", c.incoming, LinkColor.incoming, "arrow.down.left", .incoming)
-                link("исходящие", c.outgoing, LinkColor.outgoing, "arrow.up.right", .outgoing)
-                link("взаимные", c.mutual, LinkColor.mutual, "arrow.left.arrow.right", nil)
-                Text("среди показанных страниц").foregroundStyle(.secondary).lineLimit(1)
-                Spacer(minLength: 0)
+            let weight = "Вес \(weightScale.text(n.weight, pages: snapshot.total))"
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(n.isGroup ? (n.section < 0 ? "Прочие страницы" : "Раздел \(n.url)") : URLNormalizer.pathDisplay(n.url, origin: origin))
+                        .font(.callout).fontWeight(.semibold).lineLimit(1).truncationMode(.middle).help(n.url)
+                    if isPicked {
+                        Button(action: onClose) { Image(systemName: "xmark").imageScale(.small).frame(width: 16, height: 16).contentShape(Rectangle()) }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
+                            .help("Снять выделение")
+                            .accessibilityLabel("Снять выделение")
+                    }
+                }
+                // verbatim: иначе число страниц делится на разряды по языку системы – «5.035».
+                Text(verbatim: n.isGroup ? "\(weight) · \(n.members) стр. на графе"
+                    : "\(weight) · место \(n.rank) из \(snapshot.total) · глубина \(n.depth.map(String.init) ?? "–")")
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 12) {
+                    link("Входящие", c.incoming, LinkColor.incoming, "arrow.down.left", .incoming)
+                    link("Исходящие", c.outgoing, LinkColor.outgoing, "arrow.up.right", .outgoing)
+                    link("Взаимные", c.mutual, LinkColor.mutual, "arrow.left.arrow.right", nil)
+                }
+                if n.isGroup {
+                    if isPicked {
+                        Button("Развернуть раздел") { onToggle(n.url) }.buttonStyle(.plain).foregroundStyle(Color.accentColor)
+                    } else {
+                        Text("Двойной щелчок – развернуть").foregroundStyle(.secondary)
+                    }
+                }
             }
-        } else {
-            Text("Наведите на узел или щёлкните по нему – появятся входящие и исходящие ссылки. Узлы можно перетаскивать.")
-                .foregroundStyle(.secondary).lineLimit(1)
+            .font(.caption)
+            .cardStyle()
+            .frame(maxWidth: 420, alignment: .leading)
         }
     }
 
     @ViewBuilder private func link(_ name: String, _ count: Int, _ color: Color, _ symbol: String, _ d: LinkDirection?) -> some View {
         let label = HStack(spacing: 3) {
             Image(systemName: symbol).foregroundStyle(color)
-            Text("\(name) \(count)").fontWeight(d != nil && d == direction ? .semibold : .regular).lineLimit(1)
+            Text(verbatim: "\(name) \(count)").fontWeight(d != nil && d == direction ? .semibold : .regular).monospacedDigit()
         }
         .fixedSize()
         if let d {
-            label.contentShape(Rectangle())
-                .onTapGesture { onDirection(d) }
-                .help(direction == d ? "Показать все ссылки страницы" : "Оставить только \(name) и взаимные")
-                .accessibilityElement(children: .combine)
-                .accessibilityAddTraits(.isButton)
-                .accessibilityAction { onDirection(d) }
+            Button { onDirection(d) } label: { label.contentShape(Rectangle()) }
+                .buttonStyle(.plain)
+                .help(direction == d ? "Показать все ссылки" : "Показать только \(name.lowercased()) и взаимные. Считаются ссылки между страницами на графе")
         } else {
             label.help("Страницы ссылаются друг на друга")
         }
     }
+}
 
-    private var leaksText: String {
-        let l = snapshot.leaks
-        func p(_ v: Double) -> String { String(format: "%.1f %%", v * 100) }
-        return "Вес за шаг уходит: наружу \(p(l.external)), в nofollow \(p(l.nofollow)), на адреса вне обхода \(p(l.notCrawled)), в страницы без ссылок \(p(l.deadEnds)), на редиректах \(p(l.redirects))."
+private extension View {
+    /// Подложка карточки на графе. Непрозрачная: под ней узлы и связи.
+    func cardStyle() -> some View {
+        padding(.horizontal, 10).padding(.vertical, 8)
+            .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(nsColor: .separatorColor)))
     }
 }
 
-/// Полоса сирот: на холсте у них нет связей. Отдельное вью со сравнением – до 300 кнопок не пересобираются
-/// на каждое движение мыши.
-private struct OrphanStrip: View, Equatable {
+private extension GraphSnapshot {
+    /// Разделы в порядке легенды, «прочие» (-1) – последними.
+    var legend: [Int] { Array(sections.indices) + (sectionPages[-1] == nil ? [] : [-1]) }
+}
+
+/// Строка разделов под графом: цвет, название, страниц на графе. Не поместились – в меню «Ещё». Отдельное вью
+/// со сравнением: при движении мыши и перетаскивании не пересобирается. Без ScrollView: ImageRenderer его не рисует.
+private struct GraphLegend: View, Equatable {
     let snapshot: GraphSnapshot
-    let sitemapLoaded: Bool
-    let origin: String
-    let selection: Int32?
-    let onSelect: (Int32) -> Void
+    let focus: Int?
+    let collapsed: Set<String>
+    let onFocus: (Int) -> Void
+    let onToggle: (String) -> Void
 
     nonisolated static func == (a: Self, b: Self) -> Bool {
-        a.snapshot.layoutId == b.snapshot.layoutId && a.sitemapLoaded == b.sitemapLoaded && a.origin == b.origin && a.selection == b.selection
+        a.snapshot.id == b.snapshot.id && a.focus == b.focus && a.collapsed == b.collapsed
     }
 
     var body: some View {
-        HStack(spacing: 8) {
-            if !sitemapLoaded {
-                Text("Сироты не ищутся: sitemap не загружен").foregroundStyle(.secondary)
-            } else if snapshot.orphans.isEmpty {
-                Text("Сирот нет: у всех страниц из sitemap есть входящие ссылки").foregroundStyle(.secondary)
-            } else {
-                Label("Сироты (\(snapshot.orphans.count))", systemImage: "circle.dashed")
-                    .foregroundStyle(.red)
-                    .help("Есть в sitemap, входящих ссылок нет: на графе им не к чему крепиться")
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(snapshot.orphans.prefix(300)) { n in
-                            Button(URLNormalizer.pathDisplay(n.url, origin: origin)) { onSelect(n.pageId) }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .tint(n.pageId == selection ? .accentColor : .red)
-                        }
-                    }
+        let all = snapshot.legend
+        ViewThatFits(in: .horizontal) {
+            ForEach(Array((0...all.count).reversed()), id: \.self) { n in
+                HStack(spacing: 14) {
+                    ForEach(all.prefix(n), id: \.self) { item($0) }
+                    if n < all.count { more(Array(all.dropFirst(n))) }
                 }
             }
-            Spacer(minLength: 0)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .font(.caption)
         .padding(.horizontal, 12)
         .padding(.vertical, 5)
     }
+
+    private func item(_ i: Int) -> some View {
+        let name = snapshot.sectionName(i), pages = snapshot.sectionPages[i, default: 0], isCollapsed = collapsed.contains(name)
+        return HStack(spacing: 2) {
+            Button { onFocus(i) } label: {
+                HStack(spacing: 4) {
+                    Circle().fill(GraphPicture.color(i)).frame(width: 9, height: 9)
+                    Text(name.count > 24 ? "\(name.prefix(12))…\(name.suffix(11))" : name).fontWeight(focus == i ? .semibold : .regular)
+                    Text(verbatim: "\(pages)").foregroundStyle(.secondary).monospacedDigit()
+                }
+                .fixedSize()
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(focus == i ? "Показать все разделы" : "Выделить раздел \(name), страниц на графе: \(pages)")
+            .accessibilityLabel("Раздел \(name), страниц: \(pages)")
+            .accessibilityAddTraits(focus == i ? .isSelected : [])
+            if pages > 1 {
+                Button { onToggle(name) } label: {
+                    Image(systemName: isCollapsed ? "plus.square" : "minus.square").foregroundStyle(.secondary)
+                        .frame(width: 18, height: 18).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(isCollapsed ? "Развернуть раздел \(name)" : "Свернуть раздел \(name) в один круг (или двойной щелчок по его странице)")
+                .accessibilityLabel(isCollapsed ? "Развернуть раздел \(name)" : "Свернуть раздел \(name)")
+            }
+        }
+    }
+
+    private func more(_ rest: [Int]) -> some View {
+        Menu("Ещё \(rest.count)") {
+            ForEach(rest, id: \.self) { i in
+                Toggle("\(snapshot.sectionName(i)) · \(snapshot.sectionPages[i, default: 0]) стр.",
+                       isOn: Binding(get: { focus == i }, set: { _ in onFocus(i) }))
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Остальные разделы")
+    }
 }
 
-// MARK: - Тип структуры и подсказки (P-706-3, P-706-7)
+// MARK: - Панель: подсказки и тип структуры (P-706-3, P-706-7)
+
+enum InsightTab: String { case advice, structure }
 
 /// Содержимое правой панели. Без ScrollView: его добавляет вкладка, а снимок `--render-graph` обходится без него.
 struct InsightContent: View {
+    let tab: InsightTab
     let insight: LinkInsight
+    let sitemapLoaded: Bool
     let weightScale: WeightScale
     let graphPages: Int
     let origin: String
@@ -574,66 +633,82 @@ struct InsightContent: View {
     static let width: CGFloat = 300
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            structure
-            ForEach(LinkAdvice.Group.allCases, id: \.self) { group in
-                let items = insight.advice.filter { $0.group == group }
-                if !items.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(group.title).font(.headline)
-                        ForEach(items) { advice($0) }
-                    }
-                }
+        VStack(alignment: .leading, spacing: 16) {
+            switch tab {
+            case .advice: advice
+            case .structure: structure
             }
-            if insight.advice.isEmpty { Text("Заметных проблем в перелинковке нет.").font(.callout).foregroundStyle(.secondary) }
-            Text("Тип структуры и пороги подсказок – рабочие ориентиры, а не правила поисковиков.")
-                .font(.caption).foregroundStyle(.secondary)
+            Text("Тип и пороги – рабочие ориентиры, а не правила поисковиков.").font(.caption).foregroundStyle(.secondary)
         }
         .fixedSize(horizontal: false, vertical: true)
         .padding(12)
         .frame(width: Self.width, alignment: .topLeading)
     }
 
+    @ViewBuilder private var advice: some View {
+        ForEach(LinkAdvice.Group.allCases, id: \.self) { group in
+            let items = insight.advice.filter { $0.group == group }
+            if !items.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(group.title).font(.caption).foregroundStyle(.secondary).accessibilityAddTraits(.isHeader)
+                    ForEach(items) { item($0) }
+                }
+            }
+        }
+        if insight.advice.isEmpty { Text("Проблем не найдено.").font(.callout) }
+        if !sitemapLoaded { Text("Сироты: нет данных, sitemap не загружен.").font(.caption).foregroundStyle(.secondary) }
+    }
+
     private var structure: some View {
         let s = insight.structure
-        return VStack(alignment: .leading, spacing: 4) {
-            Text("Структура сайта").font(.caption).foregroundStyle(.secondary)
+        return VStack(alignment: .leading, spacing: 8) {
             Text(s.title).font(.headline)
-            Text(s.kind?.explanation ?? s.reason).font(.callout)
-            ForEach(s.facts, id: \.self) { Text($0).font(.caption).foregroundStyle(.secondary) }
-            if !s.key.isEmpty { pages("key", s.keyTitle, s.key, total: s.key.count) }
-            if s.oddCount > 0 { pages("odd", "\(s.oddTitle): \(s.oddCount)", s.odd, total: s.oddCount) }
+            Text(s.kind?.explanation ?? s.reason).font(.callout).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 4) { ForEach(s.facts, id: \.self) { Text($0).font(.callout) } }
+            if !s.key.isEmpty { pages("key", s.key, total: s.key.count) { Text(s.keyTitle).font(.callout) } }
+            if s.oddCount > 0 { pages("odd", s.odd, total: s.oddCount) { Text("\(s.oddTitle): \(s.oddCount)").font(.callout) } }
         }
     }
 
-    private func advice(_ a: LinkAdvice) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(a.title).font(.callout).fontWeight(.medium)
-            Text(a.fix).font(.caption).foregroundStyle(.secondary)
-            pages(a.id, "Страницы: \(a.total)", a.pages, total: a.total)
+    private func item(_ a: LinkAdvice) -> some View {
+        pages(a.id, a.pages, total: a.total) {
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(a.title).fontWeight(.medium)
+                    Image(systemName: "info.circle").imageScale(.small).foregroundStyle(.secondary).help(a.detail).accessibilityHidden(true)
+                    Spacer(minLength: 4)
+                    Text(a.value).monospacedDigit().fixedSize()
+                }
+                .font(.callout)
+                Text(a.fix).font(.caption).foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityValue(a.detail)
         }
     }
 
-    @ViewBuilder private func pages(_ id: String, _ title: String, _ list: [PageNote], total: Int) -> some View {
-        let isOpen = expanded.contains(id)
-        Button {
-            if isOpen { expanded.remove(id) } else { expanded.insert(id) }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: isOpen ? "chevron.down" : "chevron.right").imageScale(.small)
-                Text(title)
+    /// Строка, которая раскрывает список страниц.
+    @ViewBuilder private func pages(_ id: String, _ list: [PageNote], total: Int, @ViewBuilder label: () -> some View) -> some View {
+        let isOpen = expanded.contains(id), label = label()
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                if isOpen { expanded.remove(id) } else { expanded.insert(id) }
+            } label: {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Image(systemName: isOpen ? "chevron.down" : "chevron.right").font(.caption).foregroundStyle(.secondary).frame(width: 12)
+                    label.multilineTextAlignment(.leading)
+                }
+                .contentShape(Rectangle())
             }
-            .font(.caption)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityHint(isOpen ? "Скрыть список страниц" : "Показать список страниц")
-        if isOpen {
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(list) { p in row(p) }
-                if total > list.count { Text("и ещё \(total - list.count)").font(.caption).foregroundStyle(.secondary) }
+            .buttonStyle(.plain)
+            .accessibilityHint(isOpen ? "Скрыть список страниц" : "Показать список страниц")
+            if isOpen {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(list) { p in row(p) }
+                    if total > list.count { Text(verbatim: "и ещё \(total - list.count)").font(.caption).foregroundStyle(.secondary) }
+                }
+                .padding(.leading, 16)
             }
-            .padding(.leading, 12)
         }
     }
 
@@ -644,7 +719,7 @@ struct InsightContent: View {
                     Text(URLNormalizer.pathDisplay(p.url, origin: origin)).lineLimit(1).truncationMode(.middle)
                         .foregroundStyle(p.pageId == selection ? Color.accentColor : .primary)
                     Spacer(minLength: 0)
-                    if let w = p.weight { Text(weightScale.format(w, pages: graphPages)).monospacedDigit().foregroundStyle(.secondary).fixedSize() }
+                    if let w = p.weight { Text(weightScale.text(w, pages: graphPages)).monospacedDigit().foregroundStyle(.secondary).fixedSize() }
                 }
                 Text(p.note).foregroundStyle(.secondary).multilineTextAlignment(.leading)
             }
@@ -757,12 +832,14 @@ struct GraphDrawing: View, Equatable {
     }
 
     /// Чисел в узлах за кадр: при увеличении они нужны у видимых, а не у всей тысячи.
-    static let maxWeights = 150
+    static let maxWeights = 400
     static let minFont: CGFloat = 7
 
-    /// При увеличении узлы растут медленнее расстояний: расходятся, и вес помещается в более мелкие.
+    /// При увеличении узлы растут медленнее расстояний: расходятся, и вес помещается в более мелкие. При уменьшении –
+    /// вместе с расстояниями, иначе они налезли бы друг на друга.
     static func radius(_ n: GraphSnapshot.Node, scale: CGFloat) -> CGFloat {
-        n.radius * min(3, max(0.6, (scale / GraphLayout.referenceScale).squareRoot()))
+        let k = scale / GraphLayout.referenceScale
+        return max(1.5, n.radius * min(3, k < 1 ? k : k.squareRoot()))
     }
 
     static func point(_ n: GraphSnapshot.Node, center: CGPoint, scale: CGFloat) -> CGPoint {
@@ -781,6 +858,7 @@ struct GraphDrawing: View, Equatable {
                 let r = radii[i] + extra
                 return CGRect(x: points[i].x - r, y: points[i].y - r, width: 2 * r, height: 2 * r)
             }
+            drawClusters(&ctx)
             if let r = raster, r.key.layout == snapshot.layoutId {
                 let side = r.extent * scale
                 ctx.draw(Image(decorative: r.image, scale: 1), in: CGRect(x: center.x - side / 2, y: center.y - side / 2, width: side, height: side))
@@ -812,7 +890,8 @@ struct GraphDrawing: View, Equatable {
                 ctx.stroke(Path(ellipseIn: circle(i, 3)), with: .color(GraphPicture.color(n.section).opacity(dimmed(n) ? 0.15 : 0.85)), lineWidth: 1.5)
             }
             if let sel = selection, let i = nodes.firstIndex(where: { $0.pageId == sel }) {
-                ctx.stroke(Path(ellipseIn: circle(i, 3)), with: .color(.primary), lineWidth: 2)
+                // У свёрнутого раздела своё кольцо – выделение снаружи него.
+                ctx.stroke(Path(ellipseIn: circle(i, nodes[i].isGroup ? 6 : 3)), with: .color(.primary), lineWidth: 2)
             }
             let visible = nodes.indices.filter { !dimmed(nodes[$0]) && circle($0).intersects(CGRect(origin: .zero, size: size)) }
             drawWeights(visible, &ctx, nodes, points, radii)
@@ -820,10 +899,24 @@ struct GraphDrawing: View, Equatable {
         }
     }
 
+    private func circle(_ c: GraphSnapshot.Cluster) -> CGRect {
+        let r = c.radius * scale
+        return CGRect(x: center.x + c.x * scale - r, y: center.y + c.y * scale - r, width: 2 * r, height: 2 * r)
+    }
+
+    /// Острова: раздел – подложка его цвета, подраздел – тонкий круг внутри.
+    private func drawClusters(_ ctx: inout GraphicsContext) {
+        for c in snapshot.clusters {
+            let path = Path(ellipseIn: circle(c)), color = GraphPicture.color(c.section), k = focusSection.map { $0 != c.section } ?? false ? 0.3 : 1
+            if !c.isSub { ctx.fill(path, with: .color(color.opacity(0.1 * k))) }
+            ctx.stroke(path, with: .color(color.opacity((c.isSub ? 0.45 : 0.7) * k)), lineWidth: c.isSub ? 0.75 : 1)
+        }
+    }
+
     /// Ссылки одной страницы: цвет – направление, стрелка – у соседа: к нему – исходящая, от него – входящая.
     /// У взаимной обе стрелки.
     private func drawLinks(of i: Int, _ ctx: inout GraphicsContext, _ points: [CGPoint], _ radii: [CGFloat]) {
-        var lines = [Path(), Path(), Path()], arrows = lines
+        var lines = [Path(), Path(), Path()], arrows = lines, count = 0.0
         let size: CGFloat = 5
         for e in snapshot.edges where Int(e.a) == i || Int(e.b) == i {
             let j = Int(e.a) == i ? Int(e.b) : Int(e.a)
@@ -833,6 +926,9 @@ struct GraphDrawing: View, Equatable {
             let from = points[i], to = points[j], len = hypot(to.x - from.x, to.y - from.y)
             lines[kind].move(to: from)
             lines[kind].addLine(to: to)
+            count += 1
+            // У мелкого узла стрелка закрыла бы его самого: направление видно по цвету.
+            guard radii[j] >= 3 else { continue }
             guard len > radii[i] + radii[j] + 3 * size else { continue }
             let u = CGPoint(x: (to.x - from.x) / len, y: (to.y - from.y) / len)
             func at(_ d: CGFloat, _ side: CGFloat) -> CGPoint { CGPoint(x: to.x - u.x * d - u.y * side, y: to.y - u.y * d + u.x * side) }
@@ -848,7 +944,8 @@ struct GraphDrawing: View, Equatable {
             }
         }
         for (k, color) in [LinkColor.incoming, LinkColor.outgoing, LinkColor.mutual].enumerated() {
-            ctx.stroke(lines[k], with: .color(color.opacity(0.55)), lineWidth: 1)
+            // Ссылок сотни – каждая бледнее: иначе они сливаются в пятно и закрывают острова.
+            ctx.stroke(lines[k], with: .color(color.opacity(min(0.55, max(0.12, 50 / count)))), lineWidth: 1)
             ctx.fill(arrows[k], with: .color(color))
         }
     }
@@ -856,12 +953,16 @@ struct GraphDrawing: View, Equatable {
     /// Вес внутри узла (P-706-4) – где число помещается; у остальных он в подсказке под мышью. Чёрный на всех цветах
     /// разделов контрастнее белого.
     private func drawWeights(_ visible: [Int], _ ctx: inout GraphicsContext, _ nodes: [GraphSnapshot.Node], _ points: [CGPoint], _ radii: [CGFloat]) {
-        var drawn = 0
+        // Одинаковых чисел много (всё меню весит одинаково): текст готовится один раз на число и размер.
+        var drawn = 0, ready: [String: GraphicsContext.ResolvedText] = [:]
         for i in visible where drawn < Self.maxWeights {
             let text = weightScale.short(nodes[i].weight, pages: snapshot.total)
             let font = min(12, 2 * radii[i] * 0.86 / (0.6 * CGFloat(text.count)))
             if font < Self.minFont { continue }
-            ctx.draw(Text(text).font(.system(size: font.rounded(.down), weight: .semibold)).foregroundStyle(.black), at: points[i])
+            let size = font.rounded(.down), key = "\(text) \(size)"
+            let label = ready[key] ?? ctx.resolve(Text(text).font(.system(size: size, weight: .semibold)).foregroundStyle(.black))
+            ready[key] = label
+            ctx.draw(label, at: points[i])
             drawn += 1
         }
     }
@@ -869,13 +970,31 @@ struct GraphDrawing: View, Equatable {
     /// Подписи свёрнутых разделов и самых весомых из видимых страниц, если не налезают на уже подписанные
     /// и на крупные узлы: там числа. Без подписи адрес виден под мышью.
     private func drawLabels(_ visible: [Int], _ ctx: inout GraphicsContext, _ nodes: [GraphSnapshot.Node], _ points: [CGPoint], _ radii: [CGFloat]) {
-        var placed: [CGPoint] = []
+        var placed: [CGPoint] = [], captioned: Set<String> = []
+        // Острова подписаны над кругом; подраздел – только если подпись не шире его самого.
+        for c in snapshot.clusters where focusSection.map({ $0 == c.section }) ?? true {
+            // У подраздела – без раздела: «/catalog/losony/» внутри /catalog/ – это «losony».
+            let r = circle(c), name = c.isSub ? String(c.name.split(separator: "/").last ?? "") : c.name, text = "\(name) · \(c.pages)"
+            guard !c.isSub || r.width > CGFloat(text.count) * 5 else { continue }
+            let at = CGPoint(x: r.midX, y: r.minY - 1)
+            guard !placed.contains(where: { abs($0.x - at.x) < 80 && abs($0.y - at.y) < 13 }) else { continue }
+            placed.append(at)
+            captioned.insert(c.name)
+            let label = ctx.resolve(Text(text).font(c.isSub ? .caption2 : .caption).fontWeight(c.isSub ? .regular : .semibold).foregroundStyle(.primary))
+            let size = label.measure(in: CGSize(width: 400, height: 40))
+            let box = CGRect(x: at.x - size.width / 2 - 4, y: at.y - size.height / 2, width: size.width + 8, height: size.height)
+            ctx.fill(Path(roundedRect: box, cornerRadius: 4), with: .color(Color(nsColor: .textBackgroundColor).opacity(0.85)))
+            ctx.draw(label, at: at)
+        }
+        let captions = placed.count
         let large = visible.filter { radii[$0] >= Self.minFont }
-        for i in visible.filter({ nodes[$0].isGroup }) + visible.filter({ !nodes[$0].isGroup }).prefix(20) where placed.count < 12 {
+        for i in visible.filter({ nodes[$0].isGroup }) + visible.filter({ !nodes[$0].isGroup }).prefix(20) where placed.count < captions + 12 {
             let n = nodes[i]
             let at = CGPoint(x: points[i].x, y: points[i].y + radii[i] + (n.isGroup ? 11 : 7))
             guard !placed.contains(where: { abs($0.x - at.x) < 90 && abs($0.y - at.y) < 14 }) else { continue }
             let text = n.isGroup ? "\(n.url) · \(n.members) стр." : URLNormalizer.pathDisplay(n.url, origin: origin)
+            // Главная страница острова: его подпись уже рядом.
+            if !n.isGroup, captioned.contains(text) { continue }
             let half = min(90, CGFloat(text.count) * 3)
             if !n.isGroup, large.contains(where: { $0 != i && abs(points[$0].x - at.x) < radii[$0] + half && abs(points[$0].y - at.y) < radii[$0] + 5 }) { continue }
             placed.append(at)
@@ -886,7 +1005,7 @@ struct GraphDrawing: View, Equatable {
 
 // MARK: - Замеры
 
-/// Кадры в секунду в настоящем окне (меню «Вид»): условие P-18 и P-706 – не меньше 30, цель – 60. Считает, как часто
+/// Кадры в секунду в настоящем окне (`defaults write <bundle id> graphFrameMeter -bool true`): условие P-18 и P-706 – не меньше 30, цель – 60. Считает, как часто
 /// главный поток успевает ответить экрану; пока граф двигают, долгий кадр виден как «худший».
 @MainActor @Observable
 final class FrameMeter: NSObject {
@@ -936,7 +1055,7 @@ private struct FrameRateLabel: View {
 enum GraphRender {
     static func run(_ args: [String]) -> Int32 {
         guard args.count >= 2 else {
-            FileHandle.standardError.write(Data("SEOpars --render-graph <обход.seocrawl> <картинка.png> [страниц] [разделы] [тёмная]\n".utf8))
+            FileHandle.standardError.write(Data("SEOpars --render-graph <обход.seocrawl> <картинка.png> [страниц] [разделы] [структура] [тёмная] [узкий]\n".utf8))
             return 1
         }
         do {
@@ -954,13 +1073,14 @@ enum GraphRender {
             let s = base.arranged(collapsed: collapsed, moved: [:])
             let origin = data.startId.flatMap { CrawlScope.origin(of: data.url($0)) }.map(URLNormalizer.display) ?? ""
             let selected = s.nodes.first?.pageId
-            // Холст в снимке – около 1200×710 (под ним легенда и сироты): картинка связей под этот масштаб.
-            let key = EdgeRaster.Key(snapshot: s, scale: EdgeRaster.quantize(710 / 2 * 0.9), dark: dark)
+            // «узкий» – граф в окне наименьшей ширины (1100) с боковой панелью. Под холстом – строка разделов, около 25 точек.
+            let width: CGFloat = args.contains("узкий") ? 540 : 1200
+            let key = EdgeRaster.Key(snapshot: s, scale: EdgeRaster.quantize(GraphPicture.fit(CGSize(width: width, height: 775), s)), dark: dark)
             let view = HStack(alignment: .top, spacing: 0) {
-                GraphPicture(snapshot: s, origin: origin, sitemapLoaded: !data.sitemapIds.isEmpty, weightScale: .average, collapsed: collapsed,
+                GraphPicture(snapshot: s, origin: origin, weightScale: .average, collapsed: collapsed,
                              selection: .constant(selected), initialRaster: EdgeRaster.render(s, key: key, pixelsPerPoint: 2))
-                    .frame(width: 1200, height: 800)
-                InsightContent(insight: insight, weightScale: .average, graphPages: s.total, origin: origin, selection: .constant(selected))
+                    .frame(width: width, height: 800)
+                InsightContent(tab: args.contains("структура") ? .structure : .advice, insight: insight, sitemapLoaded: !data.sitemapIds.isEmpty, weightScale: .average, graphPages: s.total, origin: origin, selection: .constant(selected))
                     .frame(height: 800, alignment: .top)
                     .clipped()
             }
@@ -973,7 +1093,7 @@ enum GraphRender {
             guard let cg = image,
                   let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else { return 1 }
             try png.write(to: URL(fileURLWithPath: args[1]))
-            print("Граф: \(s.nodes.count) из \(s.total) страниц, \(s.edges.count) связей, сирот \(s.orphans.count) → \(args[1])")
+            print("Граф: \(s.nodes.count) из \(s.total) страниц, \(s.edges.count) связей → \(args[1])")
             printInsight(insight)
             frameTiming(s, origin: origin, selected: selected)
             return 0
@@ -985,13 +1105,13 @@ enum GraphRender {
 
     static func printInsight(_ i: LinkInsight) {
         let s = i.structure
-        print("Структура: \(s.title). \(s.kind == nil ? s.reason : "")")
+        print("\(s.title). \(s.kind == nil ? s.reason : "")")
         print("  оценки: " + SiteStructure.Kind.allCases.map { "\($0.title) \(String(format: "%.2f", s.scores[$0] ?? 0))" }.joined(separator: ", "))
         for f in s.facts { print("  \(f)") }
         if !s.key.isEmpty { print("  \(s.keyTitle): \(s.key.prefix(5).map { "\($0.url) (\($0.note))" }.joined(separator: ", "))") }
         if s.oddCount > 0 { print("  \(s.oddTitle): \(s.oddCount)") }
         print("Подсказок: \(i.advice.count)")
-        for a in i.advice { print("  [\(a.group.title)] \(a.title) – \(a.pages.first.map { "\($0.url): \($0.note)" } ?? "")") }
+        for a in i.advice { print("  [\(a.group.title)] \(a.title): \(a.value) – \(a.pages.first.map { "\($0.url): \($0.note)" } ?? "")") }
     }
 
     /// Время кадра холста 1200×800 в Retina: 20 кадров со сдвигом и масштабом, как при перетаскивании и жесте.
