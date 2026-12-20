@@ -156,7 +156,7 @@ public struct StoredCrawl: Sendable {
 /// файл останется согласованным — незаписанные страницы всё ещё будут в очереди.
 struct StoreWrite {
     var newURLs: [URLEntry] = []
-    var pages: [(PageRecord, Data?)] = []
+    var pages: [PageRecord] = []
     var links: [LinkRecord] = []
     var queueAdd: [QueueItem] = []
     var queueRemove: [Int32] = []
@@ -183,6 +183,8 @@ public final class CrawlStore: @unchecked Sendable {
         self.fileURL = fileURL
         db = try SQLiteDB(path: fileURL.path, readOnly: readOnly)
         if !readOnly {
+            // pages.html с P-425 не заполняется: HTML лежит только в файлах старых версий. Колонка остаётся,
+            // чтобы 0.8.0 и старше открывали и продолжали новые обходы.
             try db.exec("""
             PRAGMA journal_mode=WAL;
             PRAGMA synchronous=NORMAL;
@@ -239,8 +241,8 @@ public final class CrawlStore: @unchecked Sendable {
                 for u in w.newURLs { try st.bind(u.id, u.url).run() }
             }
             if !w.pages.isEmpty {
-                let st = try db.prepare("INSERT OR REPLACE INTO pages(id, record, html) VALUES(?, ?, ?)")
-                for (p, html) in w.pages { try st.bind(p.id, try encoder.encode(p), html).run() }
+                let st = try db.prepare("INSERT OR REPLACE INTO pages(id, record) VALUES(?, ?)")
+                for p in w.pages { try st.bind(p.id, try encoder.encode(p)).run() }
             }
             if !w.links.isEmpty {
                 let st = try db.prepare("INSERT INTO links(source, target, anchor, rel, kind, zone, external) VALUES(?, ?, ?, ?, ?, ?, ?)")
@@ -333,17 +335,13 @@ public final class CrawlStore: @unchecked Sendable {
                            urls: urls, pages: pages, links: links, queue: queue, sitemapIds: sitemapIds, sitemapFiles: sitemapFiles)
     }
 
-    /// Исходный код страницы для инспектора.
+    /// Исходный код, сохранённый во время обхода: есть только в файлах версий до P-425.
     public func html(for id: Int32) -> String? {
         guard let st = try? db.prepare("SELECT html FROM pages WHERE id = ?") else { return nil }
         st.bind(id)
         guard st.step(), let blob = st.data(0) else { return nil }
         guard let raw = try? (blob as NSData).decompressed(using: .lzfse) as Data else { return nil }
         return String(decoding: raw, as: UTF8.self)
-    }
-
-    static func compressHTML(_ text: String) -> Data? {
-        try? (Data(text.utf8) as NSData).compressed(using: .lzfse) as Data
     }
 
     /// Краткие сведения для списка обходов.

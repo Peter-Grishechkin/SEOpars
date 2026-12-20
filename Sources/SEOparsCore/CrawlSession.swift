@@ -182,7 +182,14 @@ public final class CrawlSession {
 
     public func page(_ id: Int32) -> PageRecord? { data.page(id) }
     public func url(_ id: Int32) -> String { data.url(id) }
+    /// HTML, сохранённый в файле обхода старой версии; в новых обходах его нет (P-425).
     public func html(for id: Int32) -> String? { readStore?.html(for: id) }
+
+    /// Загружает исходный код страницы с сайта сейчас, с настройками этого обхода. В файл ничего не пишет.
+    public func loadSource(for id: Int32) async -> SourceLoad {
+        guard let crawler else { return .failed("Обход не открыт") }
+        return await crawler.loadSource(url(id))
+    }
 
     public func linkRows(_ indices: [Int]) -> [LinkRow] {
         let display = displayURLs()

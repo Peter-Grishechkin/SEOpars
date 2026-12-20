@@ -323,6 +323,8 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
     /// Сколько первых запросов к пути получают 429 с «Retry-After: 0» (P-4); `hits` считает запросы к таким путям.
     nonisolated(unsafe) static var rateLimited: [String: Int] = [:]
     nonisolated(unsafe) static var hits: [String: Int] = [:]
+    /// User-Agent последнего запроса к пути.
+    nonisolated(unsafe) static var userAgents: [String: String] = [:]
     static let lock = NSLock()
 
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "stub.test" }
@@ -332,8 +334,9 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         let path = request.url?.path(percentEncoded: false) ?? "/"
         var (code, headers, body) = Self.routes[path] ?? (404, ["Content-Type": "text/html"], "<h1>404</h1>")
         let raw = Self.binary[path]
-        if raw != nil { (code, headers) = (200, ["Content-Type": "application/gzip"]) }
+        if raw != nil { (code, headers) = (200, Self.routes[path]?.1 ?? ["Content-Type": "application/gzip"]) }
         Self.lock.lock()
+        Self.userAgents[path] = request.value(forHTTPHeaderField: "User-Agent")
         if let limit = Self.rateLimited[path] {
             Self.hits[path, default: 0] += 1
             if Self.hits[path]! <= limit { (code, headers, body) = (429, ["Content-Type": "text/html", "Retry-After": "0"], "<h1>429</h1>") }
@@ -397,7 +400,66 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         #expect(reopened.data.pages.count == 33)
         #expect(reopened.data.links.count == session.data.links.count)
         #expect(reopened.rows.count == 33)
-        #expect(reopened.html(for: session.data.startId ?? 0)?.contains("Главная") == true)
+        // P-425: HTML в файле не хранится, исходный код загружается с сайта по кнопке и в файл не попадает.
+        let home = try #require(session.data.startId)
+        guard case .loaded(let text, _, nil) = await reopened.loadSource(for: home) else {
+            Issue.record("исходный код не загрузился")
+            return
+        }
+        #expect(text.contains("<h1>Главная</h1>"))
+        #expect(session.html(for: home) == nil && reopened.html(for: home) == nil)
+        #expect(try Self.savedHTMLCount(file) == 0)
+    }
+
+    /// Сколько страниц в файле обхода лежит с HTML.
+    static func savedHTMLCount(_ file: URL) throws -> Int {
+        let st = try CrawlStore.open(at: file).db.prepare("SELECT COUNT(*) FROM pages WHERE html IS NOT NULL")
+        return st.step() ? st.int(0) : -1
+    }
+
+    /// Дописывает HTML странице так, как его хранили версии до P-425 (UTF-8, сжат LZFSE).
+    static func saveOldHTML(_ text: String, page id: Int32, in file: URL) throws {
+        let blob = try (Data(text.utf8) as NSData).compressed(using: .lzfse) as Data
+        try CrawlStore.open(at: file).db.prepare("UPDATE pages SET html = ? WHERE id = ?").bind(blob, id).run()
+    }
+
+    /// P-425: кнопка «Загрузить исходный код» – запрос как у обходчика: его User-Agent, кодировка, предел размера,
+    /// без перехода по редиректу; всё остальное – понятная ошибка.
+    @Test func sourceLoadedOnDemand() async throws {
+        Self.site()
+        StubProtocol.routes["/cp1251"] = (200, ["Content-Type": "text/html; charset=windows-1251"], "")
+        StubProtocol.binary = ["/cp1251": try #require("<h1>Чай</h1>".data(using: .windowsCP1251))]
+        StubProtocol.routes["/pdf"] = (200, ["Content-Type": "application/pdf"], "%PDF")
+        StubProtocol.routes["/empty"] = (200, ["Content-Type": "text/html"], "")
+        defer { StubProtocol.binary = [:] }
+        var cfg = CrawlConfig()
+        cfg.startURL = "http://stub.test/"
+        cfg.userAgentPreset = .custom
+        cfg.customUserAgent = "TestAgent/1"
+        let crawler = Crawler(config: cfg, store: nil, protocolClasses: [StubProtocol.self])
+
+        let before = Date()
+        guard case .loaded(let text, let date, let truncatedAt) = await crawler.loadSource("http://stub.test/cp1251") else {
+            Issue.record("исходный код не загрузился")
+            return
+        }
+        #expect(text == "<h1>Чай</h1>" && truncatedAt == nil)
+        #expect(date >= before && date <= Date())
+        #expect(StubProtocol.userAgents["/cp1251"] == "TestAgent/1")
+
+        #expect(await crawler.loadSource("http://stub.test/moved") == .failed("Сейчас страница отвечает редиректом 301 на http://stub.test/p1"))
+        #expect(await crawler.loadSource("http://stub.test/missing") == .failed("Сейчас страница отвечает кодом 404"))
+        #expect(await crawler.loadSource("http://stub.test/pdf") == .failed("Это не HTML-страница: Content-Type – application/pdf"))
+        #expect(await crawler.loadSource("http://stub.test/empty") == .failed("Ответ пришёл без содержимого"))
+        // Порт 1 никто не слушает.
+        #expect(await crawler.loadSource("http://127.0.0.1:1/") == .failed("Нет соединения с сервером"))
+
+        cfg.maxBodyBytes = 12
+        let small = Crawler(config: cfg, store: nil, protocolClasses: [StubProtocol.self])
+        guard case .loaded("<html><head>", _, 12) = await small.loadSource("http://stub.test/") else {
+            Issue.record("ответ не обрезан по пределу обходчика")
+            return
+        }
     }
 
     /// P-2: лимита страниц нет. Обход, который остановился с непустой очередью (так кончался обход на лимите
@@ -426,6 +488,9 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         let store = try CrawlStore.open(at: file)
         try store.saveConfig(cfg)
         var w = StoreWrite()
+        // Файл версии до P-425: у главной сохранён HTML.
+        let home = try #require(first.data.startId)
+        try Self.saveOldHTML("<h1>Старый код</h1>", page: home, in: file)
         let targets = Set(first.data.links.map(\.target)).subtracting([first.data.startId ?? 0]).sorted()
         w.queueAdd = targets.enumerated().map { QueueItem(id: $0.element, depth: 1, priority: 0, seq: 100 + $0.offset) }
         try store.write(w)
@@ -433,11 +498,15 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
 
         let session = try CrawlSession.open(file, protocolClasses: [StubProtocol.self])
         #expect(session.state == .finished && session.stats.queued == targets.count && session.canResume)
+        #expect(session.html(for: home) == "<h1>Старый код</h1>")
         session.resume()
         await session.waitUntilIdle()
         #expect(session.state == .finished)
         #expect(session.data.pages.count == 33)
         #expect(session.stats.queued == 0 && !session.canResume)
+        // Сохранённый HTML на месте, у страниц, обойдённых после продолжения, его нет.
+        #expect(session.html(for: home) == "<h1>Старый код</h1>")
+        #expect(try Self.savedHTMLCount(file) == 1)
     }
 
     /// P-4: адрес с 429 переобходится (до трёх раз); прошёл – обычная страница, не прошёл – «не проверен»:
@@ -620,9 +689,12 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         await reopened.waitUntilIdle()
         #expect(reopened.data.pages.count == pages)
         // Соединение инспектора открывается после писателя, когда -wal уже есть: значит, не как immutable
-        // и видит страницы, дописанные после продолжения обхода.
+        // и видит то, что дописано позже. Новые обходы HTML не хранят (P-425), поэтому дописываем его сами.
         #expect(FileManager.default.fileExists(atPath: copy.path + "-wal"))
-        #expect(reopened.html(for: reopened.data.startId ?? 0) != nil)
+        let home = try #require(reopened.data.startId)
+        #expect(reopened.html(for: home) == nil)
+        try Self.saveOldHTML("<h1>Дописано</h1>", page: home, in: copy)
+        #expect(reopened.html(for: home) == "<h1>Дописано</h1>")
     }
 
     @Test @MainActor func loneFileAfterFinish() async throws {

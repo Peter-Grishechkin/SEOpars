@@ -52,7 +52,9 @@ struct InspectorView: View {
                     case .inlinks: LinksPane(session: session, indices: session.analysis.inlinks[id] ?? [], incoming: true, pageId: $pageId)
                     case .outlinks: LinksPane(session: session, indices: session.analysis.outlinks[id] ?? [], incoming: false, pageId: $pageId)
                     case .http: HTTPPane(page: page)
-                    case .source: SourcePane(session: session, pageId: id)
+                    case .source:
+                        // Своё состояние на каждую страницу: загрузка прежней отменяется, а её поздний ответ не покажется.
+                        SourcePane(session: session, page: page).id(id)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -360,21 +362,80 @@ struct HTTPPane: View {
 
 struct SourcePane: View {
     let session: CrawlSession
-    let pageId: Int32
-    @State private var text: String?
+    let page: PageRecord
+
+    private enum Content {
+        case checking, missing, loading
+        case saved(String)
+        case result(SourceLoad)
+    }
+
+    @State private var content = Content.checking
+    @State private var attempt = 0
 
     var body: some View {
         Group {
-            if let text {
-                SourceTextView(text: text)
-            } else {
+            switch content {
+            case .checking:
                 ProgressView()
+            case .saved(let text):
+                SourceTextView(text: text)
+            case .missing where page.state == .blockedByRobots:
+                Text("Страница закрыта в robots.txt, обходчик её не загружал").foregroundStyle(.secondary)
+            case .missing:
+                prompt("Исходный код в файле обхода не хранится. Его можно загрузить с сайта: он может отличаться от того, что получил обходчик.",
+                       button: "Загрузить исходный код")
+            case .loading:
+                ProgressView("Загрузка исходного кода…")
+            case .result(.failed(let message)):
+                prompt("Не удалось загрузить исходный код. \(message)", button: "Повторить")
+            case .result(.loaded(let text, let date, let truncatedAt)):
+                VStack(spacing: 0) {
+                    Text(note(date, truncatedAt))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 8)
+                    Divider()
+                    SourceTextView(text: text)
+                }
             }
         }
-        .task(id: pageId) {
-            text = nil
-            text = session.html(for: pageId) ?? "Исходный код сохраняется только для HTML-страниц с кодом 2xx."
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: attempt) {
+            switch content {
+            case .checking:
+                content = session.html(for: page.id).map(Content.saved) ?? .missing
+            case .loading:
+                let result = await session.loadSource(for: page.id)
+                if !Task.isCancelled { content = .result(result) }
+            default:
+                break
+            }
         }
+    }
+
+    func prompt(_ text: String, button: String) -> some View {
+        VStack(spacing: 12) {
+            Text(text)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .textSelection(.enabled)
+                .frame(maxWidth: 480)
+            Button(button) {
+                content = .loading
+                attempt += 1
+            }
+        }
+        .padding(12)
+    }
+
+    func note(_ date: Date, _ truncatedAt: Int?) -> String {
+        var s = "Загружено сейчас, \(date.formatted(date: .numeric, time: .standard)), а не во время обхода."
+        if let truncatedAt { s += " Показаны первые \(truncatedAt / 1_048_576) МБ: больше обходчик не читает." }
+        return s
     }
 }
 

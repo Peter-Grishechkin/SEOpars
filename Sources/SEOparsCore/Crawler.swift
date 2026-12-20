@@ -83,6 +83,13 @@ public struct CrawlScope: Sendable {
     }
 }
 
+/// Исходный код страницы, загруженный по кнопке в инспекторе, или текст ошибки.
+public enum SourceLoad: Sendable, Equatable {
+    /// `truncatedAt` – предел в байтах, на котором ответ обрезан; nil – код полный.
+    case loaded(text: String, at: Date, truncatedAt: Int?)
+    case failed(String)
+}
+
 /// Обходчик сайта. Владеет очередью и пишет в файл обхода; интерфейсу отдаёт пачки через `events`.
 public actor Crawler {
     public nonisolated let config: CrawlConfig
@@ -484,27 +491,51 @@ public actor Crawler {
         guard let url = URL(string: job.url) else {
             var rec = PageRecord(id: job.item.id, url: job.url, state: .failed)
             rec.error = "Некорректный URL"
-            await complete(job, rec, [], nil)
+            await complete(job, rec, [])
             return
         }
         if config.respectRobots, let origin = CrawlScope.origin(of: job.url) {
             let robots = await robots(for: origin)
             if !robots.isAllowed(RobotsTxt.pathAndQuery(of: job.url), token: token) {
-                await complete(job, PageRecord(id: job.item.id, url: job.url, state: .blockedByRobots), [], nil)
+                await complete(job, PageRecord(id: job.item.id, url: job.url, state: .blockedByRobots), [])
                 return
             }
         }
         let wait = await reserveSlot()
         if wait > .zero { try? await Task.sleep(for: wait) }
 
-        // text/plain тоже скачивается: в нём бывает HTML с неверным Content-Type (№ 103).
-        let res = await fetcher.fetch(url, userAgent: config.userAgent, maxBytes: config.maxBodyBytes) { ct in
-            let c = ct.lowercased()
-            return c.isEmpty || c.contains("html") || c.hasPrefix("text/plain")
-        }
+        let res = await fetchPage(url)
         if await retryRateLimited(job, res) { return }
-        let (record, links, html) = Self.buildRecord(job: job, url: url, res: res, zoneRules: config.zoneRules)
-        await complete(job, record, links, html)
+        let (record, links) = Self.buildRecord(job: job, url: url, res: res, zoneRules: config.zoneRules)
+        await complete(job, record, links)
+    }
+
+    /// Один запрос страницы – общий для обхода и для загрузки исходного кода в инспекторе.
+    private nonisolated func fetchPage(_ url: URL) async -> FetchResult {
+        await fetcher.fetch(url, userAgent: config.userAgent, maxBytes: config.maxBodyBytes, wantBody: Self.wantsBody)
+    }
+
+    /// text/plain тоже скачивается: в нём бывает HTML с неверным Content-Type (№ 103).
+    static func wantsBody(_ contentType: String) -> Bool {
+        let c = contentType.lowercased()
+        return c.isEmpty || c.contains("html") || c.hasPrefix("text/plain")
+    }
+
+    /// Исходный код для инспектора: HTML в файле обхода не хранится (P-425), страница загружается заново тем же запросом,
+    /// что и при обходе (User-Agent, предел размера, без перехода по редиректу), и никуда не сохраняется.
+    nonisolated func loadSource(_ address: String) async -> SourceLoad {
+        guard let url = URL(string: address) else { return .failed("Некорректный URL") }
+        let res = await fetchPage(url)
+        if let error = res.error { return .failed(error) }
+        if (300..<400).contains(res.statusCode), let loc = res.location {
+            let target = URL(string: loc, relativeTo: url)?.absoluteString ?? loc
+            return .failed("Сейчас страница отвечает редиректом \(res.statusCode) на \(URLNormalizer.display(target))")
+        }
+        guard (200..<300).contains(res.statusCode) else { return .failed("Сейчас страница отвечает кодом \(res.statusCode)") }
+        guard Self.wantsBody(res.contentType) else { return .failed("Это не HTML-страница: Content-Type – \(res.contentType)") }
+        guard !res.body.isEmpty else { return .failed("Ответ пришёл без содержимого") }
+        let text = HTMLTextDecoder.decode(res.body, contentType: res.contentType).text
+        return .loaded(text: text, at: Date(), truncatedAt: res.truncated ? config.maxBodyBytes : nil)
     }
 
     /// Учитывает ответ в доле 429 и, если это 429, придерживает все потоки и возвращает адрес в конец очереди.
@@ -556,7 +587,7 @@ public actor Crawler {
     }
 
     /// Превращает ответ сервера в запись страницы и список ссылок. Без состояния — тестируется отдельно.
-    static func buildRecord(job: Job, url: URL, res: FetchResult, zoneRules: [ZoneRule] = []) -> (PageRecord, [ResolvedLink], Data?) {
+    static func buildRecord(job: Job, url: URL, res: FetchResult, zoneRules: [ZoneRule] = []) -> (PageRecord, [ResolvedLink]) {
         var rec = PageRecord(id: job.item.id, url: job.url, state: res.error == nil ? .fetched : .failed)
         rec.statusCode = res.statusCode
         rec.error = res.error
@@ -568,7 +599,6 @@ public actor Crawler {
         rec.discoveryDepth = job.item.depth
 
         var links: [ResolvedLink] = []
-        var htmlBlob: Data?
 
         if (300..<400).contains(res.statusCode), let loc = res.location {
             if let target = job.normalizer.normalize(loc, base: url) {
@@ -628,9 +658,8 @@ public actor Crawler {
                     links.append(ResolvedLink(url: n, anchor: h.lang, rel: [], kind: .hreflang, zone: .other))
                 }
             }
-            htmlBlob = CrawlStore.compressHTML(text)
         }
-        return (rec, links, htmlBlob)
+        return (rec, links)
     }
 
     static func sniffHTML(_ data: Data) -> Bool {
@@ -665,7 +694,7 @@ public actor Crawler {
         return nil
     }
 
-    private func complete(_ job: Job, _ record: PageRecord, _ links: [ResolvedLink], _ html: Data?) {
+    private func complete(_ job: Job, _ record: PageRecord, _ links: [ResolvedLink]) {
         let id = job.item.id
         inFlight.remove(id)
         done.insert(id)
@@ -692,7 +721,7 @@ public actor Crawler {
         completions.append(.now)
         pendingBatch.pages.append(rec)
         pendingBatch.links += linkRecords
-        pendingWrite.pages.append((rec, html))
+        pendingWrite.pages.append(rec)
         pendingWrite.links += linkRecords
         pendingWrite.queueRemove.append(id)
     }
