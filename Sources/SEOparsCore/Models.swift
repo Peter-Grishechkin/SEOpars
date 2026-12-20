@@ -569,21 +569,16 @@ public struct SitemapEntry: Sendable, Equatable, Hashable {
     public init(id: Int32, file: String) { self.id = id; self.file = file }
 }
 
-/// Пачка изменений от обходчика к интерфейсу.
+/// Сообщение обходчика интерфейсу после записи в файл: счётчики, состояние, журнал. Самих страниц и ссылок в нём нет,
+/// окно дочитывает их из файла обхода (P-428).
 public struct CrawlBatch: Sendable {
-    public var newURLs: [URLEntry] = []
-    public var pages: [PageRecord] = []
-    public var links: [LinkRecord] = []
-    public var sitemapIds: [Int32] = []
-    public var sitemapFiles: [SitemapEntry] = []
     public var stats = CrawlStats()
     public var state: CrawlState = .idle
     public var messages: [String] = []
-    public var robotsText: String?
-    public var startId: Int32?
+    /// id страниц, записанных с прошлого сообщения. Страницы кончаются не по порядку id, поэтому по самому файлу
+    /// без отдельного счётчика новые не найти, а в файлах v1 его нет.
+    public var writtenPages: [Int32] = []
     public init() {}
 
-    public var isEmpty: Bool {
-        newURLs.isEmpty && pages.isEmpty && links.isEmpty && sitemapIds.isEmpty && sitemapFiles.isEmpty && messages.isEmpty && robotsText == nil
-    }
+    public var isEmpty: Bool { messages.isEmpty && writtenPages.isEmpty }
 }

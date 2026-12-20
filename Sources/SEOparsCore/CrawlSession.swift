@@ -1,8 +1,8 @@
 import Foundation
 import Observation
 
-/// Модель обхода для интерфейса. Принимает пачки от обходчика, держит данные в памяти
-/// и пересчитывает анализ в фоне не чаще раза в `analysisInterval`.
+/// Модель обхода для интерфейса. После каждой записи обходчика дочитывает новое из файла обхода, держит данные
+/// в памяти (до P-432) и пересчитывает анализ в фоне не чаще раза в `analysisInterval`.
 @MainActor
 @Observable
 public final class CrawlSession {
@@ -50,8 +50,9 @@ public final class CrawlSession {
         st.queued = stored.queue.filter { s.data.pageIndex[$0.id] == nil }.count
         s.stats = st
         s.readStore = try? CrawlStore.open(at: url, readOnly: true)
-        s.crawler = Crawler(config: stored.config, store: store, restored: stored, protocolClasses: protocolClasses)
-        s.listen()
+        let crawler = Crawler(config: stored.config, store: store, restored: stored, protocolClasses: protocolClasses)
+        try s.listen(to: crawler, file: url)
+        s.crawler = crawler
         s.scheduleAnalysis()
         return s
     }
@@ -66,7 +67,9 @@ public final class CrawlSession {
     public func start(in directory: URL) throws {
         guard canStart else { return }
         let url = CrawlLibrary.newFileURL(for: config, in: directory)
-        let store = try CrawlStore.create(at: url, config: config)
+        let crawler = Crawler(config: config, store: try CrawlStore.create(at: url, config: config), protocolClasses: protocolClasses)
+        try listen(to: crawler, file: url)
+        self.crawler = crawler
         fileURL = url
         data = CrawlData(config: config)
         analysis = .empty
@@ -74,9 +77,6 @@ public final class CrawlSession {
         redirectRows = []
         messages = []
         readStore = try? CrawlStore.open(at: url, readOnly: true)
-        let crawler = Crawler(config: config, store: store, protocolClasses: protocolClasses)
-        self.crawler = crawler
-        listen()
         // Состояние меняем сразу, чтобы интерфейс не ждал первой пачки от обходчика.
         state = .preparing
         startTask = Task { await crawler.start() }
@@ -124,25 +124,48 @@ public final class CrawlSession {
         }
     }
 
-    private func listen() {
-        eventsTask?.cancel()
-        guard let crawler else { return }
+    /// Переходный шаг до P-432: обходчик сообщает, что записал новое, а страницы и ссылки сессия дочитывает из файла
+    /// в фоне, по порядку. Состояние и счётчики применяются вместе с данными, поэтому «Завершён» не опередит страницы.
+    private func listen(to crawler: Crawler, file: URL) throws {
+        // Своё соединение: `readStore` в это время может читать главный поток.
+        let reader = try CrawlStore.open(at: file, readOnly: true)
+        var lastLink = try reader.lastLinkRow()
+        var unread: [Int32] = []
         let stream = crawler.events
         eventsTask = Task { [weak self] in
             for await batch in stream {
-                self?.apply(batch)
+                unread += batch.writtenPages
+                guard let first = self?.data.urls.count, let withStart = self.map({ $0.data.startId == nil }) else { return }
+                let (ids, after) = (unread, lastLink)
+                do {
+                    let changes = try await Task.detached(priority: .userInitiated) {
+                        try reader.changes(urlsFrom: first, pages: ids, linksAfter: after, withStart: withStart)
+                    }.value
+                    unread = []
+                    lastLink = changes.lastLinkRow
+                    self?.apply(batch, changes)
+                } catch {
+                    // Место чтения не сдвинулось: со следующим сообщением обходчика сессия прочитает то же самое.
+                    self?.apply(batch, StoredChanges())
+                    self?.reportReadError(error)
+                }
             }
         }
     }
 
-    func apply(_ batch: CrawlBatch) {
-        data.apply(batch)
+    private func reportReadError(_ error: Error) {
+        let m = "Не удалось прочитать новые страницы из файла обхода, на экране не все данные: \(error). Если так и останется, откройте обход заново."
+        if messages.last != m { messages.append(m) }
+    }
+
+    private func apply(_ batch: CrawlBatch, _ changes: StoredChanges) {
+        data.apply(changes)
         stats = batch.stats
         if batch.state != state {
             state = batch.state
         }
         if !batch.messages.isEmpty { messages += batch.messages }
-        if !batch.pages.isEmpty || !batch.links.isEmpty || !state.isActive || !batch.sitemapIds.isEmpty || !batch.sitemapFiles.isEmpty {
+        if !changes.pages.isEmpty || !changes.links.isEmpty || !state.isActive || changes.start?.sitemapIds.isEmpty == false {
             scheduleAnalysis()
         }
     }

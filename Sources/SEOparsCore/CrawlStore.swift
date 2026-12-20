@@ -6,6 +6,8 @@ public struct StoreError: Error, CustomStringConvertible {
 }
 
 private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+/// Нулевой указатель SQLite понял бы как NULL, а не как пустую строку.
+private nonisolated(unsafe) let emptyText = UnsafePointer(strdup("")!)
 
 /// Минимальная обёртка над SQLite.
 final class SQLiteDB {
@@ -63,7 +65,7 @@ final class SQLiteDB {
         guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
             throw StoreError(description: "SQLite: \(String(cString: sqlite3_errmsg(handle)))")
         }
-        return Statement(stmt)
+        return Statement(stmt, db: self)
     }
 
     func transaction(_ body: () throws -> Void) throws {
@@ -80,13 +82,17 @@ final class SQLiteDB {
 
 final class Statement {
     let stmt: OpaquePointer
-    init(_ stmt: OpaquePointer) { self.stmt = stmt }
+    /// Соединение не закроется, пока жив запрос.
+    private let db: SQLiteDB
+    init(_ stmt: OpaquePointer, db: SQLiteDB) { self.stmt = stmt; self.db = db }
     deinit { sqlite3_finalize(stmt) }
 
     @discardableResult
-    func bind(_ values: Any?...) -> Statement {
-        sqlite3_reset(stmt)
-        sqlite3_clear_bindings(stmt)
+    func bind(_ values: Any?...) -> Statement { bind(list: values) }
+
+    @discardableResult
+    func bind(list values: [Any?]) -> Statement {
+        reset()
         for (i, v) in values.enumerated() {
             let idx = Int32(i + 1)
             switch v {
@@ -96,30 +102,52 @@ final class Statement {
             case let x as Int64: sqlite3_bind_int64(stmt, idx, x)
             case let x as Bool: sqlite3_bind_int64(stmt, idx, x ? 1 : 0)
             case let x as UInt8: sqlite3_bind_int64(stmt, idx, Int64(x))
-            case let x as String: sqlite3_bind_text(stmt, idx, x, -1, SQLITE_TRANSIENT)
+            case let x as Double: sqlite3_bind_double(stmt, idx, x)
+            case let x as String: set(idx, x)
             case let x as Data:
                 x.withUnsafeBytes { buf in
                     _ = sqlite3_bind_blob(stmt, idx, buf.baseAddress, Int32(buf.count), SQLITE_TRANSIENT)
                 }
-            default: sqlite3_bind_null(stmt, idx)
+            default: preconditionFailure("Тип \(type(of: v)) в SQLite не пишется")
             }
         }
         return self
     }
 
-    func run() throws {
-        let rc = sqlite3_step(stmt)
-        guard rc == SQLITE_DONE || rc == SQLITE_ROW else {
-            throw StoreError(description: "SQLite: \(String(cString: sqlite3_errmsg(sqlite3_db_handle(stmt))))")
+    func reset() {
+        sqlite3_reset(stmt)
+        sqlite3_clear_bindings(stmt)
+    }
+
+    // Привязка без `Any?`: ссылок миллионы, и приведение типов стоило бы столько же, сколько сама вставка.
+    func set(_ idx: Int32, _ value: Int) { sqlite3_bind_int64(stmt, idx, Int64(value)) }
+    /// С длиной, а не до нулевого байта: U+0000 внутри текста не должен его обрезать.
+    func set(_ idx: Int32, _ value: String) {
+        var value = value
+        _ = value.withUTF8 { buf in
+            buf.withMemoryRebound(to: CChar.self) { sqlite3_bind_text(stmt, idx, $0.baseAddress ?? emptyText, Int32($0.count), SQLITE_TRANSIENT) }
         }
     }
 
-    func step() -> Bool { sqlite3_step(stmt) == SQLITE_ROW }
+    func run() throws { _ = try step() }
 
+    /// true – есть строка, false – строки кончились. Сбой чтения – ошибка, а не «строк больше нет»:
+    /// иначе часть обхода пропала бы молча.
+    func step() throws -> Bool {
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: throw StoreError(description: "SQLite: \(String(cString: sqlite3_errmsg(db.handle)))")
+        }
+    }
+
+    var columnNames: [String] { (0..<sqlite3_column_count(stmt)).map { String(cString: sqlite3_column_name(stmt, $0)) } }
+    func isNull(_ col: Int32) -> Bool { sqlite3_column_type(stmt, col) == SQLITE_NULL }
     func int(_ col: Int32) -> Int { Int(sqlite3_column_int64(stmt, col)) }
+    func double(_ col: Int32) -> Double { sqlite3_column_double(stmt, col) }
     func string(_ col: Int32) -> String? {
         guard let p = sqlite3_column_text(stmt, col) else { return nil }
-        return String(cString: p)
+        return String(decoding: UnsafeBufferPointer(start: p, count: Int(sqlite3_column_bytes(stmt, col))), as: UTF8.self)
     }
     func data(_ col: Int32) -> Data? {
         guard let p = sqlite3_column_blob(stmt, col) else { return nil }
@@ -152,6 +180,25 @@ public struct StoredCrawl: Sendable {
     public var sitemapFiles: [SitemapEntry] = []
 }
 
+/// Новое в файле обхода с прошлого чтения: так окно догоняет обходчик (P-428).
+struct StoredChanges: Sendable {
+    /// Адреса по порядку id, начиная с запрошенного.
+    var urls: [String] = []
+    var pages: [PageRecord] = []
+    var links: [LinkRecord] = []
+    /// rowid последней прочитанной ссылки.
+    var lastLinkRow = 0
+    var start: StoredStart?
+}
+
+/// То, что пишется один раз, при подготовке обхода.
+struct StoredStart: Sendable {
+    var startId: Int32?
+    var robotsText: String?
+    var sitemapIds: [Int32]
+    var sitemapFiles: [SitemapEntry]
+}
+
 /// Изменения за один сброс на диск. Применяются одной транзакцией: если приложение упадёт,
 /// файл останется согласованным — незаписанные страницы всё ещё будут в очереди.
 struct StoreWrite {
@@ -170,41 +217,39 @@ struct StoreWrite {
     }
 }
 
-/// Файл обхода `.seocrawl` (SQLite).
+/// Файл обхода `.seocrawl` (SQLite). Новые обходы – в схеме v2 (`SchemaV2`), файлы старых версий читаются
+/// и продолжаются в своей (`SchemaV1`): различаются только таблица страниц и сохранённый HTML.
 public final class CrawlStore: @unchecked Sendable {
     public let fileURL: URL
     let db: SQLiteDB
+    /// 1 – файл версии до P-428, 2 – текущая схема. Больше – файл из более новой версии: `open` его не отдаёт.
+    let schema: Int
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
     public static let fileExtension = "seocrawl"
 
-    private init(fileURL: URL, readOnly: Bool) throws {
+    private init(fileURL: URL, db: SQLiteDB, schema: Int) {
         self.fileURL = fileURL
-        db = try SQLiteDB(path: fileURL.path, readOnly: readOnly)
-        if !readOnly {
-            // pages.html с P-425 не заполняется: HTML лежит только в файлах старых версий. Колонка остаётся,
-            // чтобы 0.8.0 и старше открывали и продолжали новые обходы.
-            try db.exec("""
-            PRAGMA journal_mode=WAL;
-            PRAGMA synchronous=NORMAL;
-            CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value BLOB);
-            CREATE TABLE IF NOT EXISTS urls(id INTEGER PRIMARY KEY, url TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS pages(id INTEGER PRIMARY KEY, record BLOB NOT NULL, html BLOB);
-            CREATE TABLE IF NOT EXISTS links(source INTEGER, target INTEGER, anchor TEXT, rel INTEGER, kind INTEGER, zone INTEGER, external INTEGER);
-            CREATE TABLE IF NOT EXISTS queue(id INTEGER PRIMARY KEY, depth INTEGER, priority INTEGER, seq INTEGER);
-            CREATE TABLE IF NOT EXISTS sitemap(id INTEGER PRIMARY KEY);
-            CREATE TABLE IF NOT EXISTS sitemap_files(id INTEGER, file TEXT, PRIMARY KEY(id, file));
-            """)
-        }
+        self.db = db
+        self.schema = schema
+        encoder.outputFormatting = .withoutEscapingSlashes
     }
+
+    private static let writerPragmas = "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
 
     public static func create(at url: URL, config: CrawlConfig) throws -> CrawlStore {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let store = try CrawlStore(fileURL: url, readOnly: false)
-        try store.setMeta("config", try store.encoder.encode(config))
-        try store.setMeta("createdAt", Data(String(Date().timeIntervalSince1970).utf8))
-        try store.setMeta("state", Data(CrawlState.idle.rawValue.utf8))
+        let store = CrawlStore(fileURL: url, db: try SQLiteDB(path: url.path, readOnly: false), schema: SchemaV2.version)
+        try store.db.exec(writerPragmas)
+        // Одной транзакцией: файл без версии считался бы старым.
+        try store.db.transaction {
+            try store.db.exec(SchemaV2.ddl)
+            try store.setMeta("schema", Data(String(SchemaV2.version).utf8))
+            try store.setMeta("config", try store.encoder.encode(config))
+            try store.setMeta("createdAt", Data(String(Date().timeIntervalSince1970).utf8))
+            try store.setMeta("state", Data(CrawlState.idle.rawValue.utf8))
+        }
         return store
     }
 
@@ -212,7 +257,28 @@ public final class CrawlStore: @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw StoreError(description: "Файл не найден: \(url.path)")
         }
-        return try CrawlStore(fileURL: url, readOnly: readOnly)
+        let db = try SQLiteDB(path: url.path, readOnly: readOnly)
+        // Версия – до любой записи: файл незнакомой версии остаётся нетронутым.
+        let schema = try schemaVersion(of: db)
+        guard schema <= SchemaV2.version else {
+            throw StoreError(description: "Файл обхода сделан в более новой версии SEOpars (формат \(schema), эта версия читает до \(SchemaV2.version)). "
+                + "Обновите SEOpars, чтобы его открыть: \(url.path)")
+        }
+        if !readOnly {
+            try db.exec(writerPragmas)
+            if schema == 1 { try db.exec(SchemaV1.ddl) }
+        }
+        return CrawlStore(fileURL: url, db: db, schema: schema)
+    }
+
+    /// Версии в файле нет – формат v1. Таблицы `meta` нет в пустом файле и в копии без -wal: об этом скажет `load()`.
+    private static func schemaVersion(of db: SQLiteDB) throws -> Int {
+        guard try db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").step() else { return 1 }
+        let st = try db.prepare("SELECT value FROM meta WHERE key = 'schema'")
+        guard try st.step() else { return 1 }
+        let value = st.data(0).map { String(decoding: $0, as: UTF8.self) } ?? ""
+        guard let version = Int(value), version >= 2 else { throw StoreError(description: "Неизвестная версия формата файла обхода: «\(value)»") }
+        return version
     }
 
     func setMeta(_ key: String, _ value: Data) throws {
@@ -222,7 +288,7 @@ public final class CrawlStore: @unchecked Sendable {
     func meta(_ key: String) throws -> Data? {
         let st = try db.prepare("SELECT value FROM meta WHERE key = ?")
         st.bind(key)
-        return st.step() ? st.data(0) : nil
+        return try st.step() ? st.data(0) : nil
     }
 
     public func saveConfig(_ config: CrawlConfig) throws {
@@ -240,14 +306,19 @@ public final class CrawlStore: @unchecked Sendable {
                 let st = try db.prepare("INSERT OR IGNORE INTO urls(id, url) VALUES(?, ?)")
                 for u in w.newURLs { try st.bind(u.id, u.url).run() }
             }
-            if !w.pages.isEmpty {
-                let st = try db.prepare("INSERT OR REPLACE INTO pages(id, record) VALUES(?, ?)")
-                for p in w.pages { try st.bind(p.id, try encoder.encode(p)).run() }
-            }
+            if !w.pages.isEmpty { try insert(w.pages) }
             if !w.links.isEmpty {
                 let st = try db.prepare("INSERT INTO links(source, target, anchor, rel, kind, zone, external) VALUES(?, ?, ?, ?, ?, ?, ?)")
                 for l in w.links {
-                    try st.bind(l.source, l.target, l.anchor, l.rel.rawValue, l.kind.rawValue, l.zone.rawValue, l.external).run()
+                    st.reset()
+                    st.set(1, Int(l.source))
+                    st.set(2, Int(l.target))
+                    st.set(3, l.anchor)
+                    st.set(4, Int(l.rel.rawValue))
+                    st.set(5, Int(l.kind.rawValue))
+                    st.set(6, Int(l.zone.rawValue))
+                    st.set(7, l.external ? 1 : 0)
+                    try st.run()
                 }
             }
             if !w.queueAdd.isEmpty {
@@ -276,71 +347,140 @@ public final class CrawlStore: @unchecked Sendable {
         }
     }
 
-    public func load() throws -> StoredCrawl {
-        let configData: Data?
-        do { configData = try meta("config") } catch {
+    private func insert(_ pages: [PageRecord]) throws {
+        if schema == 1 {
+            let st = try db.prepare("INSERT OR REPLACE INTO pages(id, record) VALUES(?, ?)")
+            for p in pages { try st.bind(p.id, try encoder.encode(p)).run() }
+            return
+        }
+        let preset = try config().userAgentPreset
+        var st: Statement?
+        for p in pages {
+            let row = try SchemaV2.row(p, preset: preset, encoder: encoder)
+            let insert = try st ?? db.prepare("INSERT OR REPLACE INTO pages(\(row.map(\.key).joined(separator: ", "))) "
+                + "VALUES(\(row.map { _ in "?" }.joined(separator: ", ")))")
+            st = insert
+            try insert.bind(list: row.map(\.value)).run()
+        }
+    }
+
+    // MARK: - Чтение
+
+    private func config() throws -> CrawlConfig {
+        let data: Data?
+        do { data = try meta("config") } catch {
             // Так выглядит копия обхода до P-7, у которого данные остались в -wal.
             throw StoreError(description: "В файле нет данных обхода. Возможно, это копия без файла «.seocrawl-wal», который лежит рядом "
                 + "с исходным обходом: скопируйте их вместе или откройте исходный обход в SEOpars и закройте приложение (\(error))")
         }
-        guard let cfgData = configData else { throw StoreError(description: "В файле нет настроек обхода") }
-        let config = try decoder.decode(CrawlConfig.self, from: cfgData)
-        let state = try meta("state").flatMap { CrawlState(rawValue: String(decoding: $0, as: UTF8.self)) } ?? .idle
-        let created = try meta("createdAt").flatMap { Double(String(decoding: $0, as: UTF8.self)) }.map { Date(timeIntervalSince1970: $0) } ?? Date()
-        let startId = try meta("startId").flatMap { Int32(String(decoding: $0, as: UTF8.self)) }
-        let robots = try meta("robots").map { String(decoding: $0, as: UTF8.self) }
+        guard let data else { throw StoreError(description: "В файле нет настроек обхода") }
+        return try decoder.decode(CrawlConfig.self, from: data)
+    }
 
+    private func state() throws -> CrawlState {
+        try meta("state").flatMap { CrawlState(rawValue: String(decoding: $0, as: UTF8.self)) } ?? .idle
+    }
+
+    private func createdAt() throws -> Date {
+        try meta("createdAt").flatMap { Double(String(decoding: $0, as: UTF8.self)) }.map { Date(timeIntervalSince1970: $0) } ?? Date()
+    }
+
+    /// Адреса по порядку id, начиная с `first`. id выдаются подряд с нуля; на случай дыр – пустые строки.
+    public func urls(from first: Int = 0) throws -> [String] {
         var urls: [String] = []
-        let us = try db.prepare("SELECT id, url FROM urls ORDER BY id")
-        while us.step() {
-            let id = us.int(0)
-            // id выдаются подряд с нуля; на случай дыр заполняем пустыми строками.
-            while urls.count < id { urls.append("") }
-            urls.append(us.string(1) ?? "")
+        let st = try db.prepare("SELECT id, url FROM urls WHERE id >= ? ORDER BY id").bind(first)
+        while try st.step() {
+            let i = st.int(0) - first
+            while urls.count < i { urls.append("") }
+            urls.append(st.string(1) ?? "")
         }
+        return urls
+    }
 
+    /// Все страницы по порядку id или только указанные, в их порядке.
+    public func pages(_ ids: [Int32]? = nil) throws -> [PageRecord] {
+        let st = try db.prepare((schema == 1 ? "SELECT record FROM pages" : "SELECT pages.*, urls.url FROM pages LEFT JOIN urls USING(id)")
+            + (ids == nil ? " ORDER BY id" : " WHERE id = ?"))
+        let row = NamedRow(st)
+        func page() throws -> PageRecord {
+            if schema == 1 { return try decoder.decode(PageRecord.self, from: st.data(0) ?? Data()) }
+            return try SchemaV2.page(row, decoder: decoder)
+        }
         var pages: [PageRecord] = []
-        let ps = try db.prepare("SELECT record FROM pages ORDER BY rowid")
-        while ps.step() {
-            if let d = ps.data(0), let p = try? decoder.decode(PageRecord.self, from: d) { pages.append(p) }
+        if let ids {
+            for id in ids {
+                guard try st.bind(id).step() else { throw StoreError(description: "В файле обхода нет страницы \(id)") }
+                pages.append(try page())
+            }
+        } else {
+            while try st.step() {
+                // Нечитаемую запись старого файла пропускаем, как раньше.
+                if schema == 1 { if let p = try? page() { pages.append(p) } } else { pages.append(try page()) }
+            }
         }
+        return pages
+    }
 
+    /// Ссылки в порядке записи: rowid только растёт, ссылки не удаляются.
+    public func links(after row: Int = 0) throws -> (links: [LinkRecord], last: Int) {
         var links: [LinkRecord] = []
-        let ls = try db.prepare("SELECT source, target, anchor, rel, kind, zone, external FROM links ORDER BY rowid")
-        while ls.step() {
+        var last = row
+        let st = try db.prepare("SELECT source, target, anchor, rel, kind, zone, external, rowid FROM links WHERE rowid > ? ORDER BY rowid").bind(row)
+        while try st.step() {
             links.append(LinkRecord(
-                source: Int32(ls.int(0)), target: Int32(ls.int(1)), anchor: ls.string(2) ?? "",
-                rel: RelFlags(rawValue: UInt8(ls.int(3))), kind: LinkKind(rawValue: UInt8(ls.int(4))) ?? .anchor,
-                zone: LinkZone(rawValue: UInt8(ls.int(5))) ?? .other, external: ls.int(6) != 0
+                source: Int32(st.int(0)), target: Int32(st.int(1)), anchor: st.string(2) ?? "",
+                rel: RelFlags(rawValue: UInt8(st.int(3))), kind: LinkKind(rawValue: UInt8(st.int(4))) ?? .anchor,
+                zone: LinkZone(rawValue: UInt8(st.int(5))) ?? .other, external: st.int(6) != 0
             ))
+            last = st.int(7)
         }
+        return (links, last)
+    }
 
+    func lastLinkRow() throws -> Int {
+        let st = try db.prepare("SELECT MAX(rowid) FROM links")
+        return try st.step() ? st.int(0) : 0
+    }
+
+    private func start() throws -> StoredStart {
+        var start = StoredStart(
+            startId: try meta("startId").flatMap { Int32(String(decoding: $0, as: UTF8.self)) },
+            robotsText: try meta("robots").map { String(decoding: $0, as: UTF8.self) }, sitemapIds: [], sitemapFiles: [])
+        let ss = try db.prepare("SELECT id FROM sitemap")
+        while try ss.step() { start.sitemapIds.append(Int32(ss.int(0))) }
+        // Таблицы нет в файлах старше 2026-11-12, а только для чтения она не создаётся (`report`): тогда пусто.
+        if let fs = try? db.prepare("SELECT id, file FROM sitemap_files ORDER BY rowid") {
+            while try fs.step() { start.sitemapFiles.append(SitemapEntry(id: Int32(fs.int(0)), file: fs.string(1) ?? "")) }
+        }
+        return start
+    }
+
+    /// Новое в файле одним снимком: ссылка не может прийти раньше своего адреса, даже если обходчик как раз пишет.
+    func changes(urlsFrom first: Int, pages ids: [Int32], linksAfter row: Int, withStart: Bool) throws -> StoredChanges {
+        try db.exec("BEGIN")
+        defer { try? db.exec("COMMIT") }
+        let (links, last) = try links(after: row)
+        return StoredChanges(urls: try urls(from: first), pages: try pages(ids), links: links, lastLinkRow: last, start: withStart ? try start() : nil)
+    }
+
+    public func load() throws -> StoredCrawl {
+        let config = try config()
+        let start = try start()
         var queue: [QueueItem] = []
         let qs = try db.prepare("SELECT id, depth, priority, seq FROM queue ORDER BY priority, seq")
-        while qs.step() {
+        while try qs.step() {
             queue.append(QueueItem(id: Int32(qs.int(0)), depth: qs.int(1), priority: qs.int(2), seq: qs.int(3)))
         }
-
-        var sitemapIds: [Int32] = []
-        let ss = try db.prepare("SELECT id FROM sitemap")
-        while ss.step() { sitemapIds.append(Int32(ss.int(0))) }
-
-        // Таблицы нет в файлах старше 2026-11-12, а только для чтения она не создаётся (`report`): тогда пусто.
-        var sitemapFiles: [SitemapEntry] = []
-        if let fs = try? db.prepare("SELECT id, file FROM sitemap_files ORDER BY rowid") {
-            while fs.step() { sitemapFiles.append(SitemapEntry(id: Int32(fs.int(0)), file: fs.string(1) ?? "")) }
-        }
-
-        return StoredCrawl(config: config, state: state, createdAt: created, startId: startId, robotsText: robots,
-                           urls: urls, pages: pages, links: links, queue: queue, sitemapIds: sitemapIds, sitemapFiles: sitemapFiles)
+        return StoredCrawl(config: config, state: try state(), createdAt: try createdAt(), startId: start.startId, robotsText: start.robotsText,
+                           urls: try urls(), pages: try pages(), links: try links().links, queue: queue,
+                           sitemapIds: start.sitemapIds, sitemapFiles: start.sitemapFiles)
     }
 
     /// Исходный код, сохранённый во время обхода: есть только в файлах версий до P-425.
     public func html(for id: Int32) -> String? {
-        guard let st = try? db.prepare("SELECT html FROM pages WHERE id = ?") else { return nil }
-        st.bind(id)
-        guard st.step(), let blob = st.data(0) else { return nil }
-        guard let raw = try? (blob as NSData).decompressed(using: .lzfse) as Data else { return nil }
+        guard schema == 1, let st = try? db.prepare("SELECT html FROM pages WHERE id = ?").bind(id),
+              (try? st.step()) == true, let blob = st.data(0),
+              let raw = try? (blob as NSData).decompressed(using: .lzfse) as Data else { return nil }
         return String(decoding: raw, as: UTF8.self)
     }
 
@@ -358,15 +498,14 @@ public final class CrawlStore: @unchecked Sendable {
         try? readSummary(at: url)
     }
 
+    /// Версию схемы не проверяет: обход из более новой версии SEOpars виден в списке, а при открытии будет понятная ошибка.
     private static func readSummary(at url: URL) throws -> Summary {
-        let store = try CrawlStore(fileURL: url, readOnly: true)
-        guard let cfgData = try store.meta("config") else { throw StoreError(description: "В файле нет настроек обхода") }
-        let cfg = try store.decoder.decode(CrawlConfig.self, from: cfgData)
-        let state = try store.meta("state").flatMap { CrawlState(rawValue: String(decoding: $0, as: UTF8.self)) } ?? .idle
-        let created = try store.meta("createdAt").flatMap { Double(String(decoding: $0, as: UTF8.self)) }.map { Date(timeIntervalSince1970: $0) } ?? Date()
+        let db = try SQLiteDB(path: url.path, readOnly: true)
+        let store = CrawlStore(fileURL: url, db: db, schema: try schemaVersion(of: db))
+        let cfg = try store.config()
         var count = 0
-        if let st = try? store.db.prepare("SELECT COUNT(*) FROM pages"), st.step() { count = st.int(0) }
+        if let st = try? db.prepare("SELECT COUNT(*) FROM pages"), try st.step() { count = st.int(0) }
         let start = cfg.mode == .list ? (cfg.listURLs.first ?? "Список URL") : cfg.startURL
-        return Summary(fileURL: url, startURL: start, createdAt: created, pages: count, state: state)
+        return Summary(fileURL: url, startURL: start, createdAt: try store.createdAt(), pages: count, state: try store.state())
     }
 }

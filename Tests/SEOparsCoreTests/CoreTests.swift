@@ -424,19 +424,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         }
         #expect(text.contains("<h1>Главная</h1>"))
         #expect(session.html(for: home) == nil && reopened.html(for: home) == nil)
-        #expect(try Self.savedHTMLCount(file) == 0)
-    }
-
-    /// Сколько страниц в файле обхода лежит с HTML.
-    static func savedHTMLCount(_ file: URL) throws -> Int {
-        let st = try CrawlStore.open(at: file).db.prepare("SELECT COUNT(*) FROM pages WHERE html IS NOT NULL")
-        return st.step() ? st.int(0) : -1
-    }
-
-    /// Дописывает HTML странице так, как его хранили версии до P-425 (UTF-8, сжат LZFSE).
-    static func saveOldHTML(_ text: String, page id: Int32, in file: URL) throws {
-        let blob = try (Data(text.utf8) as NSData).compressed(using: .lzfse) as Data
-        try CrawlStore.open(at: file).db.prepare("UPDATE pages SET html = ? WHERE id = ?").bind(blob, id).run()
+        #expect(try !CrawlStore.open(at: file).db.prepare("SELECT 1 FROM pragma_table_info('pages') WHERE name = 'html'").step())
     }
 
     /// P-425: кнопка «Загрузить исходный код» – запрос как у обходчика: его User-Agent, кодировка, предел размера,
@@ -497,16 +485,16 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         try first.start(in: dir)
         await first.waitUntilIdle()
         #expect(first.data.pages.count == 1)
-        let file = try #require(first.fileURL)
+        // Файл версии до P-425: страницы – JSON, у главной сохранён HTML.
+        let home = try #require(first.data.startId)
+        let file = dir.appendingPathComponent("old.seocrawl")
+        try V1File.write(try CrawlStore.open(at: try #require(first.fileURL), readOnly: true).load(), to: file, html: [home: "<h1>Старый код</h1>"])
 
         // Делаем из файла «обход паука, остановленный с очередью»: цели ссылок главной – в очередь.
         cfg.mode = .spider
         let store = try CrawlStore.open(at: file)
         try store.saveConfig(cfg)
         var w = StoreWrite()
-        // Файл версии до P-425: у главной сохранён HTML.
-        let home = try #require(first.data.startId)
-        try Self.saveOldHTML("<h1>Старый код</h1>", page: home, in: file)
         let targets = Set(first.data.links.map(\.target)).subtracting([first.data.startId ?? 0]).sorted()
         w.queueAdd = targets.enumerated().map { QueueItem(id: $0.element, depth: 1, priority: 0, seq: 100 + $0.offset) }
         try store.write(w)
@@ -522,7 +510,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         #expect(session.stats.queued == 0 && !session.canResume)
         // Сохранённый HTML на месте, у страниц, обойдённых после продолжения, его нет.
         #expect(session.html(for: home) == "<h1>Старый код</h1>")
-        #expect(try Self.savedHTMLCount(file) == 1)
+        #expect(try V1File.savedHTMLCount(file) == 1)
     }
 
     /// P-4: адрес с 429 переобходится (до трёх раз); прошёл – обычная страница, не прошёл – «не проверен»:
@@ -912,13 +900,14 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         let reopened = try CrawlSession.open(copy, protocolClasses: [StubProtocol.self])
         await reopened.waitUntilIdle()
         #expect(reopened.data.pages.count == pages)
-        // Соединение инспектора открывается после писателя, когда -wal уже есть: значит, не как immutable
-        // и видит то, что дописано позже. Новые обходы HTML не хранят (P-425), поэтому дописываем его сами.
+        // Читающее соединение сессии открывается после писателя, когда -wal уже есть: значит, не как immutable
+        // и видит то, что дописано позже.
         #expect(FileManager.default.fileExists(atPath: copy.path + "-wal"))
-        let home = try #require(reopened.data.startId)
-        #expect(reopened.html(for: home) == nil)
-        try Self.saveOldHTML("<h1>Дописано</h1>", page: home, in: copy)
-        #expect(reopened.html(for: home) == "<h1>Дописано</h1>")
+        let reader = try CrawlStore.open(at: copy, readOnly: true)
+        #expect(try reader.pages().count == pages)
+        let added = PageRecord(id: Int32(stored.urls.count), url: "http://stub.test/added", state: .fetched)
+        try CrawlStore.open(at: copy).write(StoreWrite(newURLs: [URLEntry(id: added.id, url: added.url)], pages: [added]))
+        #expect(try reader.pages([added.id]) == [added])
     }
 
     @Test @MainActor func loneFileAfterFinish() async throws {

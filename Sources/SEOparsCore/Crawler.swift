@@ -90,7 +90,8 @@ public enum SourceLoad: Sendable, Equatable {
     case failed(String)
 }
 
-/// Обходчик сайта. Владеет очередью и пишет в файл обхода; интерфейсу отдаёт пачки через `events`.
+/// Обходчик сайта. Владеет очередью и пишет в файл обхода; интерфейсу после каждой записи отдаёт счётчики,
+/// состояние и сообщения через `events`.
 public actor Crawler {
     /// После создания меняется только скорость – потоки и пауза, и только между прогонами (`start`, P-661).
     public private(set) var config: CrawlConfig
@@ -131,7 +132,9 @@ public actor Crawler {
     private var savedRobots: (origin: String, robots: RobotsTxt)?
 
     private var pendingBatch = CrawlBatch()
+    /// То, чего ещё нет в файле. После ошибки записи остаётся здесь до следующей попытки.
     private var pendingWrite = StoreWrite()
+    private var writeFailed = false
     private var runTask: Task<Void, Never>?
     private var pauseRequested = false
     private var stopRequested = false
@@ -201,9 +204,16 @@ public actor Crawler {
     /// очередь, счётчики повторов и пауза после 429 остаются как были.
     public func start(concurrency: Int? = nil, delayMs: Int? = nil) {
         guard runTask == nil else { return }
+        // Без файла обходчик нужен только для загрузки исходного кода: страницы складывать некуда.
+        guard store != nil else {
+            pendingBatch.messages.append("Обход не начат: нет файла, куда его записывать")
+            flush()
+            return
+        }
         setSpeed(concurrency: concurrency ?? config.concurrency, delayMs: delayMs ?? config.delayMs)
         pauseRequested = false
         stopRequested = false
+        writeFailed = false
         runTask = Task { await self.run() }
     }
 
@@ -259,8 +269,10 @@ public actor Crawler {
             }
         }
         ticker.cancel()
+        save()
 
-        if pauseRequested && !stopRequested {
+        // С незаписанными страницами обход не завершён: после «Продолжить» они допишутся.
+        if writeFailed || (pauseRequested && !stopRequested) {
             setState(.paused)
         } else {
             if stopRequested { pendingBatch.messages.append("Обход остановлен вручную") }
@@ -283,7 +295,6 @@ public actor Crawler {
 
         if let origin = CrawlScope.origin(of: first) {
             let robots = await robots(for: origin)
-            pendingBatch.robotsText = robots.raw
             pendingWrite.meta["robots"] = Data(robots.raw.utf8)
             if config.userAgentPreset == .yandexbot { normalizer.cleanParams = robots.cleanParams }
             if config.respectRobots, let cd = robots.crawlDelay(token: token), cd > 0 {
@@ -306,7 +317,6 @@ public actor Crawler {
 
         let (sid, _) = intern(first)
         startId = sid
-        pendingBatch.startId = sid
         pendingWrite.meta["startId"] = Data(String(sid).utf8)
 
         if config.mode == .spider {
@@ -370,12 +380,9 @@ public actor Crawler {
                 let (id, _) = intern(n)
                 // Пара «URL — файл» до проверки на новизну URL: иначе второй файл с тем же URL не запомнится (№ 104).
                 if inThisFile.insert(id).inserted {
-                    let entry = SitemapEntry(id: id, file: sm)
-                    pendingBatch.sitemapFiles.append(entry)
-                    pendingWrite.sitemapFiles.append(entry)
+                    pendingWrite.sitemapFiles.append(SitemapEntry(id: id, file: sm))
                 }
                 if sitemapSet.insert(id).inserted {
-                    pendingBatch.sitemapIds.append(id)
                     pendingWrite.sitemapIds.append(id)
                     found += 1
                 }
@@ -441,9 +448,7 @@ public actor Crawler {
         let id = Int32(urlList.count)
         urlList.append(url)
         urlIds[url] = id
-        let entry = URLEntry(id: id, url: url)
-        pendingBatch.newURLs.append(entry)
-        pendingWrite.newURLs.append(entry)
+        pendingWrite.newURLs.append(URLEntry(id: id, url: url))
         return (id, true)
     }
 
@@ -745,10 +750,7 @@ public actor Crawler {
                 }
             }
         }
-        stats.add(rec)
         completions.append(.now)
-        pendingBatch.pages.append(rec)
-        pendingBatch.links += linkRecords
         pendingWrite.pages.append(rec)
         pendingWrite.links += linkRecords
         pendingWrite.queueRemove.append(id)
@@ -761,20 +763,41 @@ public actor Crawler {
         flush()
     }
 
+    /// Пишет накопленное в файл. Счётчики – по записанным страницам, поэтому всегда сходятся с файлом.
+    private func save() {
+        guard !pendingWrite.isEmpty || state != lastEmittedState else { return }
+        pendingWrite.meta["state"] = Data(state.rawValue.utf8)
+        do {
+            try store?.write(pendingWrite)
+            for p in pendingWrite.pages {
+                stats.add(p)
+                pendingBatch.writtenPages.append(p.id)
+            }
+            pendingWrite = StoreWrite()
+            writeFailed = false
+        } catch {
+            // Место на диске кончилось или файл недоступен: незаписанное остаётся в памяти и пробуется снова,
+            // а обход встаёт, чтобы оно не копилось и сайт не обходился впустую.
+            if !writeFailed {
+                pendingBatch.messages.append("Не удалось записать файл обхода: \(error). Обход встаёт на паузу. Устраните причину "
+                    + "и продолжите: загруженное, но не записанное допишется. Если закрыть обход раньше, эти страницы загрузятся заново.")
+            }
+            writeFailed = true
+            pauseRequested = true
+            if state == .running { state = .pausing }
+        }
+    }
+
+    /// Сообщает окну о новом – только после записи: к этому моменту всё новое уже можно прочитать из файла.
     func flush() {
+        save()
+
         let now = ContinuousClock.now
         completions.removeAll { now - $0 > .seconds(5) }
         stats.urlsPerSecond = Double(completions.count) / 5
-        stats.queued = queueMain.count + queueSecondary.count
+        // Незаписанные страницы в файле всё ещё стоят в очереди.
+        stats.queued = queueMain.count + queueSecondary.count + pendingWrite.pages.count
         stats.inFlight = inFlight.count
-
-        if !pendingWrite.isEmpty || state != lastEmittedState {
-            pendingWrite.meta["state"] = Data(state.rawValue.utf8)
-            do { try store?.write(pendingWrite) } catch {
-                pendingBatch.messages.append("Не удалось записать файл обхода: \(error)")
-            }
-            pendingWrite = StoreWrite()
-        }
 
         if !pendingBatch.isEmpty || stats != lastEmittedStats || state != lastEmittedState {
             var batch = pendingBatch

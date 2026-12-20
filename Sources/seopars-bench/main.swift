@@ -1,5 +1,4 @@
 import Foundation
-import SQLite3
 import SEOparsCore
 
 // Стенд замеров для плана масштабирования (P-1, SCALE-PLAN-2026-12-09.md). В приложение и релиз не входит:
@@ -58,65 +57,18 @@ func stage<T>(_ name: String, _ body: () throws -> T) rethrows -> T {
     return r
 }
 
-func openDB(_ path: String) -> OpaquePointer {
-    var db: OpaquePointer?
-    guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
-        print("Не открыть \(path)")
-        exit(1)
-    }
-    return db
-}
-
-func query(_ db: OpaquePointer, _ sql: String, _ row: (OpaquePointer) -> Void) {
-    var st: OpaquePointer?
-    guard sqlite3_prepare_v2(db, sql, -1, &st, nil) == SQLITE_OK, let st else {
-        print("SQLite: \(String(cString: sqlite3_errmsg(db)))")
-        exit(1)
-    }
-    while sqlite3_step(st) == SQLITE_ROW { row(st) }
-    sqlite3_finalize(st)
-}
-
-func text(_ st: OpaquePointer, _ col: Int32) -> String {
-    sqlite3_column_text(st, col).map { String(cString: $0) } ?? ""
-}
-
 switch command {
 case "parts":
-    // Те же запросы и те же типы, что в CrawlStore.load(), но по частям.
-    let db = openDB(args[1])
+    let store = try CrawlStore.open(at: URL(fileURLWithPath: args[1]), readOnly: true)
     print("размер в памяти одной записи (stride): String \(MemoryLayout<String>.stride), PageRecord \(MemoryLayout<PageRecord>.stride), "
         + "LinkRecord \(MemoryLayout<LinkRecord>.stride), PageRow \(MemoryLayout<PageRow>.stride), LinkRow \(MemoryLayout<LinkRow>.stride), "
         + "PageMetrics \(MemoryLayout<PageMetrics>.stride) байт")
-    let urls: [String] = stage("адреса (urls)") {
-        var a: [String] = []
-        query(db, "SELECT url FROM urls ORDER BY id") { a.append(text($0, 0)) }
-        return a
-    }
-    let decoder = JSONDecoder()
-    let pages: [PageRecord] = stage("страницы (PageRecord)") {
-        var a: [PageRecord] = []
-        query(db, "SELECT record FROM pages ORDER BY rowid") { st in
-            guard let p = sqlite3_column_blob(st, 0) else { return }
-            let d = Data(bytes: p, count: Int(sqlite3_column_bytes(st, 0)))
-            if let r = try? decoder.decode(PageRecord.self, from: d) { a.append(r) }
-        }
-        return a
-    }
-    let links: [LinkRecord] = stage("ссылки (LinkRecord)") {
-        var a: [LinkRecord] = []
-        query(db, "SELECT source, target, anchor, rel, kind, zone, external FROM links ORDER BY rowid") { st in
-            a.append(LinkRecord(source: Int32(sqlite3_column_int64(st, 0)), target: Int32(sqlite3_column_int64(st, 1)), anchor: text(st, 2),
-                                rel: RelFlags(rawValue: UInt8(sqlite3_column_int64(st, 3))),
-                                kind: LinkKind(rawValue: UInt8(sqlite3_column_int64(st, 4))) ?? .anchor,
-                                zone: LinkZone(rawValue: UInt8(sqlite3_column_int64(st, 5))) ?? .other, external: sqlite3_column_int64(st, 6) != 0))
-        }
-        return a
-    }
+    let urls = try stage("адреса (urls)") { try store.urls() }
+    let pages = try stage("страницы (PageRecord)") { try store.pages() }
+    let links = try stage("ссылки (LinkRecord)") { try store.links().links }
     let longAnchors = links.reduce(0) { $0 + ($1.anchor.utf8.count > 15 ? 1 : 0) }
     print("адресов \(urls.count), страниц \(pages.count), ссылок \(links.count), анкоров длиннее 15 байт UTF-8 (лежат в куче): \(longAnchors)")
     print("пик: \(mb(footprint().peak)) МБ")
-    sqlite3_close(db)
 
 case "pipeline":
     let url = URL(fileURLWithPath: args[1])

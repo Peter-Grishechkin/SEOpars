@@ -139,9 +139,9 @@ import Testing
         defer {
             for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: file.path + suffix) }
         }
-        let store = try CrawlStore.create(at: file, config: CrawlConfig())
-        try store.write(StoreWrite(sitemapIds: [0], meta: [:]))
-        try store.db.exec("DROP TABLE sitemap_files")
+        let stored = StoredCrawl(config: CrawlConfig(), state: .finished, createdAt: Date(), urls: [], pages: [], links: [], queue: [], sitemapIds: [0])
+        try V1File.write(stored, to: file)
+        try SQLiteDB(path: file.path, readOnly: false).exec("DROP TABLE sitemap_files")
         let old = try CrawlStore.open(at: file, readOnly: true).load()
         #expect(old.sitemapIds == [0] && old.sitemapFiles.isEmpty)
     }

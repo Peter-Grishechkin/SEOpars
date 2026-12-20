@@ -35,27 +35,22 @@ public struct CrawlData: Sendable {
         }
     }
 
-    public mutating func apply(_ batch: CrawlBatch) {
-        for u in batch.newURLs {
-            let i = Int(u.id)
-            if i == urls.count { urls.append(u.url) }
-            else if i > urls.count {
-                urls += Array(repeating: "", count: i - urls.count)
-                urls.append(u.url)
-            } else { urls[i] = u.url }
-        }
-        for p in batch.pages {
+    /// Дописывает новое из файла обхода; `c.urls` начинаются с id, равного `urls.count`.
+    mutating func apply(_ c: StoredChanges) {
+        urls += c.urls
+        for p in c.pages {
             if let i = pageIndex[p.id] { pages[i] = p }
             else {
                 pageIndex[p.id] = pages.count
                 pages.append(p)
             }
         }
-        links += batch.links
-        sitemapIds.formUnion(batch.sitemapIds)
-        addSitemapFiles(batch.sitemapFiles)
-        if let s = batch.startId { startId = s }
-        if let r = batch.robotsText { robotsText = r }
+        links += c.links
+        guard let s = c.start else { return }
+        sitemapIds.formUnion(s.sitemapIds)
+        addSitemapFiles(s.sitemapFiles)
+        startId = s.startId
+        robotsText = s.robotsText
     }
 
     public func url(_ id: Int32) -> String {
