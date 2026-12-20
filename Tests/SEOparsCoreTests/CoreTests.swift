@@ -271,7 +271,7 @@ import Testing
         var out = "\u{FEFF}"
         let d = delimiter.rawValue
         out += columns.map { escape($0.title, d) }.joined(separator: d) + "\r\n"
-        for r in rows { out += columns.map { escape($0.value(r), d) }.joined(separator: d) + "\r\n" }
+        for r in rows { out += columns.map { escape($0.value(r, delimiter), d) }.joined(separator: d) + "\r\n" }
         return Data(out.utf8)
     }
 

@@ -147,7 +147,8 @@ import Testing
         #expect(r.nonDescriptiveAnchors == 1)
         #expect(r.anchors == "(пусто) ×1 | «Подробнее →» ×1")
         // Вклад: 0,85 × вес донора / число его уникальных целей; у /a ещё × 0,9 за редирект /old.
-        #expect(r.topDonors == "\(URLNormalizer.display("https://site.test/b")) (0.245) | \(URLNormalizer.display("https://site.test/a")) (0.212)")
+        #expect(r.topDonors.map(\.url) == ["https://site.test/b", "https://site.test/a"].map { URLNormalizer.display($0) })
+        #expect(r.topDonors.map { PageRow.formatWeight($0.weight) } == ["0.245", "0.212"])
 
         #expect(rows[1].note.hasPrefix("редирект на"))
         #expect(rows[1].weight == nil && rows[1].status == "301")

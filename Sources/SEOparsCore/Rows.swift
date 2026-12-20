@@ -244,8 +244,13 @@ public struct RedirectRow: Identifiable, Sendable, Hashable {
 
 public struct CSVColumn<Row>: Sendable {
     public var title: String
-    public var value: @Sendable (Row) -> String
+    public var value: @Sendable (Row, CSVDelimiter) -> String
     public init(_ title: String, _ value: @escaping @Sendable (Row) -> String) {
+        self.title = title
+        self.value = { row, _ in value(row) }
+    }
+    /// Колонка с дробными числами: их вид зависит от разделителя файла, см. `CSVDelimiter.decimal`.
+    public init(_ title: String, byDelimiter value: @escaping @Sendable (Row, CSVDelimiter) -> String) {
         self.title = title
         self.value = value
     }
@@ -254,6 +259,12 @@ public struct CSVColumn<Row>: Sendable {
 public enum CSVDelimiter: String, CaseIterable, Sendable {
     case semicolon = ";", comma = ","
     public var title: String { self == .semicolon ? "Точка с запятой (Excel, русская локаль)" : "Запятая" }
+
+    /// Готовое число с точкой → как его читает Excel (P-703): в файле с «;» (русская локаль) – с запятой,
+    /// в файле с «,» – с точкой. Только для чисел, не для текста.
+    func decimal(_ number: String) -> String {
+        self == .semicolon ? number.replacingOccurrences(of: ".", with: ",") : number
+    }
 }
 
 public enum CSVWriter {
@@ -277,7 +288,7 @@ public enum CSVWriter {
         for r in rows {
             for (i, c) in columns.enumerated() {
                 if i > 0 { buf.append(d) }
-                append(c.value(r), to: &buf, delimiter: d)
+                append(c.value(r, delimiter), to: &buf, delimiter: d)
             }
             buf += [0x0D, 0x0A]
             if buf.count >= chunk {
@@ -320,11 +331,11 @@ public enum CSVColumns {
         .init("Правило robots.txt") { $0.robotsRule },
         .init("Тип") { $0.contentType },
         .init("Время ответа, мс") { String($0.responseMs) },
-        .init("Размер, КБ") { String($0.sizeKB) },
+        .init("Размер, КБ", byDelimiter: { $1.decimal(String($0.sizeKB)) }),
         .init("Глубина") { $0.depthText },
         .init("Входящие") { String($0.inlinks) },
         .init("Уникальные входящие") { String($0.uniqueInlinks) },
-        .init("Вес") { $0.weight < 0 ? "" : $0.weightText },
+        .init("Вес", byDelimiter: { $0.weight < 0 ? "" : $1.decimal($0.weightText) }),
         .init("Место среди всех страниц") { $0.weightRank == .max ? "" : $0.weightRankText },
         .init("Исходящие внутренние") { String($0.outInternal) },
         .init("Исходящие внешние") { String($0.outExternal) },

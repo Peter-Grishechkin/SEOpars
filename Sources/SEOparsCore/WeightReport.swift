@@ -56,7 +56,8 @@ public struct WeightReportRow: Sendable {
     public var toHTTP: Int?
     public var emptyAnchors: Int?
     public var nonDescriptiveAnchors: Int?
-    public var topDonors = ""
+    /// Главные доноры и их вклад в вес.
+    public var topDonors: [(url: String, weight: Double)] = []
     public var anchors = ""
 }
 
@@ -178,16 +179,14 @@ public enum WeightReport {
 
     /// Доноры по вкладу в вес страницы: d × вес донора / число его уникальных целей, × 0,9 за каждый шаг
     /// редиректа. В тех же единицах, что «Вес».
-    static func topDonors(_ id: Int32, data: CrawlData, analysis a: CrawlAnalysis) -> String {
-        guard let pr = a.pageRank, let node = pr.graph.node(ofPage: id) else { return "" }
+    static func topDonors(_ id: Int32, data: CrawlData, analysis a: CrawlAnalysis) -> [(url: String, weight: Double)] {
+        guard let pr = a.pageRank, let node = pr.graph.node(ofPage: id) else { return [] }
         let g = pr.graph
         let donors = (Int(g.inStart[node])..<Int(g.inStart[node + 1])).map { k -> (Int, Double) in
             let s = Int(g.from[k])
             return (s, PageRank.damping * pr.weight[s] / Double(g.outDegree[s]) * g.factor(k))
         }.sorted { $0.1 != $1.1 ? $0.1 > $1.1 : g.pages[$0.0] < g.pages[$1.0] }
-        return donors.prefix(topDonorCount).map {
-            "\(URLNormalizer.display(data.url(g.pages[$0.0]))) (\(PageRow.formatWeight($0.1)))"
-        }.joined(separator: " | ")
+        return donors.prefix(topDonorCount).map { (URLNormalizer.display(data.url(g.pages[$0.0])), $0.1) }
     }
 
     public static let columns: [CSVColumn<WeightReportRow>] = {
@@ -197,7 +196,7 @@ public enum WeightReport {
             .init("URL в обходе") { $0.url },
             .init("Примечание") { $0.note },
             .init("Код") { $0.status },
-            .init("Вес") { $0.weight.map(PageRow.formatWeight) ?? "" },
+            .init("Вес", byDelimiter: { $0.weight.map(PageRow.formatWeight).map($1.decimal) ?? "" }),
             .init("Место среди всех страниц") { n($0.rank) },
             .init("Глубина") { n($0.depth) },
             .init("Входящие ссылки") { n($0.inlinks) },
@@ -207,7 +206,9 @@ public enum WeightReport {
             .init("Входящие на http://") { n($0.toHTTP) },
             .init("Пустых анкоров") { n($0.emptyAnchors) },
             .init("Неинформативных анкоров") { n($0.nonDescriptiveAnchors) },
-            .init("Топ-доноры (вклад в вес)") { $0.topDonors },
+            .init("Топ-доноры (вклад в вес)", byDelimiter: { row, d in
+                row.topDonors.map { "\($0.url) (\(d.decimal(PageRow.formatWeight($0.weight))))" }.joined(separator: " | ")
+            }),
             .init("Анкоры") { $0.anchors },
         ]
     }()
