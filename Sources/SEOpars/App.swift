@@ -138,7 +138,7 @@ final class AppModel {
     var draft: CrawlConfig {
         didSet { saveDraft() }
     }
-    /// Значения заголовков, введённые в настройках нового обхода: id заголовка → значение. Только в памяти и только до «Старта»,
+    /// Значения заголовков и пароль, введённые в настройках нового обхода: id заголовка или `passwordField` → значение. Только в памяти и только до «Старта»,
     /// тогда они ложатся в Связку ключей (P-23). В `draft`, который пишется в настройки приложения, – одни имена.
     var headerValues: [UUID: String] = [:]
     var errorMessage: String?
@@ -196,7 +196,7 @@ final class AppModel {
     }
 
     private func saveDraft() {
-        if let data = try? JSONEncoder().encode(draft) {
+        if let data = try? JSONEncoder().encode(draft.withoutCredentials) {
             UserDefaults.standard.set(data, forKey: Self.draftKey)
         }
     }
@@ -238,6 +238,7 @@ final class AppModel {
     func startCrawl(_ config: CrawlConfig? = nil) {
         var cfg = config ?? draft
         cfg.startURL = cfg.startURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        cfg.login = cfg.login.trimmingCharacters(in: .whitespacesAndNewlines)
         if cfg.mode == .spider, cfg.startURL.isEmpty {
             errorMessage = "Укажите адрес сайта"
             return

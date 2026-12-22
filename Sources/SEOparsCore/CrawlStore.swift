@@ -493,13 +493,13 @@ public final class CrawlStore: @unchecked Sendable {
     /// Адресов, которые ещё предстоит обойти.
     public func queueCount() throws -> Int { try number("SELECT COUNT(*) FROM queue WHERE id NOT IN (SELECT id FROM pages)") }
 
-    /// Счётчики обхода по записанным страницам. Адрес и заголовки берутся только у отказов и редиректов – на них смотрит подсказка про защиту от
-    /// роботов (P-765), а разбирать заголовки каждой страницы дольше всего остального.
+    /// Счётчики обхода по записанным страницам. Адрес и заголовки берутся только у отказов и редиректов – на них смотрит подсказка про закрытый
+    /// сайт (P-765, P-1069), а разбирать заголовки каждой страницы дольше всего остального.
     public func stats() throws -> CrawlStats {
         var stats = CrawlStats()
         let st = try db.prepare("""
             SELECT state, status, CASE WHEN special THEN (SELECT url FROM urls WHERE urls.id = p.id) END, CASE WHEN special THEN redirect_url END,
-            CASE WHEN special THEN headers END FROM (SELECT *, status IN (403, 429, 503) OR status BETWEEN 300 AND 399 AS special FROM pages) AS p
+            CASE WHEN special THEN headers END FROM (SELECT *, status IN (401, 403, 429, 503) OR status BETWEEN 300 AND 399 AS special FROM pages) AS p
             """)
         while try st.step() {
             var p = PageRecord(id: 0, url: st.string(2) ?? "", state: st.string(0).flatMap(PageState.init(rawValue:)) ?? .failed)

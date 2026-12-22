@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 public struct FetchResult: Sendable {
     public var statusCode: Int = 0
@@ -12,10 +13,23 @@ public struct FetchResult: Sendable {
     public var location: String? { headers["location"] }
 }
 
-/// Не даёт URLSession молча идти по редиректам: каждый 3xx записывается отдельной строкой.
-final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+/// Один запрос – один ответ. URLSession не идёт молча по редиректам: каждый 3xx записывается отдельной строкой. И не повторяет запрос, на который
+/// сайт спросил логин и пароль: пароль обхода уже был в заголовке, а сервер после нескольких неверных попыток может закрыть доступ по IP
+/// (без этого на каждый 401 с Basic уходило два запроса, проверено 2026-12-22, macOS 27).
+final class RequestDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    /// Ответ 401: после отказа отвечать на запрос пароля URLSession отдаёт вместо него ошибку «отменено».
+    let unauthorized = Mutex<HTTPURLResponse?>(nil)
+
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest) async -> URLRequest? {
         nil
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
+        let space = challenge.protectionSpace
+        guard space.authenticationMethod == NSURLAuthenticationMethodHTTPBasic, !space.isProxy(),
+              let response = challenge.failureResponse as? HTTPURLResponse else { return (.performDefaultHandling, nil) }
+        unauthorized.withLock { $0 = response }
+        return (.cancelAuthenticationChallenge, nil)
     }
 }
 
@@ -36,7 +50,7 @@ public final class Fetcher: Sendable {
         cfg.httpShouldSetCookies = access.cookies
         cfg.httpCookieAcceptPolicy = access.cookies ? .always : .never
         if let protocolClasses { cfg.protocolClasses = protocolClasses + (cfg.protocolClasses ?? []) }
-        session = URLSession(configuration: cfg, delegate: NoRedirectDelegate(), delegateQueue: nil)
+        session = URLSession(configuration: cfg)
     }
 
     /// Те же настройки и те же cookie, другой предел соединений (у готовой URLSession его не сменить, P-661) или другие заголовки.
@@ -44,7 +58,7 @@ public final class Fetcher: Sendable {
         self.access = access
         let cfg = other.session.configuration
         cfg.httpMaximumConnectionsPerHost = max(1, maxConnections)
-        session = URLSession(configuration: cfg, delegate: NoRedirectDelegate(), delegateQueue: nil)
+        session = URLSession(configuration: cfg)
     }
 
     deinit { session.invalidateAndCancel() }
@@ -86,23 +100,38 @@ public final class Fetcher: Sendable {
         }
     }
 
+    /// Логин и пароль для отрисовки (P-1069): картинкам, скриптам и fetch страницы WebKit заголовок Authorization не добавляет, а спрашивает их
+    /// на ответ 401. Только на вход Basic самого сайта и в тех же границах, что у заголовка; прокси – не сайт.
+    public func credential(for space: URLProtectionSpace) -> URLCredential? {
+        guard space.authenticationMethod == NSURLAuthenticationMethodHTTPBasic, !space.isProxy(), let scheme = space.protocol,
+              let url = URL(string: "\(scheme)://\(space.host):\(space.port)/"),
+              let value = access.headers(for: url).first(where: { $0.key.lowercased() == "authorization" })?.value.secret,
+              value.lowercased().hasPrefix("basic "), let pair = Data(base64Encoded: value.dropFirst(6).trimmingCharacters(in: .whitespaces)) else { return nil }
+        let parts = String(decoding: pair, as: UTF8.self).split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        return parts.count == 2 ? URLCredential(user: parts[0], password: parts[1], persistence: .forSession) : nil
+    }
+
     /// Загружает адрес. Тело читается только если `wantBody` вернул true для Content-Type.
     public func fetch(_ url: URL, userAgent: String, maxBytes: Int, wantBody: @Sendable (String) -> Bool) async -> FetchResult {
         let req = request(url, userAgent: userAgent)
         var result = FetchResult()
         let start = ContinuousClock.now
+        let delegate = RequestDelegate()
+        func answered(_ http: HTTPURLResponse) {
+            result.statusCode = http.statusCode
+            for (k, v) in http.allHeaderFields {
+                if let k = k as? String { result.headers[k.lowercased()] = "\(v)" }
+            }
+        }
         do {
-            let (bytes, response) = try await session.bytes(for: req)
+            let (bytes, response) = try await session.bytes(for: req, delegate: delegate)
             result.responseTimeMs = Self.ms(since: start)
             guard let http = response as? HTTPURLResponse else {
                 bytes.task.cancel()
                 result.error = "Не HTTP-ответ"
                 return result
             }
-            result.statusCode = http.statusCode
-            for (k, v) in http.allHeaderFields {
-                if let k = k as? String { result.headers[k.lowercased()] = "\(v)" }
-            }
+            answered(http)
             if wantBody(result.contentType) {
                 var data = Data()
                 if http.expectedContentLength > 0 { data.reserveCapacity(Int(min(http.expectedContentLength, Int64(maxBytes)))) }
@@ -119,7 +148,10 @@ public final class Fetcher: Sendable {
                 bytes.task.cancel()
             }
         } catch {
-            if result.statusCode == 0 {
+            if let http = delegate.unauthorized.withLock({ $0 }) {
+                result.responseTimeMs = Self.ms(since: start)
+                answered(http)
+            } else if result.statusCode == 0 {
                 result.responseTimeMs = Self.ms(since: start)
                 result.error = Self.describe(error)
             } else if (200..<300).contains(result.statusCode) {

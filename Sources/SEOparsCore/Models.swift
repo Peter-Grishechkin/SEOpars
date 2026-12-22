@@ -165,6 +165,8 @@ public struct CrawlConfig: Codable, Sendable, Equatable {
     public var customUserAgent = ""
     /// Доступ по белому списку владельца сайта (P-23). Здесь только имена заголовков: значения – в Связке ключей, `HeaderVault`.
     public var customHeaders: [CustomHeader] = []
+    /// Вход на закрытый стенд, HTTP Basic (P-1069). Пусто – без входа. Пароль – в Связке ключей, как и значения заголовков.
+    public var login = ""
     /// Cookie живут в памяти, пока открыт обход, и в файл не пишутся.
     public var acceptCookies = false
     public var respectRobots = true
@@ -218,6 +220,7 @@ public struct CrawlConfig: Codable, Sendable, Equatable {
         userAgentPreset = try c.decodeIfPresent(UserAgentPreset.self, forKey: .userAgentPreset) ?? d.userAgentPreset
         customUserAgent = try c.decodeIfPresent(String.self, forKey: .customUserAgent) ?? d.customUserAgent
         customHeaders = try c.decodeIfPresent([CustomHeader].self, forKey: .customHeaders) ?? d.customHeaders
+        login = try c.decodeIfPresent(String.self, forKey: .login) ?? d.login
         acceptCookies = try c.decodeIfPresent(Bool.self, forKey: .acceptCookies) ?? d.acceptCookies
         respectRobots = try c.decodeIfPresent(Bool.self, forKey: .respectRobots) ?? d.respectRobots
         useSitemap = try c.decodeIfPresent(Bool.self, forKey: .useSitemap) ?? d.useSitemap

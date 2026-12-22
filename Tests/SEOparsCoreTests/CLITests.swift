@@ -11,7 +11,7 @@ import Testing
     struct Result { var code: Int32; var out: String; var err: String; var files: [String] }
 
     /// `list` – содержимое файла list.txt в папке запуска.
-    func run(_ arguments: [String], list: String? = nil, program: String = "seopars-cli") throws -> Result {
+    func run(_ arguments: [String], list: String? = nil, program: String = "seopars-cli", environment: [String: String] = [:]) throws -> Result {
         let binary = Self.products.appendingPathComponent(program)
         try #require(FileManager.default.isExecutableFile(atPath: binary.path), "Нет \(binary.path)")
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-cli-\(UUID().uuidString)")
@@ -22,6 +22,7 @@ import Testing
         p.executableURL = binary
         p.arguments = arguments
         p.currentDirectoryURL = dir
+        p.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 }
         let out = Pipe(), err = Pipe()
         p.standardOutput = out
         p.standardError = err

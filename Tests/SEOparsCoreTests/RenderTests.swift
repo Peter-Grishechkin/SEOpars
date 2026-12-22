@@ -220,34 +220,79 @@ import Testing
         #expect(server.requests.count == 2 && server.requests.allSatisfy { $0.path == "/" && $0.headers["x-token"] == "s3cret" && $0.headers["cookie"] == "own=1" }, "\(server.requests)")
     }
 
+    nonisolated static let login = "демо", password = "s3cret:é пароль"
+    nonisolated static let basic = "Basic " + Data("\(login):\(password)".utf8).base64EncodedString()
+
+    /// Закрытый стенд на 127.0.0.1 и чужой сайт на localhost (тот же сервер), который тоже спрашивает пароль.
+    static func stand(_ page: String) async throws -> MiniServer {
+        try await MiniServer { r in
+            if r.headers["host"]?.hasPrefix("localhost") == true { return .init("", status: "401 Unauthorized", authenticate: "Basic realm=\"alien\"") }
+            guard r.headers["authorization"] == basic else { return .init("Закрыто", status: "401 Unauthorized", authenticate: "Basic realm=\"stand\"") }
+            switch r.path {
+            case "/": return .init(page.replacingOccurrences(of: "ALIEN", with: "http://localhost:" + (r.headers["host"]?.split(separator: ":").last ?? "")))
+            case "/app.js": return .init("document.querySelector('h1').textContent = 'Скрипт';", type: "text/javascript")
+            case "/api": return .init("Ответ API", type: "text/plain; charset=utf-8")
+            default: return .init("x", type: "image/gif")
+            }
+        }
+    }
+
+    static func crawler(_ server: MiniServer, password: String = password) -> Crawler {
+        var cfg = CrawlConfig()
+        (cfg.startURL, cfg.login) = (server.url("/"), login)
+        return Crawler(config: cfg, store: nil, headerVault: MemoryVault([CrawlConfig.passwordName(login): password]))
+    }
+
+    /// P-1069: с логином и паролем открываются и страница, и её картинка, скрипт и fetch; чужой хост, который спросил пароль, его не получает.
+    @Test func loginOpensPageAndItsResources() async throws {
+        let server = try await Self.stand("""
+            <!doctype html><body><h1></h1><h2></h2><img src="/pixel.gif"><img src="ALIEN/alien.gif"><iframe src="ALIEN/frame"></iframe>
+            <script src="/app.js"></script><script src="ALIEN/alien.js"></script>
+            <script>fetch('/api').then(r => r.text()).then(t => { document.querySelector('h2').textContent = t; });
+            fetch('ALIEN/api', { credentials: 'include' }).catch(() => {});</script></body>
+            """)
+        let crawler = Self.crawler(server)
+        guard case .loaded = await crawler.loadSource(server.url("/")) else {
+            Issue.record("исходный код не загрузился")
+            return
+        }
+        let result = await PageRenderer.render(server.url("/"), userAgent: Self.agent, fetcher: crawler.fetcher)
+        guard case .rendered(let html, true, nil) = result else {
+            Issue.record("не отрисовалась: \(result)")
+            return
+        }
+        #expect(html.contains("<h1>Скрипт</h1>") && html.contains("<h2>Ответ API</h2>"), "\(html)")
+        let foreign = server.requests.filter { $0.headers["host"]?.hasPrefix("localhost") == true }
+        #expect(foreign.count >= 3 && foreign.allSatisfy { $0.headers["authorization"] == nil }, "\(foreign)")
+        for path in ["/", "/pixel.gif", "/app.js", "/api"] {
+            #expect(server.requests.contains { $0.path == path && $0.headers["authorization"] == Self.basic }, "\(path): \(server.requests)")
+        }
+        // Страница – сразу с паролем, а не после ответа 401.
+        #expect(server.requests.filter { $0.path == "/" }.allSatisfy { $0.headers["authorization"] == Self.basic })
+        // Следующая отрисовка без доступа обхода пароль прежней не получает.
+        #expect(await render(server).html == "Ошибка: При отрисовке страница ответила кодом 401")
+    }
+
+    /// P-1069: неверный пароль – ошибка, а не окно запроса и не бесконечные попытки.
+    @Test func wrongLoginIsAnError() async throws {
+        let server = try await Self.stand("<h1>Стенд</h1>")
+        let crawler = Self.crawler(server, password: "не тот")
+        #expect(await crawler.loadSource(server.url("/")) == .failed("Сейчас страница отвечает кодом 401"))
+        let result = await PageRenderer.render(server.url("/"), userAgent: Self.agent, fetcher: crawler.fetcher)
+        #expect(result == .failed("При отрисовке страница ответила кодом 401"))
+        #expect(server.requests.filter { $0.headers["user-agent"] != Self.agent }.count == 1 && server.requests.count <= 4, "\(server.requests)")
+    }
+
     /// Условие карточки на фикстуре: H1 каталога есть только после JavaScript, а у обычной страницы разницы нет совсем –
     /// значит, числа ответа сервера и отрисованной страницы сравнимы.
     @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: "/usr/bin/python3"))) func fixtureCatalogAndPlainPage() async throws {
-        let port = Int.random(in: 20_000...60_000)
-        let fixture = Process()
-        fixture.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        fixture.arguments = ["-I", URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Fixtures/fixture_server.py").path, "\(port)"]
-        fixture.standardError = FileHandle.nullDevice
-        try fixture.run()
+        let (fixture, port) = try Self.startFixture()
         defer { fixture.terminate() }
 
         var cfg = CrawlConfig()
         cfg.startURL = "http://127.0.0.1:\(port)/"
         let crawler = Crawler(config: cfg, store: nil)
-        func compare(_ path: String) async throws -> RenderComparison {
-            let address = cfg.startURL + path
-            var source = await crawler.loadSource(address)
-            for _ in 0..<50 where source == .failed("Нет соединения с сервером") {  // фикстура ещё запускается
-                try await Task.sleep(for: .milliseconds(100))
-                source = await crawler.loadSource(address)
-            }
-            guard case .loaded(let server, _, _) = source,
-                  case .rendered(let html, true, nil) = await PageRenderer.render(address, userAgent: cfg.userAgent) else {
-                throw URLError(.badServerResponse)
-            }
-            return try #require(await crawler.compareRendered(address, server: server, rendered: html))
-        }
+        func compare(_ path: String) async throws -> RenderComparison { try await Self.compare(cfg.startURL + path, crawler) }
         let catalog = try await compare("js-catalog")
         #expect(catalog.rows[0] == .init(name: "H1", server: "нет", rendered: "Каталог на JavaScript", change: .added, note: "появился после JavaScript"))
         #expect(catalog.rows[2].note == "+3" && catalog.addedLinks.isEmpty)
@@ -256,14 +301,52 @@ import Testing
             #expect(plain.server == plain.rendered && plain.server.words > 100)
         }
     }
+
+    /// P-1069 на фикстуре: H1 страницы приходит ответом закрытого API, скрипт и картинка – за тем же паролем.
+    @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: "/usr/bin/python3"))) func fixtureLockedPage() async throws {
+        let (fixture, port) = try Self.startFixture()
+        defer { fixture.terminate() }
+        var cfg = CrawlConfig()
+        (cfg.startURL, cfg.login) = ("http://127.0.0.1:\(port)/locked/", "demo")
+        let crawler = Crawler(config: cfg, store: nil, headerVault: MemoryVault([CrawlConfig.passwordName("demo"): "пароль-фикстуры"]))
+        let page = try await Self.compare(cfg.startURL + "js", crawler)
+        #expect(page.rows[0].rendered == "Заголовок из закрытого API", "\(page.rows)")
+    }
+
+    static func startFixture() throws -> (Process, port: Int) {
+        let port = Int.random(in: 20_000...60_000)
+        let fixture = Process()
+        fixture.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        fixture.arguments = ["-I", URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/fixture_server.py").path, "\(port)"]
+        fixture.standardError = FileHandle.nullDevice
+        try fixture.run()
+        return (fixture, port)
+    }
+
+    static func compare(_ address: String, _ crawler: Crawler) async throws -> RenderComparison {
+        var source = await crawler.loadSource(address)
+        for _ in 0..<50 where source == .failed("Нет соединения с сервером") {  // фикстура ещё запускается
+            try await Task.sleep(for: .milliseconds(100))
+            source = await crawler.loadSource(address)
+        }
+        guard case .loaded(let server, _, _) = source,
+              case .rendered(let html, true, nil) = await PageRenderer.render(address, userAgent: agent, fetcher: crawler.fetcher) else {
+            throw URLError(.badServerResponse)
+        }
+        return try #require(await crawler.compareRendered(address, server: server, rendered: html))
+    }
 }
 
 /// Сервер на свободном порту: ответы с задержкой, кодом и Location, чего не умеет URLProtocol – WebKit ходит в сеть сам.
 final class MiniServer: @unchecked Sendable {
     struct Reply: Sendable {
         var body: String, type: String, status: String, location: String?, cookie: String?, delay: Double, bodyDelay: Double
+        /// WWW-Authenticate (P-1069): без него сайт с кодом 401 не спрашивает логин и пароль.
+        var authenticate: String?
         init(_ body: String, type: String = "text/html; charset=utf-8", status: String = "200 OK", location: String? = nil,
-             cookie: String? = nil, delay: Double = 0, bodyDelay: Double = 0) {
+             cookie: String? = nil, delay: Double = 0, bodyDelay: Double = 0, authenticate: String? = nil) {
+            self.authenticate = authenticate
             (self.body, self.type, self.status, self.location, self.cookie, self.delay, self.bodyDelay) = (body, type, status, location, cookie, delay, bodyDelay)
         }
     }
@@ -297,6 +380,7 @@ final class MiniServer: @unchecked Sendable {
                 let r = reply(request) ?? Reply("", status: "404 Not Found")
                 let head = "HTTP/1.1 \(r.status)\r\nContent-Type: \(r.type)\r\nContent-Length: \(r.body.utf8.count)\r\nConnection: close\r\n"
                     + (r.location.map { "Location: \($0)\r\n" } ?? "") + (r.cookie.map { "Set-Cookie: \($0)\r\n" } ?? "")
+                    + (r.authenticate.map { "WWW-Authenticate: \($0)\r\n" } ?? "")
                 self.queue.asyncAfter(deadline: .now() + r.delay) {
                     c.send(content: Data((head + "\r\n").utf8), completion: .contentProcessed { _ in })
                     self.queue.asyncAfter(deadline: .now() + r.bodyDelay) {

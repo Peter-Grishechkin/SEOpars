@@ -2,6 +2,7 @@ import Foundation
 
 // Похоже ли, что сайт не пускает робота (P-23-4, P-765). Один счётчик, два текста: сайт защищён от роботов вообще или
 // CDN проверяет поискового робота по IP. User-Agent SEOpars сам не меняет: отчёт врал бы о том, чем обходили.
+// Там же – закрытый стенд (P-1069): вход по паролю и robots.txt, который запрещает весь сайт.
 
 /// Редирект на тот же адрес с проверкой cookie: «307 на себя же с `?__rr=1`» и Set-Cookie в ответе.
 enum CookieCheck: Sendable {
@@ -45,6 +46,10 @@ struct RefusalTally: Sendable, Equatable {
     /// Разделы первого уровня с отказами, до трёх: дальше число не важно.
     var sections: Set<Substring> = []
     var cdn: String?
+    /// 401: сайт спрашивает логин и пароль. Отдельно от отказов роботу – текст другой.
+    var unauthorized = 0
+    /// Из них на адресах http:// и без предложения войти по Basic.
+    var unauthorizedPlain = 0, unauthorizedOther = 0
 
     /// Меньше отказов – ещё не «массово»: пока открыта хоть одна страница, это закрытые страницы, а не закрытый сайт.
     static let minimum = 20
@@ -53,6 +58,13 @@ struct RefusalTally: Sendable, Equatable {
 
     mutating func add(_ p: PageRecord) {
         switch p.statusCode {
+        case 401:
+            unauthorized += 1
+            if p.url.hasPrefix("http://") { unauthorizedPlain += 1 }
+            // Несколько способов входа URLSession склеивает через запятую.
+            let schemes = (p.headers["www-authenticate"] ?? "").lowercased().split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            if !schemes.contains(where: { $0.hasPrefix("basic") }) { unauthorizedOther += 1 }
+            return
         case 403: forbidden += 1
         case 429: rateLimited += 1
         case 503: unavailable += 1
@@ -89,13 +101,52 @@ struct RefusalTally: Sendable, Equatable {
 }
 
 extension CrawlStats {
+    /// Почему в обходе нет страниц: сайт закрыт паролем, запрещён в robots.txt или не пускает робота. nil – не похоже.
+    /// `robotsText` – robots.txt стартового сайта.
+    public func accessNotice(_ config: CrawlConfig, robotsText: String?, final: Bool) -> String? {
+        passwordNotice(config, final: final) ?? (final ? robotsNotice(config, robotsText) : nil) ?? accessNotice(userAgent: config.userAgent, final: final)
+    }
+
+    /// Открытая страница есть – закрыт раздел, а не сайт: подсказки нет.
+    private func passwordNotice(_ config: CrawlConfig, final: Bool) -> String? {
+        let n = refusals.unauthorized
+        guard status2xx == 0, n >= (final ? 1 : RefusalTally.earlyMinimum), n * 2 >= status4xx + status5xx + rateLimited else { return nil }
+        let codes = "код 401 – \(n)"
+        if refusals.unauthorizedOther * 2 > n {
+            return "Сайт требует вход (\(codes)), но не по логину и паролю HTTP Basic: другие способы SEOpars не умеет. Попросите разработчиков включить Basic, "
+                + "открыть стенд для вашего IP или выдать заголовок доступа."
+        }
+        if config.customHeaders.contains(where: { $0.name.lowercased() == "authorization" }) {
+            return "Сайт не принял ваш заголовок Authorization (\(codes)). Проверьте его значение или замените заголовок логином и паролем в настройках нового обхода, "
+                + "в CLI – ключом --user."
+        }
+        if config.login.isEmpty {
+            return "Сайт закрыт паролем (\(codes)). Укажите логин и пароль в настройках нового обхода, раздел «Вход по логину и паролю», в CLI – ключом --user."
+        }
+        // Предупреждения нет – обход начат по https.
+        if config.passwordWarning == nil, refusals.unauthorizedPlain * 2 > n {
+            return "Обход начат по https, а сайт ведёт на http (\(codes)): туда логин и пароль не отправляются, они ушли бы открытым текстом. "
+                + "Если стенд работает только по http, начните новый обход с адреса http://."
+        }
+        return "Сайт не принял логин и пароль (\(codes)). Проверьте логин \(config.login) и введите пароль заново в настройках нового обхода, в CLI – ключ --user."
+    }
+
+    /// Обход остановился на первой же странице, потому что robots.txt закрыт целиком, – так закрывают стенды. Запрет одного раздела не считается.
+    private func robotsNotice(_ config: CrawlConfig, _ robotsText: String?) -> String? {
+        guard config.respectRobots, crawled > 0, blocked == crawled, let robotsText,
+              let (rule, agent) = RobotsTxt(text: robotsText).decisiveRule("/", token: config.userAgentPreset.robotsToken),
+              !rule.allow, ["/", "/*", "*"].contains(rule.pattern) else { return nil }
+        return "robots.txt запрещает весь сайт (User-agent: \(agent), \(rule.line)), поэтому страницы не загружались. Для стенда отключите «Учитывать robots.txt» "
+            + "в настройках нового обхода, в CLI – ключ --no-robots."
+    }
+
     /// Подсказка, что сайт не пускает робота, или nil. `final` – обход стоит: новых ответов пока не будет.
     ///
     /// Два случая. Сайт не отдал ни одной страницы, а отказов не меньше остальных ошибок: так выглядит полностью закрытый сайт,
     /// и ответ там может быть единственным – стартовый адрес. Или страницы есть, но отказов не меньше 20, это не меньше половины
     /// ответов без обычных редиректов, и они в трёх разделах или больше: один закрытый раздел подсказку не даёт, сколько бы
     /// в нём ни было страниц. Пороги – рабочие ориентиры.
-    public func accessNotice(userAgent: String, final: Bool) -> String? {
+    func accessNotice(userAgent: String, final: Bool) -> String? {
         let r = refusals
         let answers = status2xx + status4xx + status5xx + rateLimited + r.cookieChecks
         if status2xx == 0 {

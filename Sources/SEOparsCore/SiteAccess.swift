@@ -3,7 +3,8 @@ import Security
 import Synchronization
 
 // Доступ к сайту по белому списку владельца (P-23): свои HTTP-заголовки и cookie. Значения заголовков – возможно, секретные
-// токены: они есть только в Связке ключей и в запросе. В настройках и файле обхода – одни имена.
+// токены: они есть только в Связке ключей и в запросе. В настройках и файле обхода – одни имена. Логин и пароль закрытого стенда
+// (P-1069) – тот же механизм: из них собирается заголовок Authorization.
 
 /// Свой заголовок запроса. Значение отдаёт `HeaderVault`.
 public struct CustomHeader: Codable, Sendable, Hashable, Identifiable {
@@ -48,18 +49,21 @@ struct HeaderValue: Sendable, Equatable, CustomStringConvertible, CustomDebugStr
 }
 
 /// Хранилище значений. Запись привязана к сайту: имена заголовков переходят в новый обход вместе с настройками,
-/// а токен одного сайта не должен уйти на другой.
+/// а токен одного сайта не должен уйти на другой. `name` – имя заголовка или `CrawlConfig.passwordName`.
 public protocol HeaderVault: Sendable {
     func value(site: String, name: String) throws -> String?
     func save(_ value: String, site: String, name: String) throws
 }
+
+/// Регистр в имени заголовка не важен, а в логине важен: записи с паролем отличаются пробелом в имени.
+private func vaultKey(_ name: String) -> String { name.contains(" ") ? name : name.lowercased() }
 
 /// Связка ключей. Подпись приложения ad-hoc: после обновления и при чтении записи другой программой (CLI) macOS может спросить разрешение.
 public struct KeychainVault: HeaderVault {
     public init() {}
 
     private func item(_ site: String, _ name: String) -> [CFString: Any] {
-        [kSecClass: kSecClassGenericPassword, kSecAttrService: "SEOpars: заголовки обхода", kSecAttrAccount: "\(site) \(name.lowercased())"]
+        [kSecClass: kSecClassGenericPassword, kSecAttrService: "SEOpars: заголовки обхода", kSecAttrAccount: "\(site) \(vaultKey(name))"]
     }
 
     private func check(_ status: OSStatus, _ action: String) throws {
@@ -71,7 +75,7 @@ public struct KeychainVault: HeaderVault {
         var result: CFTypeRef?
         let status = SecItemCopyMatching(item(site, name).merging([kSecReturnData: true]) { $1 } as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
-        try check(status, "прочитать значение заголовка \(name)")
+        try check(status, "прочитать «\(name)» для \(site)")
         return (result as? Data).map { String(decoding: $0, as: UTF8.self) }
     }
 
@@ -82,7 +86,7 @@ public struct KeychainVault: HeaderVault {
             let new = item(site, name).merging(data) { $1 }.merging([kSecAttrLabel: "SEOpars: \(name) для \(site)"]) { $1 }
             status = SecItemAdd(new as CFDictionary, nil)
         }
-        try check(status, "сохранить значение заголовка \(name)")
+        try check(status, "сохранить «\(name)» для \(site)")
     }
 }
 
@@ -93,12 +97,12 @@ public final class MemoryVault: HeaderVault {
 
     /// `values`: имя заголовка → значение для любого сайта.
     public init(_ values: [String: String] = [:], fallback: (any HeaderVault)? = nil) {
-        self.values = Mutex(Dictionary(values.map { ($0.lowercased(), $1) }) { $1 })
+        self.values = Mutex(Dictionary(values.map { (vaultKey($0), $1) }) { $1 })
         self.fallback = fallback
     }
 
     public func value(site: String, name: String) throws -> String? {
-        if let own = values.withLock({ $0["\(site) \(name.lowercased())"] ?? $0[name.lowercased()] }) { return own }
+        if let own = values.withLock({ $0["\(site) \(vaultKey(name))"] ?? $0[vaultKey(name)] }) { return own }
         // Прочитанное запоминается: второй раз Связка разрешения не спросит.
         guard let value = try fallback?.value(site: site, name: name) else { return nil }
         try save(value, site: site, name: name)
@@ -106,7 +110,7 @@ public final class MemoryVault: HeaderVault {
     }
 
     public func save(_ value: String, site: String, name: String) throws {
-        values.withLock { $0["\(site) \(name.lowercased())"] = value }
+        values.withLock { $0["\(site) \(vaultKey(name))"] = value }
     }
 }
 
@@ -117,7 +121,7 @@ extension CrawlConfig {
             .flatMap(CrawlScope.host).map(CrawlScope.baseHost)
     }
 
-    /// Сохраняет введённые в окне значения: id заголовка → значение. Пустое не трогает сохранённое раньше.
+    /// Сохраняет введённые в окне значения: id заголовка → значение, `passwordField` → пароль. Пустое не трогает сохранённое раньше.
     public func saveHeaderValues(_ values: [UUID: String], to vault: any HeaderVault) throws {
         guard let site = headerSite else { return }
         for h in customHeaders {
@@ -125,10 +129,16 @@ extension CrawlConfig {
             if let problem = CustomHeader.nameProblem(h.name) ?? CustomHeader.valueProblem(value, name: h.name) { throw StoreError(description: problem) }
             try vault.save(value, site: site, name: h.name)
         }
+        // Пробелы по краям – часть пароля, а перевод строки попадает только при вставке.
+        if !login.isEmpty, let password = values[Self.passwordField]?.trimmingCharacters(in: .newlines), !password.isEmpty {
+            if let problem = loginProblem ?? Self.passwordProblem(password) { throw StoreError(description: problem) }
+            try vault.save(password, site: site, name: Self.passwordName(login))
+        }
     }
 
     func headerValues(from vault: any HeaderVault) throws -> [String: HeaderValue] {
-        guard !customHeaders.isEmpty, let site = headerSite else { return [:] }
+        guard !customHeaders.isEmpty || !login.isEmpty, let site = headerSite else { return [:] }
+        if let loginProblem { throw StoreError(description: loginProblem) }
         var values: [String: HeaderValue] = [:]
         for h in customHeaders {
             guard let value = try vault.value(site: site, name: h.name) else {
@@ -138,7 +148,82 @@ extension CrawlConfig {
             if let problem = CustomHeader.valueProblem(value, name: h.name) { throw StoreError(description: problem) }
             values[h.name] = HeaderValue(secret: value)
         }
+        guard !login.isEmpty else { return values }
+        guard let password = try vault.value(site: site, name: Self.passwordName(login)) else {
+            throw StoreError(description: "Для логина \(login) нет пароля в Связке ключей (сайт \(Punycode.decodeHost(site))). Введите его в настройках обхода, "
+                + "в CLI – ключ --user \(login). Если сайт открыт без пароля, начните новый обход без логина.")
+        }
+        if let problem = Self.passwordProblem(password) { throw StoreError(description: problem) }
+        // «й» и «é» бывают одним символом и двумя: сервер сверяет байты, а RFC 7617 с UTF-8 требует слитный вид, NFC.
+        let pair = "\(login):\(password)".precomposedStringWithCanonicalMapping
+        values["Authorization"] = HeaderValue(secret: "Basic " + Data(pair.utf8).base64EncodedString())
         return values
+    }
+}
+
+// MARK: - Логин и пароль (P-1069)
+
+extension CrawlConfig {
+    /// Под этим id пароль лежит среди введённых в окне значений заголовков.
+    public static let passwordField = UUID()
+
+    /// Имя записи с паролем. Пробела в имени заголовка не бывает, а логин внутри не даёт взять пароль от прежнего логина.
+    public static func passwordName(_ login: String) -> String { "пароль \(login.precomposedStringWithCanonicalMapping)" }
+
+    private static func hasControlCharacters(_ s: String) -> Bool { s.unicodeScalars.contains { $0.properties.generalCategory == .control } }
+
+    /// Почему с таким логином войти нельзя. nil – можно или вход не нужен.
+    public var loginProblem: String? {
+        if login.isEmpty { return nil }
+        if login.contains(":") { return "В логине не может быть двоеточия: сервер отделяет им логин от пароля. Пароль вводится отдельно" }
+        if Self.hasControlCharacters(login) { return "В логине не может быть переводов строки и других управляющих символов" }
+        if customHeaders.contains(where: { $0.name.lowercased() == "authorization" }) {
+            return "Заданы и логин с паролем, и свой заголовок Authorization: сайт получит только один. Уберите что-то из них"
+        }
+        return nil
+    }
+
+    /// Почему такой пароль нельзя. Самого пароля в тексте нет.
+    public static func passwordProblem(_ password: String) -> String? {
+        if password.isEmpty { return "Пароль пуст" }
+        return hasControlCharacters(password) ? "В пароле не может быть переводов строки и других управляющих символов" : nil
+    }
+
+    /// Стенды часто открыты только по http, поэтому обход не запрещается. nil – предупреждать не о чем.
+    public var passwordWarning: String? {
+        guard !login.isEmpty, Crawler.startAddresses(self).lazy.compactMap({ URLNormalizer().resolve($0) }).first?.hasPrefix("http://") == true else { return nil }
+        return "Адрес начинается с http://, поэтому пароль уйдёт открытым текстом: его увидит любой, кто перехватит трафик. Если стенд открывается по https, начните с https://"
+    }
+
+    /// Есть ли в адресе логин и пароль: `https://логин:пароль@сайт.ру`. Смотрит на текст: с «/» или «#» в пароле адрес разобрался бы неверно.
+    public static func hasCredentials(_ address: String) -> Bool {
+        Crawler.withScheme(address).range(of: "^https?://([a-z]+://)?([^/?#]+@|[^/?#:@]+:[0-9]*[^/?#@0-9][^/?#@]*[/?#].*@)",
+                                          options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// Адреса с паролем внутри не принимаются: они целиком лежат в файле обхода, в журнале и в списке обходов.
+    var addressProblem: String? {
+        let place: String
+        if mode == .spider, Self.hasCredentials(startURL) {
+            place = "адреса сайта"
+        } else if mode == .list, let i = listURLs.firstIndex(where: Self.hasCredentials) {
+            place = "адреса № \(i + 1) в списке"
+        } else if Self.hasCredentials(sitemapURL) {
+            place = "адреса sitemap"
+        } else {
+            return nil
+        }
+        return "Уберите логин и пароль из \(place): адрес записывается в файл обхода. Укажите их в настройках обхода, раздел «Вход по логину и паролю», в CLI – ключом --user"
+    }
+
+    /// Для настроек приложения: черновик пишется на диск при каждом изменении, адрес или логин с паролем внутри туда не попадает.
+    public var withoutCredentials: CrawlConfig {
+        var c = self
+        if Self.hasCredentials(startURL) { c.startURL = "" }
+        if login.contains(":") { c.login = "" }
+        c.listURLs.removeAll(where: Self.hasCredentials)
+        if Self.hasCredentials(sitemapURL) { c.sitemapURL = "" }
+        return c
     }
 }
 

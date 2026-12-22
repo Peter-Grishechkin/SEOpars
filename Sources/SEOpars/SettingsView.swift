@@ -35,6 +35,7 @@ struct SettingsView: View {
                     Text("Для YandexBot применяется Clean-param из robots.txt. Группа правил выбирается по роботу: YandexBot → Yandex → *, Googlebot → *.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                LoginSection(config: $config, values: $headerValues)
                 AccessSection(config: $config, values: $headerValues)
                 Section("Sitemap") {
                     Toggle("Загружать sitemap.xml", isOn: $config.useSitemap)
@@ -93,9 +94,10 @@ extension CrawlConfig {
 }
 
 extension CrawlConfig {
-    /// «заголовки: X-Token; cookie принимаются» – для строк настроек. nil – доступ обычный.
+    /// «вход: demo; заголовки: X-Token; cookie принимаются» – для строк настроек. nil – доступ обычный.
     var accessSummary: String? {
-        let parts = (customHeaders.isEmpty ? [] : ["заголовки: \(customHeaders.map(\.name).joined(separator: ", "))"])
+        let parts = (login.isEmpty ? [] : ["вход: \(login)" + (passwordWarning == nil ? "" : " (по http пароль уйдёт открытым текстом)")])
+            + (customHeaders.isEmpty ? [] : ["заголовки: \(customHeaders.map(\.name).joined(separator: ", "))"])
             + (acceptCookies ? ["cookie принимаются"] : [])
         return parts.isEmpty ? nil : parts.joined(separator: "; ")
     }
@@ -118,6 +120,36 @@ extension Binding {
                 wrappedValue[i] = new
             }
         )
+    }
+}
+
+/// Вход на стенд, закрытый паролем на уровне сервера (P-1069).
+struct LoginSection: View {
+    @Binding var config: CrawlConfig
+    @Binding var values: [UUID: String]
+
+    var body: some View {
+        Section("Вход по логину и паролю") {
+            TextField("Логин", text: $config.login, prompt: Text("пусто – сайт открыт"))
+            if let problem = config.loginProblem { Text(problem).font(.caption).foregroundStyle(StatusColor.error) }
+            PasswordField(login: config.login, values: $values)
+            if let warning = config.passwordWarning {
+                Label { Text(warning) } icon: { Image(systemName: "lock.open.fill").foregroundStyle(StatusColor.warningIcon).accessibilityHidden(true) }
+                    .font(.caption)
+            }
+            Text("Для стендов, где браузер спрашивает логин и пароль в отдельном окне (HTTP Basic). Форма входа на самой странице так не работает. Пароль хранится в Связке ключей отдельно для каждого сайта, в файле обхода – один логин. Пустой пароль – взять сохранённый для этого сайта. Стенды обычно закрыты и от роботов: если robots.txt запрещает весь сайт, отключите «Учитывать robots.txt».")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+struct PasswordField: View {
+    let login: String
+    @Binding var values: [UUID: String]
+
+    var body: some View {
+        SecureField("Пароль", text: Binding(get: { values[CrawlConfig.passwordField] ?? "" }, set: { values[CrawlConfig.passwordField] = $0 }), prompt: Text("сохранённый"))
+            .disabled(login.isEmpty)
     }
 }
 
@@ -416,6 +448,11 @@ struct ThresholdsSheet: View {
                     }
                     LabeledContent("Робот", value: config.userAgentPreset.title)
                     if let access = config.accessSummary { LabeledContent("Доступ", value: access) }
+                    if !config.login.isEmpty, !session.isRunning {
+                        PasswordField(login: config.login, values: $headerValues)
+                        Text("Пароль – в Связке ключей. Введите новый, если его сменили или на этом Mac его ещё нет.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     if !config.customHeaders.isEmpty, !session.isRunning {
                         ForEach(config.customHeaders) { HeaderValueField(header: $0, values: $headerValues) }
                         Text("Значения заголовков – в Связке ключей. Введите новое, если владелец сайта его сменил или на этом Mac его ещё нет.")

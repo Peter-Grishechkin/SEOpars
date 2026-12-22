@@ -18,7 +18,8 @@ public enum RenderResult: Sendable, Equatable {
 ///
 /// Не видит: содержимое iframe и shadow DOM, блоки, которые появляются только при прокрутке или щелчке.
 /// Куки и кэш живут одну отрисовку, на диск ничего не пишется. Со своими заголовками обхода (P-23) уходит запрос самой
-/// страницы: у картинок, скриптов и fetch их нет, WebKit не даёт добавить. Cookie обхода есть у всех запросов страницы.
+/// страницы: у картинок, скриптов и fetch их нет, WebKit не даёт добавить. Cookie обхода и вход по логину и паролю (P-1069) есть у всех
+/// запросов страницы к сайту обхода.
 @MainActor
 public final class PageRenderer: NSObject {
     /// Сколько ждать страницу, прежде чем снять её как есть.
@@ -29,6 +30,7 @@ public final class PageRenderer: NSObject {
 
     private let web: WKWebView
     private let window: NSWindow
+    private let fetcher: Fetcher?
     private var continuation: CheckedContinuation<RenderResult, Never>?
     private var tasks: [Task<Void, Never>] = []
     /// Адрес самой страницы, как его записал WebKit: по нему видно, что она пытается уйти на другой.
@@ -40,7 +42,7 @@ public final class PageRenderer: NSObject {
     /// `fetcher` – загрузчик обхода: от него свои заголовки и cookie, без него запрос обычный.
     public static func render(_ address: String, userAgent: String, fetcher: Fetcher? = nil, limit: Duration = PageRenderer.limit) async -> RenderResult {
         guard let url = URL(string: address) else { return .failed("Некорректный URL") }
-        let renderer = PageRenderer(userAgent: userAgent)
+        let renderer = PageRenderer(userAgent: userAgent, fetcher: fetcher)
         var request = fetcher?.request(url, userAgent: userAgent) ?? Fetcher.request(url, userAgent: userAgent)
         // У отрисовки свои куки, как и раньше: настройка обхода действует только на запросы обходчика.
         request.httpShouldHandleCookies = true
@@ -59,7 +61,8 @@ public final class PageRenderer: NSObject {
         }
     }
 
-    private init(userAgent: String) {
+    private init(userAgent: String, fetcher: Fetcher?) {
+        self.fetcher = fetcher
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.upgradeKnownHostsToHTTPS = false  // отрисовать надо тот же адрес, что обошёл обходчик
@@ -192,6 +195,17 @@ extension PageRenderer: WKNavigationDelegate, WKUIDelegate {
         stoppedAt = target
         decisionHandler(.cancel)
         if !committed { finish(.failed("При отрисовке страница перенаправила на \(URLNormalizer.display(target?.absoluteString ?? ""))")) }
+    }
+
+    /// Логин и пароль – только сайту обхода и один раз: неверный пароль сервер отверг бы и во второй. Остальным, кто спросил вход, отказ, и страница
+    /// получает ответ 401. Сертификаты и прокси – как без этого метода.
+    public func webView(_ webView: WKWebView, didReceive challenge: URLAuthenticationChallenge,
+                        completionHandler: @escaping @MainActor @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        let space = challenge.protectionSpace
+        let login = [NSURLAuthenticationMethodHTTPBasic, NSURLAuthenticationMethodHTTPDigest, NSURLAuthenticationMethodNTLM, NSURLAuthenticationMethodNegotiate]
+        guard login.contains(space.authenticationMethod), !space.isProxy() else { return completionHandler(.performDefaultHandling, nil) }
+        guard challenge.previousFailureCount == 0, let credential = fetcher?.credential(for: space) else { return completionHandler(.rejectProtectionSpace, nil) }
+        completionHandler(.useCredential, credential)
     }
 
     /// Второй запрос сервер мог принять иначе, чем первый: заглушка с кодом 403 – не «содержимое после JavaScript».

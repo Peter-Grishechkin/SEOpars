@@ -273,6 +273,15 @@ public final class CrawlReader: @unchecked Sendable {
         public var countsWholeText: Bool?
         /// Страниц, где весь текст в исключённых блоках и посчитан целиком.
         public var contentAreaEmpty = 0
+        /// Из `content` закрыты noindex.
+        public var noindex = 0
+
+        /// Так закрывают стенды (P-1069): половина проверок смотрит только на индексируемые страницы и молчит. nil – не похоже.
+        public var noindexNotice: String? {
+            guard content > 0, noindex == content else { return nil }
+            return "Все страницы закрыты noindex (\(noindex)): проверки дублей, входящих ссылок и отсутствия в sitemap по ним не считаются. Для стенда это обычно, "
+                + "а перед запуском сайта noindex надо снять."
+        }
     }
 
     public func overview() throws -> Overview {
@@ -283,11 +292,14 @@ public final class CrawlReader: @unchecked Sendable {
         o.sitemapURLs = try c.count("SELECT COUNT(*) FROM sitemap")
         o.internalLinks = try c.count("SELECT SUM(out_internal) FROM metrics")
         var time = 0
-        try c.pages(["status", "response_ms", "word_count", "total_words", "content_area_empty"], 0, .max) { f in
+        try c.pages(["status", "noindex", "response_ms", "word_count", "total_words", "content_area_empty"], 0, .max) { f in
             try Task.checkCancellation()
             time += f.r.int("response_ms") ?? 0
             guard f.r.int("word_count") != nil else { return }
-            if f.status == 200 { o.content += 1 }
+            if f.status == 200 {
+                o.content += 1
+                if f.r.int("noindex") == 1 { o.noindex += 1 }
+            }
             if o.countsWholeText == nil { o.countsWholeText = f.r.int("total_words") == nil || context.config.contentExclusion.summary.isEmpty }
             if f.r.int("content_area_empty") == 1 { o.contentAreaEmpty += 1 }
         }

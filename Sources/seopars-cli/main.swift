@@ -8,7 +8,7 @@ let usage = """
 Использование:
   seopars-cli crawl <адрес> [ключи]                 обойти сайт
   seopars-cli resume <файл.seocrawl> [--csv папка] [--delay MS] [--threads N] [--header "Имя: значение"]
-                                                    продолжить прерванный обход, можно с другой скоростью
+                     [--user ЛОГИН]                 продолжить прерванный обход, можно с другой скоростью
   seopars-cli report <файл.seocrawl> [--csv папка] [--weights список.txt] [--brief ТЗ.md]
                                                     итог обхода, выгрузка CSV; с --weights – отчёт
                                                     по весам для адресов из файла (weights.csv),
@@ -43,6 +43,13 @@ let usage = """
                                         обхода пишется одно имя. При resume задайте его снова: значение берётся из ключа,
                                         без него – из Связки ключей, куда его сохраняет приложение
   --cookies          принимать cookie: в памяти, до конца работы команды
+
+Стенд, закрытый паролем на уровне сервера (HTTP Basic):
+  --user ЛОГИН       войти с этим логином. Пароль – из переменной окружения SEOPARS_PASSWORD, если её нет – из Связки ключей,
+                     куда его сохраняет приложение, если нет и там – команда спросит его в терминале и не покажет при вводе.
+                     Ключа с самим паролем нет: его увидели бы в списке процессов и в истории терминала. По той же причине
+                     в переменную – не сам пароль, а команду: SEOPARS_PASSWORD="$(pbpaste)" seopars-cli crawl …
+                     При resume логин берётся из файла обхода, пароль – так же, как при crawl
 
 Ключи report:
   --csv DIR          выгрузить CSV в папку
@@ -108,6 +115,39 @@ args.removeFirst()
     return headers
 }
 
+@MainActor func userOption() -> String? {
+    guard let v = option("--user") else { return nil }
+    // Не само значение: после двоеточия, как в curl, бывает пароль.
+    if v.contains(":") {
+        fail("Неверное значение --user: нужен один логин, без двоеточия. Пароль команда спросит сама или возьмёт из переменной окружения SEOPARS_PASSWORD.\(helpHint)")
+    }
+    if v.isEmpty { fail("Неверное значение --user: логин пуст.\(helpHint)") }
+    return v
+}
+
+/// Пароль к логину обхода – записью для `MemoryVault`. Спрашивается до создания файла обхода.
+func passwordValue(_ cfg: CrawlConfig) throws -> [String: String] {
+    guard !cfg.login.isEmpty, let site = cfg.headerSite else { return [:] }
+    if let problem = cfg.loginProblem { fail(problem + helpHint) }
+    let name = CrawlConfig.passwordName(cfg.login), password: String
+    if let v = ProcessInfo.processInfo.environment["SEOPARS_PASSWORD"] {
+        password = v
+    } else if let v = try KeychainVault().value(site: site, name: name) {
+        password = v
+    } else {
+        var buffer = [CChar](repeating: 0, count: 1024)
+        guard readpassphrase("Пароль для \(cfg.login) (\(site)): ", &buffer, buffer.count, RPP_REQUIRE_TTY) != nil else {
+            fail("Нет пароля для логина \(cfg.login) (\(site)). Задайте переменную окружения SEOPARS_PASSWORD или запустите команду в терминале: она спросит пароль.")
+        }
+        password = String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+    if let problem = CrawlConfig.passwordProblem(password) { fail("Неверный пароль: \(problem).") }
+    return [name: password]
+}
+
+/// Адрес для сообщения об ошибке: пароль, если он внутри, не печатается.
+func shown(_ address: String) -> String { CrawlConfig.hasCredentials(address) ? "адрес с логином и паролем" : address }
+
 @MainActor func flag(_ name: String) -> Bool {
     guard let i = args.firstIndex(of: name) else { return false }
     args.remove(at: i)
@@ -121,7 +161,7 @@ args.removeFirst()
         // Без «=…»: у `--header="X: токен"` там значение.
         fail("Неизвестный ключ: \(key.prefix { $0 != "=" }). Адрес и файл не могут начинаться с «-».\(helpHint)")
     }
-    if args.count > 1 { fail("Лишний аргумент: \(args[1]).\(helpHint)") }
+    if args.count > 1 { fail("Лишний аргумент: \(shown(args[1])).\(helpHint)") }
     return args.first
 }
 
@@ -151,7 +191,7 @@ func runCrawler(_ crawler: Crawler) async {
 }
 
 /// Итог по файлу обхода, без загрузки в память (P-433). `afterCrawl` – сразу после crawl и resume: результаты анализа сохраняются в файл, а подсказка
-/// про защиту от роботов уже была среди сообщений обхода. Команда `report` чужой файл не меняет: если результатов в нём нет, они считаются
+/// про закрытый сайт уже была среди сообщений обхода. Команда `report` чужой файл не меняет: если результатов в нём нет, они считаются
 /// во временную базу.
 func report(_ file: URL, csvDir: String?, weightsList: String? = nil, brief: (path: String, audience: BriefAudience, notices: Bool)? = nil, afterCrawl: Bool = false) throws {
     // Список адресов читается до анализа: ошибка в пути – сразу, а не после расчёта. С ТЗ – то же.
@@ -161,7 +201,8 @@ func report(_ file: URL, csvDir: String?, weightsList: String? = nil, brief: (pa
     let (summary, overview, config) = (reader.summary, try reader.overview(), reader.config)
     print("\nФайл: \(file.path)")
     print("Страниц: \(summary.pages), индексируются: \(summary.indexable), ссылок: \(reader.linkCount), URL в sitemap: \(overview.sitemapURLs), в очереди: \(overview.stats.queued)")
-    if !afterCrawl, let notice = overview.stats.accessNotice(userAgent: config.userAgent, final: true) { print(notice) }
+    if !afterCrawl, let notice = overview.stats.accessNotice(config, robotsText: overview.robotsText, final: true) { print(notice) }
+    if let notice = overview.noindexNotice { print(notice) }
     // Обход до 2026-12-21 считал слова по всему тексту, хотя настройка у него читается как обычная.
     if let whole = overview.countsWholeText {
         let kept = overview.contentAreaEmpty
@@ -233,6 +274,7 @@ do {
         if flag("--cookies") { cfg.acceptCookies = true }
         let headers = headerOptions()
         cfg.customHeaders = headers.keys.sorted().map { CustomHeader(name: $0) }
+        if let v = userOption() { cfg.login = v }
         if let list = option("--content-exclude") {
             cfg.contentExclusion = ContentExclusion(list: list)
             if let bad = cfg.contentExclusion.invalidName {
@@ -250,30 +292,33 @@ do {
             guard let url else { fail("Не указан адрес.\(helpHint)") }
             cfg.startURL = url
         } else if let url {
-            fail("С --list адрес не нужен: \(url).\(helpHint)")
+            fail("С --list адрес не нужен: \(shown(url)).\(helpHint)")
         }
         if let problem = Crawler.startProblem(cfg) { fail(problem + helpHint) }
         let file = outPath.map { URL(fileURLWithPath: $0) } ?? CrawlLibrary.newFileURL(for: cfg, in: URL(fileURLWithPath: FileManager.default.currentDirectoryPath))
         if FileManager.default.fileExists(atPath: file.path) { fail("Файл уже существует: \(file.path)") }
+        let vault = MemoryVault(headers.merging(try passwordValue(cfg)) { $1 })
         let store = try CrawlStore.create(at: file, config: cfg)
-        await runCrawler(Crawler(config: cfg, store: store, headerVault: MemoryVault(headers)))
+        await runCrawler(Crawler(config: cfg, store: store, headerVault: vault))
         try report(file, csvDir: csv, afterCrawl: true)
 
     case "resume":
         let csv = option("--csv")
         let delay = intOption("--delay", min: 0), threads = intOption("--threads", min: 1)
-        let headers = headerOptions()
+        let headers = headerOptions(), user = userOption()
         guard let path = positional() else { fail("Не указан файл.\(helpHint)") }
         let file = URL(fileURLWithPath: path)
         let store = try CrawlStore.open(at: file)
         var cfg = try store.config()
-        // Скорость можно сменить: например, после совета снизить её из-за ответов 429 (P-4). Заголовок – добавить: владелец сайта
-        // дал доступ, когда обход уже упёрся в защиту (P-23).
+        // Скорость можно сменить: например, после совета снизить её из-за ответов 429 (P-4). Заголовок и логин – добавить: владелец сайта
+        // дал доступ, когда обход уже упёрся в защиту (P-23, P-1069).
         let newHeaders = headers.keys.sorted().filter { name in !cfg.customHeaders.contains { $0.name.lowercased() == name.lowercased() } }
         cfg.customHeaders += newHeaders.map { CustomHeader(name: $0) }
-        let vault = MemoryVault(headers, fallback: KeychainVault())
+        let newUser = user != nil && user != cfg.login
+        if let user { cfg.login = user }
+        let vault = MemoryVault(headers.merging(try passwordValue(cfg)) { $1 }, fallback: KeychainVault())
         if let problem = Crawler.accessProblem(cfg, vault: vault) { fail(problem) }
-        if delay != nil || threads != nil || !newHeaders.isEmpty {
+        if delay != nil || threads != nil || !newHeaders.isEmpty || newUser {
             if let delay { cfg.delayMs = delay }
             if let threads { cfg.concurrency = threads }
             try store.saveConfig(cfg)

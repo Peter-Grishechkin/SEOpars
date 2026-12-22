@@ -278,8 +278,10 @@ public final class CrawlSession {
     /// Загрузчик обхода: отрисовка (P-30) просит страницу с теми же заголовками и cookie.
     public var fetcher: Fetcher? { get async { await crawler?.fetcher } }
 
-    /// Подсказка, что сайт не пускает робота (P-23-4). nil – не похоже.
-    public var accessNotice: String? { stats.accessNotice(userAgent: config.userAgent, final: !state.isActive) }
+    /// Подсказка, что сайт закрыт: паролем, в robots.txt, от роботов (P-23-4) или весь в noindex (P-1069). nil – не похоже.
+    public var accessNotice: String? {
+        stats.accessNotice(config, robotsText: overview?.robotsText, final: !state.isActive) ?? (analysisIsFinal ? overview?.noindexNotice : nil)
+    }
 
     /// Сравнивает ответ сервера с HTML страницы после JavaScript (P-30). В файл ничего не пишет.
     public func compareRendered(_ url: String, server: String, rendered: String) async -> RenderComparison? {

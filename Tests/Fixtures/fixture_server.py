@@ -6,14 +6,16 @@ HTML с неверным Content-Type, ошибки разметки head и bod
 ошибки исходящих ссылок и анкоров, адреса с ошибками, область контента, почти дубли текста, битые якоря, текст сразу после закрытого блока.
 С главной не связаны, начинать обход с них: /rewrite/ – адреса с лишним параметром, /guard/ – доступ по заголовку или cookie,
 /bots/ – 403 поисковым роботам, /filters/ – адрес, тяжёлый для регулярок, /members/ – открытая страница со ссылками на закрытый раздел,
-/schema/ – микроразметка schema.org.
-Запуск: python3 -I fixture_server.py [порт] [страниц в /gen/, по умолчанию 5000]"""
-import gzip, random, sys, threading, time
+/schema/ – микроразметка schema.org, /locked/ – раздел за логином и паролем.
+Запуск: python3 -I fixture_server.py [порт] [страниц в /gen/, по умолчанию 5000] [stand]
+stand – закрытый стенд: весь сайт за логином и паролем, robots.txt – «Disallow: /», все ответы – с X-Robots-Tag: noindex."""
+import base64, gzip, random, sys, threading, time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 18990
 BASE = f"http://127.0.0.1:{PORT}"
+STAND = "stand" in sys.argv[3:]
 
 # P-747-7: текст страницы – 120 слов, свой для каждого title. Общий текст сделал бы почти дублями почти все страницы фикстуры.
 LOREM = "<p>" + " ".join(["слово"] * 120) + "</p>"
@@ -349,6 +351,14 @@ ACCESS_TOKEN = "fixture-token"
 GUARD_SITEMAP = f"""<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>{BASE}/guard/orphan</loc></url></urlset>"""
 
+# P-1069: HTTP Basic. Логин с кириллицей в пароле: заголовок собирается в UTF-8. /locked/leak уводит на другой хост, /locked/js рисует H1
+# ответом на fetch, а картинка, скрипт и сам fetch – за тем же паролем.
+LOGIN, PASSWORD = "demo", "пароль-фикстуры"
+AUTHORIZATION = "Basic " + base64.b64encode(f"{LOGIN}:{PASSWORD}".encode("utf-8")).decode("ascii")
+LOCKED_JS = page("Страница на JavaScript за паролем – тестовый сайт SEOpars", "", LOREM + '<a href="/locked/">Назад</a><img src="/locked/pixel.gif" alt="Пиксель">'
+    '<script src="/locked/app.js"></script>', bare=True)
+LOCKED_APP = "fetch('/locked/api').then(r => r.text()).then(t => { document.querySelector('h1').textContent = t; });"
+
 def small_site(root, path, names):
     """Маленький сайт под своим префиксом: главная ссылается на страницы, страницы – на главную."""
     name = path[len(root):]
@@ -404,6 +414,7 @@ class H(BaseHTTPRequestHandler):
     def send(self, code, body, ctype, headers=None):
         data = body if isinstance(body, bytes) else body.encode("utf-8")
         self.send_response(code)
+        if STAND: self.send_header("X-Robots-Tag", "noindex")
         if ctype: self.send_header("Content-Type", ctype)
         for k, v in (headers or {}).items(): self.send_header(k, v)
         self.send_header("Content-Length", str(len(data)))
@@ -411,6 +422,9 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(data)
     def do_GET(self):
         path = unquote(urlsplit(self.path).path)
+        if (STAND or path.startswith("/locked/")) and self.headers.get("Authorization") != AUTHORIZATION:
+            return self.send(401, "<h1>401</h1>", "text/html", {"WWW-Authenticate": 'Basic realm="SEOpars fixture", charset="UTF-8"'})
+        if STAND and path == "/robots.txt": return self.send(200, "User-agent: *\nDisallow: /\n", "text/plain; charset=utf-8")
         if path == "/robots.txt": return self.send(200, ROBOTS, "text/plain; charset=utf-8")
         if path == "/sitemap.xml": return self.send(200, SITEMAP_INDEX, "application/xml")
         if path == "/sitemap-pages.xml": return self.send(200, SITEMAP_PAGES, "application/xml")
@@ -442,6 +456,13 @@ class H(BaseHTTPRequestHandler):
             if path == "/guard/sitemap.xml": return self.send(200, GUARD_SITEMAP, "application/xml")
             if path == "/guard/leak": return self.send(302, "", "text/html", {"Location": f"http://localhost:{PORT}/guard/leak"})
             body = small_site("/guard/", path, ["a", "b", "leak", "orphan"])
+            if body: return self.send(200, body, "text/html; charset=utf-8")
+        if path == "/locked/js": return self.send(200, LOCKED_JS, "text/html; charset=utf-8")
+        if path == "/locked/app.js": return self.send(200, LOCKED_APP, "text/javascript")
+        if path == "/locked/api": return self.send(200, "Заголовок из закрытого API", "text/plain; charset=utf-8")
+        if path == "/locked/leak": return self.send(302, "", "text/html", {"Location": f"http://localhost:{PORT}/locked/leak"})
+        if path.startswith("/locked/"):
+            body = small_site("/locked/", path, ["a", "b", "leak", "js"])
             if body: return self.send(200, body, "text/html; charset=utf-8")
         if path.startswith("/bots/"):
             if any(bot in (self.headers.get("User-Agent") or "").lower() for bot in ("googlebot", "yandexbot", "bingbot")):

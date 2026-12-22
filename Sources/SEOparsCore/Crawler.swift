@@ -158,7 +158,7 @@ public actor Crawler {
     private var rateLimitRetries: [Int32: Int] = [:]
     private var recentRateLimited: [Bool] = []
     private var rateLimitAdvised = false
-    /// Подсказка про защиту от роботов – одна запись в журнале за прогон (P-23-4); после «Продолжить» – ещё раз, если отказов всё так же много.
+    /// Подсказка про закрытый сайт – одна запись в журнале за прогон (P-23-4); после «Продолжить» – ещё раз, если отказов всё так же много.
     private var accessAdvised = false
 
     /// `resuming` – обход из файла `store` уже начат. Здесь из него берётся только robots.txt, остальное – при `start()`: адреса, очередь и множества
@@ -235,6 +235,7 @@ public actor Crawler {
         if let bad = (config.includePatterns + config.excludePatterns).first(where: BoundedRegex.isInvalid) {
             return "Ошибка в регулярном выражении фильтра URL: \(bad)"
         }
+        if let problem = config.addressProblem ?? config.loginProblem { return problem }
         for (i, h) in config.customHeaders.enumerated() {
             if let problem = CustomHeader.nameProblem(h.name) { return problem }
             if config.customHeaders[..<i].contains(where: { $0.name.lowercased() == h.name.lowercased() }) { return "Заголовок \(h.name) задан дважды" }
@@ -244,7 +245,7 @@ public actor Crawler {
             : "Некорректный адрес: «\(config.startURL)». Нужен адрес сайта, например https://example.ru/."
     }
 
-    /// Почему нельзя отправить свои заголовки: нет значения или Связка ключей не отвечает (P-23). nil – можно.
+    /// Почему нельзя отправить свои заголовки, логин и пароль: нет значения или Связка ключей не отвечает (P-23). nil – можно.
     /// Проверять до начала и до продолжения: молча обходить без заголовка нельзя, сайт ответил бы как чужому роботу.
     public static func accessProblem(_ config: CrawlConfig, vault: any HeaderVault) -> String? {
         do { _ = try config.headerValues(from: vault) } catch { return "\(error)" }
@@ -289,6 +290,7 @@ public actor Crawler {
             setState(.paused)
             return "\(error)"
         }
+        if let warning = config.passwordWarning { pendingBatch.messages.append(warning) }
         setSpeed(concurrency: concurrency ?? config.concurrency, delayMs: delayMs ?? config.delayMs)
         pauseRequested = false
         stopRequested = false
@@ -908,7 +910,8 @@ public actor Crawler {
     }
 
     private func adviseAccess(final: Bool) {
-        guard !accessAdvised, let notice = stats.accessNotice(userAgent: config.userAgent, final: final) else { return }
+        let robots = startId.flatMap { CrawlScope.origin(of: urlList[Int($0)]) }.flatMap { robotsCache[$0]?.raw }
+        guard !accessAdvised, let notice = stats.accessNotice(config, robotsText: robots, final: final) else { return }
         accessAdvised = true
         pendingBatch.messages.append(notice)
     }

@@ -179,7 +179,8 @@ import Testing
         let resumed = try await Self.crawl(exclude: ["(a+)+$"], resume: true)
         #expect(resumed.state == .finished && resumed.paths == ["/", "/b/", "/c/"])
         #expect(resumed.messages.filter { $0.contains("перебирает") }.count == 1)
-        #expect(ContinuousClock.now - started < .seconds(10))
+        // Без предела перебора не кончилось бы вовсе. Один тест идёт 0,3 с, запас – на общий прогон при занятых ядрах.
+        #expect(ContinuousClock.now - started < .seconds(90))
     }
 
     /// «Обходить только» не превращается в «обходить всё».
