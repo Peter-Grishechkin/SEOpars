@@ -35,6 +35,30 @@ extension CellText {
     static func final(_ status: Int) -> CellText { CellText(status == 0 ? "–" : String(status), color: status == 200 ? .ok : .error, digits: true) }
 }
 
+extension LazyColumn where Key == PageColumn {
+    /// Колонка таблицы «Страницы», где сортируют и по своим полям.
+    var forPages: LazyColumn<Row, PageSortKey> { .init(id, title, key.map(PageSortKey.column), min: min, ideal: ideal, hidden: hidden, cell: cell) }
+}
+
+extension CustomField {
+    /// Колонки своих полей (P-1066). id – по номеру поля: название может совпасть с id обычной колонки.
+    static func columns(_ fields: [CustomField]) -> [LazyColumn<PageRow, PageSortKey>] {
+        columnTitles(fields, taken: CSVColumns.pages.map(\.title)).enumerated().map { i, title in
+            let key = PageSortKey.field(i)
+            return .init(key.rawValue, title, key, min: 60, ideal: 120) { row in row.customFields.flatMap { $0.indices.contains(i) ? .field($0[i]) : nil } ?? CellText("") }
+        }
+    }
+}
+
+extension CellText {
+    /// Значение своего поля. Совпадений несколько – показано первое и сколько их.
+    static func field(_ v: FieldValue) -> CellText {
+        if v.isStopped { return CellText(v.shown, color: .warning, help: "Регулярка поля перебирает на этой странице слишком много вариантов") }
+        guard v.matches > 1 else { return CellText(v.shown, help: v.shown, digits: true) }
+        return CellText("\(v.shown)  ×\(v.matches)", help: "\(v.shown)\nСовпадений: \(v.matches), показано первое", digits: true, spoken: "\(v.shown), совпадений \(v.matches)")
+    }
+}
+
 extension PageTableKind {
     typealias Column = LazyColumn<PageRow, PageColumn>
 

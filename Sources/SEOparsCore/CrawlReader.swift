@@ -13,7 +13,7 @@ public final class CrawlReader: @unchecked Sendable {
     private let main: CrawlConnection
     // Готовое, под `lock`: сортировка в другую сторону и смена фильтра файл заново не читают.
     private var allIds: [Int32]?
-    private var pageRanks: [PageColumn: [Int32]] = [:]
+    private var pageRanks: [PageSortKey: [Int32]] = [:]
     private var filters: [PageFilter: [Bool]] = [:]
     private var lastSearch: (text: String, found: [Bool])?
     private var lastSchemaType: (name: String, found: [Bool])?
@@ -100,9 +100,16 @@ public final class CrawlReader: @unchecked Sendable {
     /// id страниц под фильтр, поиск и сортировку. `issue` – только страницы с этой проблемой, `schemaType` – с этим типом schema.org.
     /// Без сортировки и при равных значениях – по порядку id.
     public func order(filter: PageFilter = .all, search: String = "", issue: IssueID? = nil, schemaType: String? = nil, sort: [ColumnSort<PageColumn>] = []) throws -> [Int32] {
+        try order(filter: filter, search: search, issue: issue, schemaType: schemaType, sortedBy: sort.map { ColumnSort(.column($0.column), descending: $0.descending) })
+    }
+
+    /// То же для таблицы «Страницы», где есть и свои поля (P-1066). `field` – номер поля для фильтров `fieldEmpty` и `fieldFilled`, nil – любое.
+    public func order(filter: PageFilter = .all, search: String = "", issue: IssueID? = nil, schemaType: String? = nil, field: Int? = nil,
+                      sortedBy sort: [ColumnSort<PageSortKey>]) throws -> [Int32] {
         let ids = try ids()
         var masks: [[Bool]] = []
-        if filter != .all { masks.append(try mask(filter)) }
+        if let field, [.fieldEmpty, .fieldFilled].contains(filter) { masks.append(try values(ofField: field).map { $0.map(filter.matches) ?? false }) }
+        else if filter != .all { masks.append(try mask(filter)) }
         let q = Self.normalized(search)
         if !q.isEmpty { masks.append(try found(q)) }
         if let issue {
@@ -114,16 +121,24 @@ public final class CrawlReader: @unchecked Sendable {
         return order.compactMap { i in masks.allSatisfy { $0[Int(i)] } ? ids[Int(i)] : nil }
     }
 
-    private func ranks(_ column: PageColumn) throws -> [Int32] {
-        if let known = lock.withLock({ pageRanks[column] }) { return known }
-        let ranks = SortRanks.of(try pages(column.sources) { try $0.key(column) })
-        lock.withLock { pageRanks[column] = ranks }
+    private func ranks(_ key: PageSortKey) throws -> [Int32] {
+        if let known = lock.withLock({ pageRanks[key] }) { return known }
+        let ranks = switch key {
+        case .column(let column): SortRanks.of(try pages(column.sources) { try $0.key(column) })
+        case .field(let i): FieldValue.ranks(try values(ofField: i).map { $0?.shown ?? "" })
+        }
+        lock.withLock { pageRanks[key] = ranks }
         return ranks
+    }
+
+    /// Своё поле всех страниц по порядку id; nil – страница без контента.
+    private func values(ofField i: Int) throws -> [FieldValue?] {
+        try pages(PageSortKey.field(i).sources) { p in try p.customFields().flatMap { $0.indices.contains(i) ? $0[i] : nil } }
     }
 
     private func mask(_ filter: PageFilter) throws -> [Bool] {
         if let known = lock.withLock({ filters[filter] }) { return known }
-        let mask = try pages(filter.sources) { $0.matches(filter) }
+        let mask = try pages(filter.sources) { try $0.matches(filter) }
         lock.withLock { filters[filter] = mask }
         return mask
     }

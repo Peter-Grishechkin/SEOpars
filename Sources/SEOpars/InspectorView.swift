@@ -62,7 +62,7 @@ struct InspectorView: View {
                 .padding(8)
                 Group {
                     switch shownTab {
-                    case .summary: SummaryPane(session: session, summary: source?.summary ?? session.summary, details: details)
+                    case .summary: SummaryPane(session: session, summary: source?.summary ?? session.summary, fields: (source?.config ?? session.config).customFields, details: details)
                     case .headings: HeadingsPane(page: page)
                     case .inlinks: LinksPane(session: session, other: source, page: page.id, incoming: true, pageId: $pageId).id(source.map(ObjectIdentifier.init))
                     case .outlinks: LinksPane(session: session, other: source, page: page.id, incoming: false, pageId: $pageId).id(source.map(ObjectIdentifier.init))
@@ -139,6 +139,8 @@ struct SummaryPane: View {
     let session: CrawlSession
     /// Итог анализа того обхода, из которого страница; nil – ещё считается.
     let summary: AnalysisSummary?
+    /// Свои поля того же обхода (P-1066).
+    let fields: [CustomField]
     let details: CrawlReader.PageDetails
 
     var body: some View {
@@ -207,6 +209,10 @@ struct SummaryPane: View {
             } ?? "нет")
             if h.canonicals.count > 1 || h.canonicals.contains(where: { CrawlAnalyzer.isRelativeURL($0) }) {
                 add("Canonical в коде", h.canonicals.joined(separator: "\n"))
+            }
+            if let values = h.customFields {
+                add("", "")
+                for (field, value) in zip(fields, values) { add(field.title, value.shown, value.matches > 1 ? "совпадений: \(value.matches), показано первое" : "") }
             }
         }
 

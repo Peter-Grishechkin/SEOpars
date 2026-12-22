@@ -304,6 +304,29 @@ struct BoundedRegex: Sendable {
         return out + ns.substring(from: from)
     }
 
+    /// Первое совпадение на странице – первая группа, а без групп целиком – и сколько их всего (P-1066). Предел здесь – время, а не число сообщений:
+    /// страница в тысячу раз длиннее адреса, и предел по её длине отпустил бы перебору минуты.
+    func first(in page: NSString, limit: Duration = .seconds(1)) throws(TooSlow) -> (text: String?, count: Int) {
+        var text: String?, count = 0, calls = 0, failed = false
+        // Сон Mac посреди страницы – не перебор.
+        let clock = SuspendingClock(), end = clock.now + limit
+        regex.enumerateMatches(in: page as String, options: .reportProgress, range: NSRange(location: 0, length: page.length)) { match, flags, stop in
+            if let match {
+                count += 1
+                if count == 1 {
+                    let groups = (1..<match.numberOfRanges).map(match.range(at:)).filter { $0.location != NSNotFound }
+                    text = page.substring(with: groups.first ?? match.range)
+                }
+            }
+            calls += 1
+            // Сообщения идут на каждой позиции страницы, а внутри перебора – раз в 10 000 шагов (0,1 мс): часы – на каждом 64-м.
+            failed = failed || flags.contains(.internalError) || (calls % 64 == 0 && clock.now > end)
+            if failed { stop.pointee = true }
+        }
+        if failed { throw TooSlow(pattern: pattern) }
+        return (text, count)
+    }
+
     private func find(in s: String, onlyFirst: Bool) throws(TooSlow) -> [NSTextCheckingResult] {
         let length = (s as NSString).length
         var matches: [NSTextCheckingResult] = []

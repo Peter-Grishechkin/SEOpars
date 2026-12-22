@@ -379,6 +379,40 @@ import Testing
         try Self.compare(list, list) { #expect($0.summary.count(.different) == 0 && $0.summary.changedIssues == [] && $0.summary.notes == []) }
     }
 
+    // MARK: Свои поля
+
+    /// Одинаковые наборы сравниваются, разные – нет (P-1066).
+    @Test func customFields() throws {
+        func site(_ values: [[FieldValue]?], _ fields: [String] = ["Цена=>.price", "Код=>.sku", "Долго=>/a+/"]) -> CrawlData {
+            var d = Self.site(values.indices.dropFirst().map { Page("/p\($0)") })
+            d.config.customFields = fields.map { CustomField(argument: $0)! }
+            for (i, v) in values.enumerated() { d.pages[i].html?.customFields = v }
+            return d
+        }
+        func price(_ text: String?, _ code: String = "A", matches: Int = 1, slow: FieldValue = FieldValue()) -> [FieldValue] { [FieldValue(text, matches: matches), FieldValue(code, matches: 1), slow] }
+        // Цена другая; пропала; то же значение при другом числе совпадений; не посчитано; страницу обошла версия без полей.
+        let before = site([price("1 ₽"), price("100 ₽"), price("5 ₽"), price("7 ₽"), price("8 ₽", slow: FieldValue("aa", matches: 1)), nil])
+        let after = site([price("1 ₽"), price("120 ₽", "B"), price(nil, matches: 0), price("7 ₽", matches: 2), price("8 ₽", slow: .stopped), price("9 ₽")])
+        try Self.compare(before, after) { c throws in
+            let rows = try c.rows(c.order(CompareQuery()))
+            #expect(rows.map(\.changed) == [[.customFields], [.customFields]] && c.summary.count(.changed) == 2)
+            #expect(rows.map { $0.changesText() } == ["Цена: 100 ₽ → 120 ₽; Код: A → B", "Цена: 5 ₽ → нет"])
+            #expect(c.summary.settings == [] && c.summary.notes == [])
+            try StoreAnalyzerTests.inTemporaryDirectory { dir in
+                try c.writeAll(to: dir)
+                let csv = try String(contentsOf: dir.appendingPathComponent(CrawlComparison.pagesFile), encoding: .utf8)
+                #expect(csv.contains(";Свои поля;Вес до;") && csv.contains("\"Цена: 100 ₽ → 120 ₽; Код: A → B\""), "\(csv)")
+            }
+        }
+        try Self.compare(before, site([price("1 ₽"), price("120 ₽")], ["Цена=>.cost", "Код=>.sku", "Долго=>/a+/"])) { c throws in
+            #expect(try c.rows(c.order(CompareQuery(list: .all))).allSatisfy { !$0.changed.contains(.customFields) })
+            #expect(c.summary.notes == ["Свои поля у обходов заданы по-разному и поэтому не сравниваются."] && c.summary.settings.map(\.name) == ["Свои поля"])
+        }
+        try Self.compare(Self.site([Page("/p1")]), site([price("1 ₽"), price("120 ₽")])) { c throws in
+            #expect(c.summary.count(.different) == 0 && c.summary.settings == [.init(name: "Свои поля", before: "нет", after: "Цена=>.price, Код=>.sku, Долго=>/a+/")])
+        }
+    }
+
     // MARK: Настройки, пороги, файлы
 
     @Test func settings() throws {

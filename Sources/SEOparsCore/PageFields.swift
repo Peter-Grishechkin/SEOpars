@@ -105,6 +105,8 @@ struct PageFields {
     var schemaTypes: SchemaTypes? { hasHTML ? r.string("schema_types").map(SchemaTypes.init(packed:)) : nil }
     private var hasUnreadSchema: Bool { r.string("jsonld_errors") != nil }
     var schemaText: String { schemaTypes?.text(unread: hasUnreadSchema) ?? "" }
+    /// Свои поля (P-1066); nil – не страница с контентом или обход без них.
+    func customFields() throws -> [FieldValue]? { hasHTML && r.string("custom_fields") != nil ? try list("custom_fields") : nil }
     func metaRobots() throws -> String { try (list("meta_robots") as [String]).joined(separator: "; ") }
 
     func pageRow() throws -> PageRow {
@@ -121,12 +123,12 @@ struct PageFields {
             metaRobots: try metaRobots(), inSitemap: inSitemap ? "да" : "", redirectTarget: r.string("redirect_url").map(URLNormalizer.display) ?? "",
             imagesWithoutAlt: int("images_without_alt"), imagesEmptyAlt: int("images_empty_alt"),
             imagesLongAlt: try (list("alt_lengths") as [Int]).count { $0 > context.thresholds.altMax }, issuesCount: int("issues_count"), charset: text("charset"),
-            schemaTypes: schemaText)
+            schemaTypes: schemaText, customFields: try customFields())
     }
 
     /// Всё, что нужно `pageRow()`.
     static let rowSources = PageColumn.allCases.reduce(into: Set<String>()) { $0.formUnion($1.sources) }
-        .union(["error", "title_count", "h2", "redirect_url", "images_without_alt", "images_empty_alt", "alt_lengths", "charset"])
+        .union(["error", "title_count", "h2", "redirect_url", "images_without_alt", "images_empty_alt", "alt_lengths", "charset", "custom_fields"])
 
     func key(_ column: PageColumn) throws -> SortKey {
         switch column {
@@ -166,7 +168,7 @@ struct PageFields {
         }
     }
 
-    func matches(_ filter: PageFilter) -> Bool {
+    func matches(_ filter: PageFilter) throws -> Bool {
         let t = context.thresholds
         switch filter {
         case .all: return true
@@ -200,6 +202,7 @@ struct PageFields {
         case .headingIssues: return r.string("heading_issues") != nil
         case .withSchema: return schemaTypes?.isEmpty == false
         case .noSchema: return schemaTypes?.isEmpty == true && !hasUnreadSchema
+        case .fieldEmpty, .fieldFilled: return try customFields()?.contains(where: filter.matches) ?? false
         }
     }
 }
@@ -251,6 +254,35 @@ public enum PageColumn: String, CaseIterable, Sendable {
     }
 }
 
+/// По чему сортирует таблица «Страницы»: колонка или своё поле обхода, по номеру в `CrawlConfig.customFields` (P-1066).
+public enum PageSortKey: RawRepresentable, Hashable, Sendable {
+    case column(PageColumn), field(Int)
+
+    private static let prefix = "field."
+    public init?(rawValue: String) {
+        if rawValue.hasPrefix(Self.prefix) {
+            guard let i = Int(rawValue.dropFirst(Self.prefix.count)) else { return nil }
+            self = .field(i)
+        } else {
+            guard let column = PageColumn(rawValue: rawValue) else { return nil }
+            self = .column(column)
+        }
+    }
+    public var rawValue: String {
+        switch self {
+        case .column(let c): c.rawValue
+        case .field(let i): Self.prefix + String(i)
+        }
+    }
+
+    var sources: Set<String> {
+        switch self {
+        case .column(let c): c.sources
+        case .field: ["custom_fields", "status", "word_count"]
+        }
+    }
+}
+
 public enum PageFilter: String, CaseIterable, Identifiable, Sendable {
     case all, ok, indexable, nonIndexable, redirects, errors, html, deep, orphans
     // Фильтры плиток «Обзора» (P-730-1): те же классы ответа, что в счётчиках обхода.
@@ -258,6 +290,8 @@ public enum PageFilter: String, CaseIterable, Identifiable, Sendable {
     case noTitle, titleLength, noDescription, descriptionLength, noCanonical, canonicalOther
     case noH1, multipleH1, headingIssues
     case withSchema, noSchema
+    /// Свои поля (P-1066): хотя бы одно, а какое именно – `CrawlReader.order(field:)`.
+    case fieldEmpty, fieldFilled
 
     public var id: String { rawValue }
 
@@ -290,8 +324,13 @@ public enum PageFilter: String, CaseIterable, Identifiable, Sendable {
         case .headingIssues: "Проблемы заголовков"
         case .withSchema: "Есть микроразметка"
         case .noSchema: "Нет микроразметки"
+        case .fieldEmpty: "Своё поле пустое"
+        case .fieldFilled: "Своё поле заполнено"
         }
     }
+
+    /// Подходит ли значение поля. Не посчитанное – ни пустое, ни заполненное.
+    func matches(_ value: FieldValue) -> Bool { self == .fieldEmpty ? value.isEmpty : self == .fieldFilled && !value.isEmpty && !value.isStopped }
 
     var sources: Set<String> {
         switch self {
@@ -310,6 +349,7 @@ public enum PageFilter: String, CaseIterable, Identifiable, Sendable {
         case .noH1, .multipleH1: ["status", "content_type", "h1_count"]
         case .headingIssues: ["heading_issues"]
         case .withSchema, .noSchema: PageColumn.schemaTypes.sources
+        case .fieldEmpty, .fieldFilled: PageSortKey.field(0).sources
         }
     }
 }

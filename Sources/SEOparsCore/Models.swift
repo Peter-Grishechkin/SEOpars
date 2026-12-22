@@ -194,6 +194,8 @@ public struct CrawlConfig: Codable, Sendable, Equatable {
     /// Что не считать текстом страницы (P-5). Применяется во время обхода. В файле старше 2026-12-21 ключа нет, и читается
     /// умолчание: оно нужно черновику и новому обходу, а начатый старый `Crawler` продолжает без исключений.
     public var contentExclusion = ContentExclusion()
+    /// Свои поля со страниц (P-1066): собираются во время обхода, HTML в файле не хранится.
+    public var customFields: [CustomField] = []
 
     public init() {}
 
@@ -236,6 +238,7 @@ public struct CrawlConfig: Codable, Sendable, Equatable {
         thresholds = try c.decodeIfPresent(Thresholds.self, forKey: .thresholds) ?? d.thresholds
         zoneRules = try c.decodeIfPresent([ZoneRule].self, forKey: .zoneRules) ?? d.zoneRules
         contentExclusion = try c.decodeIfPresent(ContentExclusion.self, forKey: .contentExclusion) ?? d.contentExclusion
+        customFields = try c.decodeIfPresent([CustomField].self, forKey: .customFields) ?? d.customFields
     }
 
     static let defaults = CrawlConfig()
@@ -466,6 +469,8 @@ public struct HTMLInfo: Codable, Sendable, Equatable {
     public var schemaFaults: [SchemaFault] = []
     /// Блоки JSON-LD, которые не разобраны, до 50.
     public var jsonLDErrors: [JSONLDError] = []
+    /// Значения своих полей (P-1066) в порядке `CrawlConfig.customFields`. `nil` – обход без них.
+    public var customFields: [FieldValue]?
 
     public init() {}
 
@@ -517,6 +522,7 @@ public struct HTMLInfo: Codable, Sendable, Equatable {
         schemaTypes = try c.decodeIfPresent(SchemaTypes.self, forKey: .schemaTypes)
         schemaFaults = try c.decodeIfPresent([SchemaFault].self, forKey: .schemaFaults) ?? []
         jsonLDErrors = try c.decodeIfPresent([JSONLDError].self, forKey: .jsonLDErrors) ?? []
+        customFields = try c.decodeIfPresent([FieldValue].self, forKey: .customFields)
     }
 
     /// Сколько картинок с alt длиннее порога.

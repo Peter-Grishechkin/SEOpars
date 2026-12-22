@@ -47,7 +47,7 @@ public struct CrawlExport: Sendable {
     // MARK: Страницы
 
     /// Колонки pages.csv: вес – в выбранной шкале.
-    public var pageColumns: [CSVColumn<PageRow>] { CSVColumns.pages(scale: scale, graphPages: reader.summary.graph?.pages ?? 0) }
+    public var pageColumns: [CSVColumn<PageRow>] { CSVColumns.pages(scale: scale, graphPages: reader.summary.graph?.pages ?? 0, fields: reader.config.customFields) }
 
     /// Таблица страниц. `ids` – показанный порядок (`CrawlReader.order`), nil – все страницы.
     public func writePages(_ columns: [CSVColumn<PageRow>], ids: [Int32]? = nil, to url: URL) throws {

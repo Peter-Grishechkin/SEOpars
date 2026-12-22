@@ -158,6 +158,7 @@ struct NewCrawlView: View {
             ("Робот", c.userAgentPreset.title),
             ("robots.txt", c.respectRobots ? "учитывается" : "игнорируется"),
         ] + (c.accessSummary.map { [("Доступ", $0)] } ?? []) + (c.rewriteSummary.map { [("Переписывание", $0)] } ?? [])
+            + (c.customFields.isEmpty ? [] : [("Свои поля", c.customFields.map(\.title).joined(separator: ", "))])
     }
 }
 
@@ -228,6 +229,7 @@ struct CrawlView: View {
     @State private var selectedPage: Int32?
     @State private var showSettings = false
     @State private var showBrief = false
+    @State private var showSitemap = false
     @State private var graphArrangement = GraphArrangement()
     @State private var comparison = CompareModel()
 
@@ -267,11 +269,12 @@ struct CrawlView: View {
         // Адрес и состояние – в заголовке окна, кнопки – в системной панели инструментов (P-730-2).
         .navigationTitle(windowTitle)
         .navigationSubtitle("\(session.state.title) · \(session.stats.crawled) стр.")
-        .toolbar { CrawlToolbar(session: session, showSettings: $showSettings, showBrief: $showBrief) }
+        .toolbar { CrawlToolbar(session: session, showSettings: $showSettings, showBrief: $showBrief, showSitemap: $showSitemap) }
         .sheet(isPresented: $showSettings) {
             ThresholdsSheet(session: session)
         }
         .sheet(isPresented: $showBrief) { BriefSheet(session: session) }
+        .sheet(isPresented: $showSitemap) { SitemapSheet(session: session) }
         .modifier(CompareRequests(session: session, model: comparison))
         .onChange(of: session.state) { _, new in
             if !new.isActive { app.refreshLibrary() }
@@ -433,6 +436,7 @@ struct CrawlToolbar: ToolbarContent {
     let session: CrawlSession
     @Binding var showSettings: Bool
     @Binding var showBrief: Bool
+    @Binding var showSitemap: Bool
 
     var body: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
@@ -449,7 +453,7 @@ struct CrawlToolbar: ToolbarContent {
             }
             Button { showSettings = true } label: { Label("Пороги и настройки", systemImage: "slider.horizontal.3") }
                 .help("Пороги и настройки: пороги проверок и настройки этого обхода")
-            ExportMenu(session: session, showBrief: $showBrief)
+            ExportMenu(session: session, showBrief: $showBrief, showSitemap: $showSitemap)
             // Значок, а не залитая кнопка: переключатель панели не должен быть самым ярким пятном окна.
             Button { app.showInspector.toggle() } label: {
                 Label("Инспектор", systemImage: app.showInspector ? "rectangle.bottomthird.inset.filled" : "rectangle")

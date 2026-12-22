@@ -59,6 +59,8 @@ public struct PageRow: Identifiable, Sendable, Hashable {
     public var charset: String
     /// «Product, Offer (JSON-LD)», «нет», «не прочитана» или пусто: не страница с контентом либо обход старше разметки (P-1065).
     public var schemaTypes = ""
+    /// Свои поля в порядке `CrawlConfig.customFields` (P-1066); nil – не страница с контентом или обход без них.
+    public var customFields: [FieldValue]?
 
     public var depthText: String { depth < 0 ? "—" : String(depth) }
     public var weightRankText: String { weightRank == .max ? "–" : String(weightRank) }
@@ -143,7 +145,8 @@ public struct PageRow: Identifiable, Sendable, Hashable {
                 imagesLongAlt: h?.longAltCount(max: data.config.thresholds.altMax) ?? 0,
                 issuesCount: m.issues.count,
                 charset: p.charset,
-                schemaTypes: p.isContentPage ? h?.schemaTypesSummary ?? "" : ""
+                schemaTypes: p.isContentPage ? h?.schemaTypesSummary ?? "" : "",
+                customFields: p.isContentPage ? h?.customFields : nil
             )
         }
     }
@@ -421,8 +424,15 @@ public enum CSVWriter {
 public enum CSVColumns {
     public static let pages = pages(scale: .average, graphPages: 0)
 
-    /// `graphPages` – страниц в графе ссылок (`LinkGraph.nodeCount`): нужно шкале с суммой 1.
-    public static func pages(scale: WeightScale, graphPages: Int) -> [CSVColumn<PageRow>] { [
+    /// `graphPages` – страниц в графе ссылок (`LinkGraph.nodeCount`): нужно шкале с суммой 1. Свои поля обхода (P-1066) – последними.
+    public static func pages(scale: WeightScale, graphPages: Int, fields: [CustomField] = []) -> [CSVColumn<PageRow>] {
+        let columns = pages(scale, graphPages)
+        return columns + CustomField.columnTitles(fields, taken: columns.map(\.title)).enumerated().map { i, title in
+            .init(title) { r in r.customFields.flatMap { $0.indices.contains(i) ? $0[i].shown : nil } ?? "" }
+        }
+    }
+
+    private static func pages(_ scale: WeightScale, _ graphPages: Int) -> [CSVColumn<PageRow>] { [
         .init("URL") { $0.url },
         .init("Код") { $0.statusText },
         .init("Индексируемость") { $0.indexability },

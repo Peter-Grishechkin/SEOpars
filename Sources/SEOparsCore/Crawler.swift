@@ -113,6 +113,13 @@ public actor Crawler {
     /// Область контента (P-5). `nil` – обход начат до 2026-12-21: слова и хеши в нём по всему тексту, и продолжение считает
     /// так же, иначе страницы одного обхода нельзя было бы сравнить.
     private var contentExclusion: ContentExclusion?
+    /// Свои поля (P-1066), на скольких страницах они собирались и на скольких регулярка каждого не уложилась во время.
+    private var fields: FieldExtractor?
+    private var fieldPages = 0
+    private var slowPages: [Int: Int] = [:]
+    /// Поле с медленной регуляркой отключается, когда таких страниц не меньше трёх и больше 5 %: по секунде на каждую страницу обход не кончился бы, а
+    /// несколько тяжёлых страниц большого сайта – не повод бросать остальные. Рабочие ориентиры.
+    private static let minSlowPages = 3, maxSlowPercent = 5
     /// Обход уже начат, а что в нём сделано, из файла ещё не прочитано (`restore`).
     private var needsRestore: Bool
 
@@ -178,6 +185,7 @@ public actor Crawler {
         excludes = config.excludePatterns.compactMap(BoundedRegex.init)
         skipExtensions = Set(config.skipExtensions.map { $0.lowercased() })
         contentExclusion = config.contentExclusion
+        fields = FieldExtractor(config.customFields)
         needsRestore = resuming
 
         scope = CrawlScope(kind: config.scope, startURLs: Self.startURLs(config))
@@ -235,7 +243,7 @@ public actor Crawler {
         if let bad = (config.includePatterns + config.excludePatterns).first(where: BoundedRegex.isInvalid) {
             return "Ошибка в регулярном выражении фильтра URL: \(bad)"
         }
-        if let problem = config.addressProblem ?? config.loginProblem { return problem }
+        if let problem = config.addressProblem ?? config.loginProblem ?? CustomField.problem(in: config.customFields) { return problem }
         for (i, h) in config.customHeaders.enumerated() {
             if let problem = CustomHeader.nameProblem(h.name) { return problem }
             if config.customHeaders[..<i].contains(where: { $0.name.lowercased() == h.name.lowercased() }) { return "Заголовок \(h.name) задан дважды" }
@@ -641,7 +649,7 @@ public actor Crawler {
 
         let res = await fetchPage(url)
         if await retryRateLimited(job, res) { return }
-        let (record, links) = Self.buildRecord(job: job, url: url, res: res, zoneRules: config.zoneRules, exclusion: await contentExclusion)
+        let (record, links) = Self.buildRecord(job: job, url: url, res: res, zoneRules: config.zoneRules, exclusion: await contentExclusion, fields: await fields)
         await complete(job, record, links)
     }
 
@@ -748,7 +756,7 @@ public actor Crawler {
 
     /// Превращает ответ сервера в запись страницы и список ссылок. Без состояния — тестируется отдельно.
     static func buildRecord(job: Job, url: URL, res: FetchResult, zoneRules: [ZoneRule] = [],
-                            exclusion: ContentExclusion? = nil) -> (PageRecord, [ResolvedLink]) {
+                            exclusion: ContentExclusion? = nil, fields: FieldExtractor? = nil) -> (PageRecord, [ResolvedLink]) {
         var rec = PageRecord(id: job.item.id, url: job.url, state: res.error == nil ? .fetched : .failed)
         rec.statusCode = res.statusCode
         rec.error = res.error
@@ -785,7 +793,7 @@ public actor Crawler {
             let (text, charset) = HTMLTextDecoder.decode(res.body, contentType: res.contentType, truncated: res.truncated)
             rec.charset = charset
             if ct.isEmpty { rec.contentType = "text/html" }
-            let parsed = HTMLAnalyzer.parse(text, zoneRules: zoneRules, exclusion: exclusion)
+            let parsed = HTMLAnalyzer.parse(text, zoneRules: zoneRules, exclusion: exclusion, fields: fields)
             rec.html = parsed.info
             let base = parsed.baseHref.flatMap { URL(string: $0, relativeTo: url)?.absoluteURL } ?? url
             if let raw = parsed.info.metaRefresh, let target = HTMLAnalyzer.parseMetaRefresh(raw)?.url {
@@ -903,10 +911,27 @@ public actor Crawler {
                 }
             }
         }
+        if fields != nil { checkSlowFields(rec) }
         completions.append(.now)
         pendingWrite.pages.append(rec)
         pendingWrite.links += linkRecords
         pendingWrite.queueRemove.append(id)
+    }
+
+    /// Регулярка поля перебирала слишком много вариантов: значение на странице не посчитано, а если таких страниц много – и дальше.
+    private func checkSlowFields(_ page: PageRecord) {
+        guard let values = page.html?.customFields else { return }
+        fieldPages += 1
+        for (i, value) in values.enumerated() where value.isStopped && fields?.disabled.contains(i) == false {
+            let slow = slowPages[i, default: 0] + 1
+            slowPages[i] = slow
+            let text = "Регулярка поля «\(config.customFields[i].title)» перебирает слишком много вариантов на \(URLNormalizer.display(page.url)): значение не посчитано. "
+            if slow == 1 { pendingBatch.messages.append(text + "Обход идёт дальше.") }
+            if slow >= Self.minSlowPages, slow * 100 > fieldPages * Self.maxSlowPercent {
+                fields?.disabled.insert(i)
+                pendingBatch.messages.append(text + "Таких страниц уже \(slow) из \(fieldPages), поле отключено до конца обхода. Упростите выражение и начните новый.")
+            }
+        }
     }
 
     private func adviseAccess(final: Bool) {

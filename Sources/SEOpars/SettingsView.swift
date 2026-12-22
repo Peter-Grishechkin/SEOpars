@@ -53,6 +53,7 @@ struct SettingsView: View {
                 }
                 RewriteSection(config: $config)
                 ContentAreaSection(exclusion: $config.contentExclusion)
+                CustomFieldsSection(fields: $config.customFields)
                 ZoneRulesSection(rules: $config.zoneRules)
                 ThresholdsSection(thresholds: $config.thresholds)
             }
@@ -276,6 +277,80 @@ struct ContentAreaSection: View {
     }
 }
 
+/// Свои поля со страниц (P-1066) и проверка на вставленном HTML.
+struct CustomFieldsSection: View {
+    private struct Sample: Equatable { var fields: [CustomField], html: String }
+
+    @Binding var fields: [CustomField]
+    @State private var html = ""
+    @State private var values: [UUID: FieldValue] = [:]
+    @State private var showPreview = false
+
+    var body: some View {
+        Section("Свои поля со страниц: цена, артикул, наличие") {
+            ForEach(fields) { field in
+                let bound = $fields.element(field)
+                VStack(spacing: 6) {
+                    HStack {
+                        TextField("Название", text: bound.name, prompt: Text("Цена"))
+                        Picker("Как искать", selection: bound.source) { ForEach(CustomField.Source.allCases, id: \.self) { Text($0.title).tag($0) } }.fixedSize()
+                        Picker("Что взять", selection: bound.take) {
+                            ForEach(CustomField.Take.allCases.filter { field.source == .css || $0 != .attribute }, id: \.self) { Text($0.title).tag($0) }
+                        }
+                        .fixedSize()
+                        Button { fields.removeAll { $0.id == field.id } } label: { Image(systemName: "minus.circle") }
+                            .buttonStyle(.borderless)
+                            .help("Удалить поле")
+                            .accessibilityLabel("Удалить поле")
+                    }
+                    HStack {
+                        TextField(field.source.title, text: bound.pattern, prompt: Text(field.source == .css ? ".product .price" : #""price":\s*"?([\d.]+)"#))
+                        if field.take == .attribute { TextField("HTML-атрибут", text: bound.attribute, prompt: Text("content")).frame(width: 130) }
+                    }
+                    .font(.system(.callout, design: .monospaced))
+                }
+                .labelsHidden()
+                // У регулярки атрибута нет: вместо него – группа.
+                .onChange(of: field.source) { _, new in if new == .regex, field.take == .attribute { bound.wrappedValue.take = .text } }
+                if !(field.name + field.pattern).isEmpty, let problem = field.problem { Text(problem).font(.caption).foregroundStyle(StatusColor.error) }
+            }
+            Button("Добавить поле") { fields.append(CustomField()) }.disabled(fields.count >= CustomField.maxCount)
+            if fields.allSatisfy({ $0.problem == nil }), let problem = CustomField.problem(in: fields) { Text(problem).font(.caption).foregroundStyle(StatusColor.error) }
+            Text("Каждое поле – колонка на вкладке «Страницы» и в pages.csv. Селектор ищет по всей странице, а не по области контента, регулярка – по исходному HTML вместе со скриптами и JSON-LD; из неё берётся первая группа в скобках, а без групп – всё совпадение. Если совпадений несколько, показано первое и их число. Настройка действует только на новый обход: HTML страниц в файле не хранится.")
+                .font(.caption).foregroundStyle(.secondary)
+            DisclosureGroup(isExpanded: $showPreview) {
+                TextEditor(text: $html)
+                    .font(.system(.callout, design: .monospaced))
+                    .frame(height: 90)
+                    .accessibilityLabel("HTML для проверки своих полей")
+                if html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || fields.isEmpty {
+                    Text("Добавьте поле и вставьте HTML страницы – появятся значения.").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    ForEach(fields) { field in
+                        if field.problem == nil, let v = values[field.id] {
+                            LabeledContent(field.title, value: (v.isEmpty ? "пусто" : v.shown) + (v.matches > 1 ? " (совпадений: \(v.matches), показано первое)" : ""))
+                        }
+                    }
+                }
+            } label: {
+                Text("Проверить на вставленном HTML")
+                    .accessibilityAction { showPreview.toggle() }
+            }
+            // В фоне: регулярка с большим перебором занимает до секунды.
+            .task(id: Sample(fields: fields, html: html)) {
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !Task.isCancelled else { return }
+                let found = await Self.preview(fields.filter { $0.problem == nil }, html)
+                if !Task.isCancelled { values = found }
+            }
+        }
+    }
+
+    private nonisolated static func preview(_ fields: [CustomField], _ html: String) async -> [UUID: FieldValue] {
+        Dictionary(zip(fields.map(\.id), CustomField.preview(fields, html: html))) { a, _ in a }
+    }
+}
+
 /// Свои правила зон ссылок (№ 115) и проверка на вставленном HTML.
 struct ZoneRulesSection: View {
     @Binding var rules: [ZoneRule]
@@ -464,6 +539,7 @@ struct ThresholdsSheet: View {
                         LabeledContent("Не считается текстом", value: whole ? "ничего: слова – по всей странице" : config.contentExclusion.summary)
                     }
                     if let rewrite = config.rewriteSummary { LabeledContent("Переписывание адресов", value: rewrite) }
+                    if !config.customFields.isEmpty { LabeledContent("Свои поля", value: config.customFields.map(\.summary).joined(separator: "\n")) }
                     if !config.excludePatterns.isEmpty { LabeledContent("Исключить", value: config.excludePatterns.joined(separator: ", ")) }
                     if !config.includePatterns.isEmpty { LabeledContent("Только", value: config.includePatterns.joined(separator: ", ")) }
                     Text("Чтобы обойти сайт с другими границами, роботом или фильтрами, начните новый обход (⌘N): настройки этого подставятся.")
@@ -497,12 +573,15 @@ struct ThresholdsSheet: View {
 struct ExportMenu: View {
     let session: CrawlSession
     @Binding var showBrief: Bool
+    @Binding var showSitemap: Bool
     @AppStorage("csvDelimiter") private var delimiter = CSVDelimiter.semicolon.rawValue
 
     var body: some View {
         Menu {
             Button("Подготовить ТЗ…") { showBrief = true }
                 .help("Задание программисту и контент-менеджеру по найденным проблемам")
+            Button("Создать sitemap.xml…") { showSitemap = true }
+                .help("sitemap.xml из индексируемых страниц обхода")
             Button("Всё в папку (CSV)…") { Export.exportAll(session) }
             Divider()
             table("Страницы", .pages)
@@ -527,7 +606,7 @@ struct ExportMenu: View {
         .fixedSize()
         // Без результатов анализа в файлах не было бы ни входящих, ни проблем.
         .disabled(session.summary == nil)
-        .help("Экспорт обхода: ТЗ по проблемам, таблицы и отчёты в CSV. Только текущая таблица – «Экспорт таблицы» во вкладке (⌘E)")
+        .help("Экспорт обхода: ТЗ по проблемам, sitemap.xml, таблицы и отчёты в CSV. Только текущая таблица – «Экспорт таблицы» во вкладке (⌘E)")
     }
 
     private func table(_ title: String, _ table: CrawlExport.Table) -> some View {

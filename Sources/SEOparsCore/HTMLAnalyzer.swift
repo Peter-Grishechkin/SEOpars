@@ -20,6 +20,11 @@ public enum HTMLAnalyzer {
 
     /// `exclusion` – что не считать текстом страницы (P-5). `nil` – весь видимый текст, как в обходах старше 2026-12-21.
     public static func parse(_ html: String, zoneRules: [ZoneRule] = [], exclusion: ContentExclusion? = nil) -> Result {
+        parse(html, zoneRules: zoneRules, exclusion: exclusion, fields: nil)
+    }
+
+    /// `fields` – свои поля обхода (P-1066).
+    static func parse(_ html: String, zoneRules: [ZoneRule] = [], exclusion: ContentExclusion? = nil, fields: FieldExtractor?) -> Result {
         var info = HTMLInfo()
         var links: [RawLink] = []
         var baseHref: String?
@@ -218,6 +223,7 @@ public enum HTMLAnalyzer {
             info.scriptCount = executable
         }
         StructuredData.read(blocks: jsonLD, scopes: itemScopes, in: doc, html: html, into: &info)
+        info.customFields = fields?.values(in: doc, html: html)
 
         // Видимый текст: убираем то, что не показывается.
         _ = try? doc.select("script, style, noscript, template, svg, iframe").remove()

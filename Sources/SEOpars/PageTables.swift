@@ -63,12 +63,14 @@ struct PagesTableView: View {
         var filter = PageFilter.all
         /// Тип schema.org при фильтре «Есть микроразметка»; nil – любой.
         var schemaType: String?
+        /// Номер своего поля при фильтрах «Своё поле пустое» и «Своё поле заполнено»; nil – любое.
+        var field: Int?
         var search = ""
-        var sort: [ColumnSort<PageColumn>] = []
+        var sort: [ColumnSort<PageSortKey>] = []
 
         /// Одно и для таблицы, и для её выгрузки.
         func order(_ reader: CrawlReader) throws -> [Int32] {
-            try reader.order(filter: filter, search: search, schemaType: filter == .withSchema ? schemaType : nil, sort: sort)
+            try reader.order(filter: filter, search: search, schemaType: filter == .withSchema ? schemaType : nil, field: field, sortedBy: sort)
         }
     }
 
@@ -92,10 +94,17 @@ struct PagesTableView: View {
         VStack(spacing: 0) {
             HStack {
                 Picker("Фильтр", selection: $query.filter) {
-                    ForEach(kind.filters) { Text($0.title).tag($0) }
+                    ForEach(kind.filters + (fields.isEmpty ? [] : [.fieldEmpty, .fieldFilled])) { Text($0.title).tag($0) }
                 }
                 .frame(width: 300)
                 if query.filter == .withSchema { SchemaTypePicker(session: session, selection: $query.schemaType) }
+                if [.fieldEmpty, .fieldFilled].contains(query.filter) {
+                    Picker("Поле", selection: $query.field) {
+                        Text("Любое").tag(Int?.none)
+                        ForEach(Array(fields.enumerated()), id: \.offset) { Text($1.title).tag(Int?.some($0)) }
+                    }
+                    .frame(maxWidth: 240)
+                }
                 TextField("Поиск по URL, title, H1", text: $query.search)
                     .textFieldStyle(.roundedBorder)
                     .frame(maxWidth: 360)
@@ -111,7 +120,7 @@ struct PagesTableView: View {
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
             ReadError(list.error)
-            LazyTable(list: list, columns: columns, selection: $selection, sort: $query.sort, saved: "columns.\(kind.rawValue)",
+            LazyTable(list: list, columns: columns, selection: $selection, sort: $query.sort, saved: savedColumns,
                       open: { Export.openInBrowser($0.rawURL) }) { PageContextMenu(row: $0) }
                 .overlay {
                     // Иначе «0 страниц» в старом обходе читалось бы как «разметки нет нигде» или «есть везде».
@@ -123,7 +132,7 @@ struct PagesTableView: View {
         .onAppear {
             // Вкладку уже открывали: её состояние живёт, пока открыт обход, и начальный фильтр на него не действует.
             if kind == .pages, let f = app.pagesFilterToShow {
-                (query.filter, query.schemaType) = (f, nil)
+                (query.filter, query.schemaType, query.field) = (f, nil, nil)
                 app.pagesFilterToShow = nil
             }
         }
@@ -136,10 +145,19 @@ struct PagesTableView: View {
         .onChange(of: app.exportTableRequest) { export() }
     }
 
-    private var columns: [PageTableKind.Column] {
+    /// Свои поля обхода – только на «Страницах». Из настроек, а не из файла: колонки таблица создаёт один раз, когда файл ещё может читаться.
+    private var fields: [CustomField] { kind == .pages ? session.config.customFields : [] }
+
+    /// У обхода со своими полями место и ширина колонок запоминаются отдельно: набор колонок другой, и общая запись портилась бы.
+    private var savedColumns: String { (["columns.\(kind.rawValue)"] + fields.map(\.title)).joined(separator: "|") }
+
+    private var columns: [LazyColumn<PageRow, PageSortKey>] {
         let summary = session.reader?.summary
-        return kind.columns(origin: session.displayOrigin, thresholds: summary?.thresholds ?? session.config.thresholds, weightScale: weightScale,
-                            graphPages: summary?.graph?.pages ?? 0)
+        var columns = kind.columns(origin: session.displayOrigin, thresholds: summary?.thresholds ?? session.config.thresholds, weightScale: weightScale,
+                                   graphPages: summary?.graph?.pages ?? 0).map(\.forPages)
+        // После URL, кода и индексируемости: дальше таблица шире окна.
+        if !fields.isEmpty { columns.insert(contentsOf: CustomField.columns(fields), at: 3) }
+        return columns
     }
 
     private func export() {

@@ -12,7 +12,7 @@ enum WindowRender {
     static let usage = """
     SEOpars --render-window <обход.seocrawl> <картинка.png> [обзор | страницы | мета | заголовки | ссылки | граф | редиректы | проблемы | сравнение]
                             [строка:<номер>] [инспектор:<вкладка>] [проверка:<id>] [по:<колонка>] [вниз] [цепочки]
-                            [фильтр:<id>] [выбрать:<пункт списка>] [инспектор-ниже:<точек>] [тз]
+                            [фильтр:<id>] [выбрать:<пункт списка>] [инспектор-ниже:<точек>] [тз] [sitemap]
                             [без-инспектора] [тёмная] [узкий] [замер] [без-проверок]
                             [до:<обход.seocrawl>] [ещё:<пункт списка>]… [выбор] – для вкладки «сравнение»
 
@@ -62,8 +62,8 @@ enum WindowRender {
             if probe.wait("подсказки", { !LinkGraphView.onScreen.isBusy }) { mark("подсказки") }
         }
         probe.settle()
-        if args.contains("тз") {
-            let png = Probe.png(of: BriefSheet(session: session).environment(model))
+        if args.contains("тз") || args.contains("sitemap") {
+            let png = args.contains("тз") ? Probe.png(of: BriefSheet(session: session).environment(model)) : Probe.png(of: SitemapSheet(session: session))
             return png.map { (try? $0.write(to: URL(fileURLWithPath: args[1]))) == nil ? 1 : 0 } ?? 1
         }
         if let item = option("выбрать") { probe.choose(item) }

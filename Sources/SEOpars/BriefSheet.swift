@@ -21,7 +21,7 @@ extension Export {
     }
 
     /// Свободное имя: «ТЗ-example.ru-2026-12-22», потом «… 2», «… 3». Занято и то, что ещё пишется (`ExportJobs`).
-    private static func newFolder(_ name: String, in dir: URL) -> URL {
+    static func newFolder(_ name: String, in dir: URL) -> URL {
         let names = (1...).lazy.map { $0 == 1 ? name : "\(name) \($0)" }
         let free = names.first { n in ![n, n + ".part"].contains { FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path) } }!
         return dir.appendingPathComponent(free, isDirectory: true)

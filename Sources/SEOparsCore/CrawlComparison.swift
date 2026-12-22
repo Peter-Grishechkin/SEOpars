@@ -21,6 +21,8 @@ public enum CompareStatus: String, CaseIterable, Sendable {
 public enum CompareField: Int, CaseIterable, Sendable {
     case status, redirect, indexability, canonical, metaRobots, title, description, h1, words, text
     case depth, inlinks, uniqueInlinks, outInternal, outExternal
+    /// Свои поля (P-1066), все вместе: в маске изменений на двадцать отдельных не хватило бы места.
+    case customFields
 
     public var title: String {
         switch self {
@@ -39,6 +41,7 @@ public enum CompareField: Int, CaseIterable, Sendable {
         case .uniqueInlinks: "Уникальные входящие"
         case .outInternal: "Исходящие внутренние"
         case .outExternal: "Исходящие внешние"
+        case .customFields: "Свои поля"
         }
     }
 }
@@ -145,6 +148,8 @@ public struct ComparePage: Sendable {
     public var inlinks: Int, uniqueInlinks: Int, outInternal: Int, outExternal: Int
     /// nil – страница не в графе ссылок.
     public var weight: Double?, weightRank: Int?
+    /// Свои поля; пусто – у обходов их нет, они разные или страницу обошла версия старше.
+    public var customFields: [(name: String, value: FieldValue)] = []
 
     public var statusText: String {
         switch state {
@@ -174,6 +179,7 @@ public struct ComparePage: Sendable {
         case .uniqueInlinks: String(uniqueInlinks)
         case .outInternal: String(outInternal)
         case .outExternal: String(outExternal)
+        case .customFields: customFields.map { "\($0.name): \(some($0.value.shown))" }.joined(separator: "; ")
         }
     }
 }
@@ -198,13 +204,18 @@ public struct CompareRow: Identifiable, Sendable {
 
     /// «было → стало»; у текста – «изменился»: сам он в файле обхода не хранится.
     public func change(_ field: CompareField) -> String {
-        field == .text ? "изменился" : "\(before?.text(field) ?? "") → \(after?.text(field) ?? "")"
+        // Только изменившиеся, каждое со своим названием.
+        if field == .customFields {
+            return zip(before?.customFields ?? [], after?.customFields ?? []).filter { $0.value.differs(from: $1.value) }
+                .map { was, now in "\(now.name): \(was.value.isEmpty ? "нет" : was.value.shown) → \(now.value.isEmpty ? "нет" : now.value.shown)" }.joined(separator: "; ")
+        }
+        return field == .text ? "изменился" : "\(before?.text(field) ?? "") → \(after?.text(field) ?? "")"
     }
     /// Изменения одной строкой. `only` – список одного поля.
     public func changesText(only: CompareField? = nil) -> String {
         if let only { return changed.contains(only) ? change(only) : "" }
         if status == .merged { return "с \(mergedInto)" }
-        return changed.map { "\($0.title): \(change($0))" }.joined(separator: "; ")
+        return changed.map { $0 == .customFields ? change($0) : "\($0.title): \(change($0))" }.joined(separator: "; ")
     }
 }
 
@@ -293,6 +304,8 @@ public final class CrawlComparison: @unchecked Sendable {
     public let options: Options
     public private(set) var summary = Summary()
     private let rewriter: URLRewriter?
+    /// Свои поля обходов одни и те же (P-1066): иначе сравнивать не с чем.
+    private let comparesFields: Bool
     private let old: Side, new: Side
     /// По id «после»: биты `CompareField` и `h1Spaces`.
     private let changes: Slots<UInt32>
@@ -332,6 +345,7 @@ public final class CrawlComparison: @unchecked Sendable {
         (self.before, self.after, self.options) = (before, after, options)
         let rewriter = options.rewriter
         self.rewriter = rewriter
+        comparesFields = !after.config.customFields.isEmpty && CustomField.isSame(before.config.customFields, after.config.customFields)
         old = try Side(before) { url in rewriter?.rewrite(url) ?? url }
         new = try Side(after) { $0 }
         old.match(new)
@@ -490,8 +504,8 @@ public final class CrawlComparison: @unchecked Sendable {
     private func compareFields() throws {
         let sql = """
             SELECT metrics.id, state, status, indexability, canonical_target, depth, inlinks, unique_inlinks, out_internal, out_external, word_count, content_hash, meta_robots,
-            title, description, h1, CASE WHEN status BETWEEN 300 AND 399 THEN (SELECT final_url FROM redirects WHERE redirects.id = metrics.id) END
-            FROM metrics LEFT JOIN pages ON pages.id = metrics.id WHERE
+            title, description, h1, CASE WHEN status BETWEEN 300 AND 399 THEN (SELECT final_url FROM redirects WHERE redirects.id = metrics.id) END,
+            \(comparesFields ? "custom_fields" : "NULL") FROM metrics LEFT JOIN pages ON pages.id = metrics.id WHERE
             """ + " "
         // В списке URL глубины нет, а входящие неполные.
         let hasDepth = before.summary.graph != nil && after.summary.graph != nil, percent = options.percent
@@ -528,6 +542,11 @@ public final class CrawlComparison: @unchecked Sendable {
                             if self.hasSameText(mb, ma) {
                                 check(.words, moved(10))
                                 check(.text, differ(11))
+                            }
+                            // NULL – страницу обошла версия без своих полей: что в них было, неизвестно.
+                            if !b.isNull(17), !a.isNull(17), differ(17) {
+                                func values(_ s: Statement) throws -> [FieldValue] { try c.after.decoder.decode([FieldValue].self, from: s.data(17) ?? Data()) }
+                                check(.customFields, zip(try values(b), try values(a)).contains { $0.differs(from: $1) })
                             }
                             check(.metaRobots, differ(12))
                             check(.title, differ(13))
@@ -689,6 +708,9 @@ public final class CrawlComparison: @unchecked Sendable {
             notes.append("Пороги проверок у обходов разные, для обоих взяты из «после»: числа проблем «до» могут не совпасть с теми, что видны в нём самом."
                 + (changed.isEmpty ? "" : " Отличаются: \(changed.joined(separator: ", "))."))
         }
+        if !comparesFields, !before.config.customFields.isEmpty, !after.config.customFields.isEmpty {
+            notes.append("Свои поля у обходов заданы по-разному и поэтому не сравниваются.")
+        }
         notes += gapNotes()
         summary.notes = notes
         summary.settings = Self.differences(before.config, after.config, start: (start, to), comparesText: !old.has(.wholeText) && !new.has(.wholeText))
@@ -765,6 +787,7 @@ public final class CrawlComparison: @unchecked Sendable {
         add("Игнорируемые параметры") { list($0.ignoredParams.sorted()) }
         // У правил и заголовков свои id: одинаковые по смыслу они были бы не равны.
         add("Переписывание адресов") { list($0.rewriteRules.map(\.summary) + ($0.lowercaseURLs ? ["нижний регистр"] : [])) }
+        add("Свои поля") { list($0.customFields.map(\.summary)) }
         add("Не загружались файлы") { list($0.skipExtensions.sorted()) }
         add("Предел размера страницы") { "\($0.maxBodyBytes / 1024 / 1024) МБ" }
         add("Тайм-аут") { "\($0.timeoutSeconds) с" }
@@ -861,32 +884,36 @@ public final class CrawlComparison: @unchecked Sendable {
     private func row(_ id: Int32, _ c: Connections) throws -> CompareRow? {
         let status = status(id)
         if let page = Self.beforeId(id) {
-            guard let was = try Self.page(page, c.before) else { return nil }
+            guard let was = try self.page(page, c.before) else { return nil }
             var row = CompareRow(id: id, status: status, before: was)
             if status == .merged { row.mergedInto = URLNormalizer.display(try c.after.url(-2 - old.partner[Int(page)])) }
             return row
         }
-        guard let now = try Self.page(id, c.after) else { return nil }
+        guard let now = try self.page(id, c.after) else { return nil }
         guard status == .both else { return CompareRow(id: id, status: status, after: now) }
         let mask = changes[Int(id)]
-        return CompareRow(id: id, status: status, before: try Self.page(new.partner[Int(id)], c.before), after: now,
+        return CompareRow(id: id, status: status, before: try self.page(new.partner[Int(id)], c.before), after: now,
                           changed: CompareField.allCases.filter { mask & (1 << UInt32($0.rawValue)) != 0 })
     }
 
-    private static func page(_ id: Int32, _ c: CrawlConnection) throws -> ComparePage? {
-        try c.first("""
+    private func page(_ id: Int32, _ c: CrawlConnection) throws -> ComparePage? {
+        let fields = comparesFields ? after.config.customFields : []
+        return try c.first("""
             SELECT url, state, status, indexability, (SELECT u.url FROM urls u WHERE u.id = canonical_target) AS canonical_url, meta_robots, title, description, h1, word_count, depth,
-            inlinks, unique_inlinks, out_internal, out_external, weight, weight_rank, (SELECT final_url FROM redirects WHERE redirects.id = metrics.id) AS final_url
+            inlinks, unique_inlinks, out_internal, out_external, weight, weight_rank, (SELECT final_url FROM redirects WHERE redirects.id = metrics.id) AS final_url,
+            \(comparesFields ? "custom_fields" : "NULL AS custom_fields")
             FROM metrics LEFT JOIN pages ON pages.id = metrics.id LEFT JOIN urls ON urls.id = metrics.id WHERE metrics.id = ?
             """, [id]) { r in
             func shown(_ name: String) -> String { r.string(name).map(URLNormalizer.display) ?? "" }
             let status = r.int("status") ?? 0, robots = try r.data("meta_robots").map { try c.decoder.decode([String].self, from: $0) } ?? []
+            let values = try r.data("custom_fields").map { try c.decoder.decode([FieldValue].self, from: $0) } ?? []
             return ComparePage(
                 id: id, url: shown("url"), state: r.string("state").flatMap(PageState.init(rawValue:)) ?? .failed, status: status,
                 indexability: Indexability(code: r.string("indexability") ?? "", status: status), redirect: shown("final_url"), canonical: shown("canonical_url"),
                 metaRobots: robots.joined(separator: "; "), title: r.string("title"), description: r.string("description"), h1: r.string("h1"), words: r.int("word_count"),
                 depth: r.int("depth"), inlinks: r.int("inlinks") ?? 0, uniqueInlinks: r.int("unique_inlinks") ?? 0, outInternal: r.int("out_internal") ?? 0,
-                outExternal: r.int("out_external") ?? 0, weight: r.int("weight_rank") == nil ? nil : r.double("weight"), weightRank: r.int("weight_rank"))
+                outExternal: r.int("out_external") ?? 0, weight: r.int("weight_rank") == nil ? nil : r.double("weight"), weightRank: r.int("weight_rank"),
+                customFields: zip(fields, values).map { ($0.title, $1) })
         }
     }
 
@@ -903,12 +930,12 @@ public final class CrawlComparison: @unchecked Sendable {
     /// Страницы под `query`, по умолчанию – все, у которых есть отличия.
     public func writePages(_ query: CompareQuery = CompareQuery(), to url: URL, delimiter: CSVDelimiter = .semicolon) throws {
         let c = try Connections(self)
-        try CSVWriter.write(columns: Self.columns, delimiter: delimiter, to: url) { write in
+        try CSVWriter.write(columns: Self.columns(withFields: comparesFields), delimiter: delimiter, to: url) { write in
             for id in try order(query) { if let r = try row(id, c) { try write(r) } }
         }
     }
 
-    private static let columns: [CSVColumn<CompareRow>] = {
+    private static func columns(withFields: Bool) -> [CSVColumn<CompareRow>] {
         @Sendable func number(_ page: ComparePage?, _ value: (ComparePage) -> Int) -> String { page.map { String(value($0)) } ?? "" }
         @Sendable func weight(_ page: ComparePage?, _ d: CSVDelimiter) -> String { page?.weight.map { d.decimal(WeightScale.average.format($0, pages: 0)) } ?? "" }
         return [
@@ -916,11 +943,11 @@ public final class CrawlComparison: @unchecked Sendable {
             .init("Код до") { $0.before?.statusText ?? "" }, .init("Код после") { $0.after?.statusText ?? "" },
             .init("Уникальные входящие до") { number($0.before, \.uniqueInlinks) }, .init("Уникальные входящие после") { number($0.after, \.uniqueInlinks) },
             .init("Что изменилось") { $0.changed.map(\.title).joined(separator: ", ") },
-        ] + CompareField.allCases.map { field in .init(field.title) { $0.changed.contains(field) ? $0.change(field) : "" } } + [
+        ] + CompareField.allCases.filter { withFields || $0 != .customFields }.map { field in .init(field.title) { $0.changed.contains(field) ? $0.change(field) : "" } } + [
             .init("Вес до", byDelimiter: { weight($0.before, $1) }), .init("Вес после", byDelimiter: { weight($0.after, $1) }),
             .init("Место до") { $0.before?.weightRank.map(String.init) ?? "" }, .init("Место после") { $0.after?.weightRank.map(String.init) ?? "" },
         ]
-    }()
+    }
 
     /// Проверка, статус, адрес. Проверка без данных в одном из обходов – строкой без адреса.
     public func writeIssues(to url: URL, delimiter: CSVDelimiter = .semicolon) throws {

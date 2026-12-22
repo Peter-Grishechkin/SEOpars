@@ -13,6 +13,7 @@ enum SchemaV2 {
         ("text_sketch", "BLOB"),  // P-747-7, формат – TextSketch
         ("anchor_ids", "BLOB"), ("fragment_links", "TEXT"),  // P-747-9, формат – PageAnchors и JSON [{"t": id цели, "f": якорь}]
         ("schema_types", "TEXT"), ("schema_faults", "TEXT"), ("jsonld_errors", "TEXT"),  // P-1065: SchemaTypes.packed (пусто – разметки нет), JSON SchemaFault и JSONLDError
+        ("custom_fields", "TEXT"),  // P-1066: JSON FieldValue в порядке полей из настроек обхода
     ]
 
     /// Дописывает в `pages` колонки из `addedColumns`, которых в файле нет. Вызывать внутри транзакции.
@@ -125,6 +126,7 @@ enum SchemaV2 {
             "total_words": h?.totalWords, "content_area_empty": h?.contentAreaIsEmpty, "text_sketch": h?.textSketch,
             "anchor_ids": h?.anchorIds, "fragment_links": try json(h?.fragmentLinks),
             "schema_types": h?.schemaTypes?.packed, "schema_faults": try json(h?.schemaFaults), "jsonld_errors": try json(h?.jsonLDErrors),
+            "custom_fields": try json(h?.customFields),
 
             "url_key": key(CrawlAnalyzer.variantKey(p.url)),
             "title_length": h?.title?.count, "title_key": textKey(h?.title),
@@ -223,6 +225,7 @@ enum SchemaV2 {
         h.schemaTypes = r.string("schema_types").map(SchemaTypes.init(packed:))
         h.schemaFaults = try list("schema_faults")
         h.jsonLDErrors = try list("jsonld_errors")
+        if r.string("custom_fields") != nil { h.customFields = try list("custom_fields") }
         p.html = h
         return p
     }

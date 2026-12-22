@@ -9,10 +9,11 @@ let usage = """
   seopars-cli crawl <адрес> [ключи]                 обойти сайт
   seopars-cli resume <файл.seocrawl> [--csv папка] [--delay MS] [--threads N] [--header "Имя: значение"]
                      [--user ЛОГИН]                 продолжить прерванный обход, можно с другой скоростью
-  seopars-cli report <файл.seocrawl> [--csv папка] [--weights список.txt] [--brief ТЗ.md]
+  seopars-cli report <файл.seocrawl> [--csv папка] [--weights список.txt] [--brief ТЗ.md] [--sitemap папка]
                                                     итог обхода, выгрузка CSV; с --weights – отчёт
                                                     по весам для адресов из файла (weights.csv),
-                                                    с --brief – ТЗ по найденным проблемам
+                                                    с --brief – ТЗ по найденным проблемам,
+                                                    с --sitemap – sitemap.xml из индексируемых страниц
   seopars-cli compare <до.seocrawl> <после.seocrawl> [--csv папка] [ключи]
                                                     что изменилось между двумя обходами одного сайта;
                                                     файлы обходов не меняются
@@ -37,6 +38,11 @@ let usage = """
   --lowercase        приводить адреса к нижнему регистру
   --content-exclude LIST                что не считать текстом страницы: теги, .классы и #id через запятую
                                         («\(defaults.contentExclusion.summary)»), "" – считать весь текст
+  --field 'ИМЯ=>ЧТО ИСКАТЬ[=>ЧТО БРАТЬ]' своё поле со страниц, до \(CustomField.maxCount) ключей: колонка в pages.csv. Искать – CSS-селектор по всей
+                                        странице или регулярка по исходному HTML между «/»; брать – текст (по умолчанию),
+                                        @атрибут или count, число совпадений. Совпадений несколько – берётся первое:
+                                        'Цена=>.price', 'Артикул=>[itemprop=sku]=>@content', 'Отзывов=>.review=>count',
+                                        'Цена=>/"price":\\s*"?([\\d.]+)/' – из JSON-LD, значение – первая группа
   --list FILE        обойти адреса из файла, по одному в строке; адрес тогда не нужен
   --out FILE         файл обхода; без ключа – новый .seocrawl в текущей папке
   --csv DIR          после обхода выгрузить CSV в папку
@@ -62,6 +68,9 @@ let usage = """
                      в issue-….csv рядом, поэтому удобнее новая папка: --brief тз/тз.md. Готовые файлы не перезаписываются
   --brief-for all|developer|content     кому: всем, программисту или контент-менеджеру (all)
   --brief-notices    добавить в ТЗ замечания
+  --sitemap DIR      создать sitemap.xml в папке: индексируемые HTML-страницы с кодом 200 хоста, с которого начат обход. Больше
+                     50 000 адресов или 50 МБ – несколько файлов и их индекс. Готовый sitemap в папке не перезаписывается
+                     (у crawl тот же ключ – адрес, откуда sitemap прочитать)
 
 Ключи compare:
   --csv DIR          compare-pages.csv – новые, пропавшие и изменившиеся страницы, «было → стало»;
@@ -178,6 +187,16 @@ func shown(_ address: String) -> String { CrawlConfig.hasCredentials(address) ? 
     return rules
 }
 
+/// `--field 'имя=>что искать=>что брать'`, сколько задано. Сам набор проверяет `Crawler.startProblem`.
+@MainActor func fieldOptions() -> [CustomField] {
+    var fields: [CustomField] = []
+    while let v = option("--field") {
+        guard let field = CustomField(argument: v) else { fail("Неверное значение --field: \(v). Нужно 'имя=>селектор' или 'имя=>/регулярка/'.\(helpHint)") }
+        fields.append(field)
+    }
+    return fields
+}
+
 /// То, что осталось после ключей: адрес или файл. Ключ, который никто не забрал, – ошибка,
 /// а не адрес «https://--ключ» с новым файлом обхода (P-8).
 @MainActor func positional() -> String? { positionals(1).first }
@@ -219,7 +238,8 @@ func runCrawler(_ crawler: Crawler) async {
 /// Итог по файлу обхода, без загрузки в память (P-433). `afterCrawl` – сразу после crawl и resume: результаты анализа сохраняются в файл, а подсказка
 /// про закрытый сайт уже была среди сообщений обхода. Команда `report` чужой файл не меняет: если результатов в нём нет, они считаются
 /// во временную базу.
-func report(_ file: URL, csvDir: String?, weightsList: String? = nil, brief: (path: String, audience: BriefAudience, notices: Bool)? = nil, afterCrawl: Bool = false) throws {
+func report(_ file: URL, csvDir: String?, weightsList: String? = nil, brief: (path: String, audience: BriefAudience, notices: Bool)? = nil, sitemapDir: String? = nil,
+            afterCrawl: Bool = false) throws {
     // Список адресов читается до анализа: ошибка в пути – сразу, а не после расчёта. С ТЗ – то же.
     let list = weightsList.map(readAddressList)
     if let path = brief?.path, FileManager.default.fileExists(atPath: path) { fail("Файл уже существует: \(path)") }
@@ -256,6 +276,13 @@ func report(_ file: URL, csvDir: String?, weightsList: String? = nil, brief: (pa
         let url = URL(fileURLWithPath: brief.path)
         let csv = try export.writeBrief(IssueID.allCases.filter { brief.audience.includes($0) && (brief.notices || $0.isInBriefByDefault) }, to: url)
         print("ТЗ: \(url.path)" + (csv.isEmpty ? "" : ", полные списки страниц рядом: \(csv.joined(separator: ", "))"))
+    }
+    if let sitemapDir {
+        let out = URL(fileURLWithPath: sitemapDir, isDirectory: true)
+        let (plan, files) = try export.writeSitemap(to: out)
+        print("Sitemap: адресов \(plan.pages), файлов \(files.count) – \(out.appendingPathComponent(files[0]).path)")
+        for w in plan.warnings { print("  Внимание: \(w)") }
+        for n in plan.notes + [plan.placement] { print("  \(n)") }
     }
     guard let dir = csvDir else { return }
     let out = URL(fileURLWithPath: dir, isDirectory: true)
@@ -328,6 +355,7 @@ do {
                 fail("Неверное значение --content-exclude: \(bad). Нужны имена тегов, .классы и #id через запятую, а не селекторы.\(helpHint)")
             }
         }
+        cfg.customFields = fieldOptions()
         if let listFile = option("--list") {
             cfg.mode = .list
             cfg.listURLs = readAddressList(listFile)
@@ -377,11 +405,11 @@ do {
 
     case "report":
         let csv = option("--csv")
-        let weights = option("--weights")
+        let weights = option("--weights"), sitemap = option("--sitemap")
         let brief = option("--brief"), audience = choiceOption("--brief-for", BriefAudience.allCases), notices = flag("--brief-notices")
         if brief == nil, audience != nil || notices { fail("Ключи --brief-for и --brief-notices – только вместе с --brief.\(helpHint)") }
         guard let path = positional() else { fail("Не указан файл.\(helpHint)") }
-        try report(URL(fileURLWithPath: path), csvDir: csv, weightsList: weights, brief: brief.map { ($0, audience ?? .all, notices) })
+        try report(URL(fileURLWithPath: path), csvDir: csv, weightsList: weights, brief: brief.map { ($0, audience ?? .all, notices) }, sitemapDir: sitemap)
 
     case "compare":
         let csv = option("--csv"), rules = rewriteOptions(), percent = intOption("--percent", min: 0)

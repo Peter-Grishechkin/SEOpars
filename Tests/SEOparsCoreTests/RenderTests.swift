@@ -313,7 +313,7 @@ import Testing
         #expect(page.rows[0].rendered == "Заголовок из закрытого API", "\(page.rows)")
     }
 
-    static func startFixture() throws -> (Process, port: Int) {
+    nonisolated static func startFixture() throws -> (Process, port: Int) {
         let port = Int.random(in: 20_000...60_000)
         let fixture = Process()
         fixture.executableURL = URL(fileURLWithPath: "/usr/bin/python3")

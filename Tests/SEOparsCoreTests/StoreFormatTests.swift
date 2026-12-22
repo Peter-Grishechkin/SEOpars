@@ -84,6 +84,7 @@ enum V1File {
         h.schemaTypes = SchemaTypes(jsonLD: ["Product", "Offer"], microdata: ["BreadcrumbList"])
         h.schemaFaults = [SchemaFault(type: "Offer", field: "price", source: [.google, .yandex], microdata: true, count: 2)]
         h.jsonLDErrors = [JSONLDError(block: 2, line: 14, column: 5, inPage: true, reason: .comma)]
+        h.customFields = [FieldValue("1 290 ₽", matches: 2), FieldValue(), FieldValue("", matches: 1), .stopped]
         h.totalWords = 400
         h.contentAreaIsEmpty = true
         h.textSketch = Data([0, 1, 255])

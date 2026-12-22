@@ -21,7 +21,7 @@ import Testing
     static func writeOld(_ table: CrawlExport.Table, _ p: Pair, _ d: CSVDelimiter, _ scale: WeightScale, to url: URL) throws {
         let rows = PageRow.build(p.data, p.analysis), t = p.data.config.thresholds
         switch table {
-        case .pages: try CSVWriter.write(rows, columns: CSVColumns.pages(scale: scale, graphPages: p.analysis.pageRank?.graph.nodeCount ?? 0), delimiter: d, to: url)
+        case .pages: try CSVWriter.write(rows, columns: CSVColumns.pages(scale: scale, graphPages: p.analysis.pageRank?.graph.nodeCount ?? 0, fields: p.data.config.customFields), delimiter: d, to: url)
         case .meta: try CSVWriter.write(rows, columns: CSVColumns.meta, delimiter: d, to: url)
         case .headings: try CSVWriter.write(rows, columns: CSVColumns.headings, delimiter: d, to: url)
         case .headingOutline: try CSVColumns.writeHeadingOutline(p.data, delimiter: d, to: url)
@@ -95,7 +95,7 @@ import Testing
                     withTypes += 1
                     try Self.same("\(type), seed \(seed)", in: dir, { try export.writePages(export.pageColumns, ids: p.reader.order(filter: .withSchema, schemaType: type, sort: sort), to: $0) }, {
                         let shown = CrawlReaderTests.displayed(rows, .withSchema, "", sort, t).filter { p.data.page($0.id)?.html?.schemaTypes?.contains(type) == true }
-                        try CSVWriter.write(shown, columns: CSVColumns.pages(scale: .average, graphPages: p.analysis.pageRank?.graph.nodeCount ?? 0), to: $0)
+                        try CSVWriter.write(shown, columns: CSVColumns.pages(scale: .average, graphPages: p.analysis.pageRank?.graph.nodeCount ?? 0, fields: p.data.config.customFields), to: $0)
                     })
                 }
 

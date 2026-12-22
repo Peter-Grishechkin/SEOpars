@@ -38,6 +38,7 @@ import Testing
     static func crawl(_ seed: Int) -> CrawlData {
         var d = StoreAnalyzerTests.random(UInt64(seed))
         d.robotsText = "User-agent: *\nDisallow: /p\nDisallow: /cat"
+        if seed % 3 > 0 { d.config.customFields = [CustomField(name: "Цена", pattern: ".price"), CustomField(name: "Код", pattern: ".sku")] }
         let titles = ["Стр. 10", "Стр. 2", "стр. 2", "Ёлка", "елка", "Елка", "й", "Й", "Zebra", "apple", "«Чай»", " чай", "чай", "2020", "", "Чай, шу", "=1+1", "a\"b;c\nd", String(repeating: "Очень длинный заголовок ", count: 8)]
         for i in d.pages.indices {
             let n = (i * 7 + seed) % 97
@@ -46,6 +47,11 @@ import Testing
             d.pages[i].sizeBytes = n * 333
             if d.pages[i].state == .failed, n % 2 == 0 { d.pages[i].error = "Истекло время ожидания" }
             d.pages[i].html?.titles = n % 9 == 0 ? [] : [titles[n % titles.count]] + (n % 5 == 0 ? ["второй"] : [])
+            // P-1066: часть страниц обошла версия без своих полей.
+            if seed % 3 > 0, n % 11 > 0 {
+                d.pages[i].html?.customFields = [[FieldValue(), FieldValue("", matches: 1), FieldValue("\(n * 37) ₽", matches: 1), FieldValue("от 1 \(100 + n),5 ₽", matches: 3),
+                                                  FieldValue("По запросу", matches: 1), .stopped][n % 6], n % 4 == 0 ? FieldValue() : FieldValue(titles[n % titles.count], matches: 1)]
+            }
             if n % 3 == 0 { d.pages[i].html?.headings.insert(Heading(level: 1, text: titles[(n % 2 == 0 ? n : n / 3) % titles.count]), at: 0) }
         }
         return d
@@ -110,6 +116,8 @@ import Testing
         case .headingIssues: return !r.headingIssues.isEmpty
         case .withSchema: return !["", "нет", "не прочитана"].contains(r.schemaTypes)
         case .noSchema: return r.schemaTypes == "нет"
+        case .fieldEmpty: return r.customFields?.contains { $0.shown.isEmpty } == true
+        case .fieldFilled: return r.customFields?.contains { !["", "не посчитано"].contains($0.shown) } == true
         }
     }
 
@@ -203,6 +211,12 @@ import Testing
             for issue in IssueID.allCases {
                 #expect(try p.reader.order(issue: issue, sort: [.init(.url)]) == Self.displayed(rows, .all, "", [.init(.url)], t).map(\.id)
                     .filter { p.analysis.issues[issue]?.contains($0) == true })
+            }
+            // Фильтр по своему полю (P-1066).
+            for i in p.data.config.customFields.indices {
+                let values = rows.map { $0.customFields?[i].shown }
+                #expect(try p.reader.order(filter: .fieldEmpty, field: i, sortedBy: []) == zip(rows, values).filter { $1 == "" }.map(\.0.id))
+                #expect(try p.reader.order(filter: .fieldFilled, field: i, sortedBy: []) == zip(rows, values).filter { $1 != nil && $1 != "" && $1 != "не посчитано" }.map(\.0.id))
             }
             // Фильтр по типу schema.org и список типов для него (P-1065).
             for (type, pages) in try p.reader.schemaTypes() {

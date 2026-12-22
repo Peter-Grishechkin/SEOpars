@@ -6,7 +6,7 @@ HTML с неверным Content-Type, ошибки разметки head и bod
 ошибки исходящих ссылок и анкоров, адреса с ошибками, область контента, почти дубли текста, битые якоря, текст сразу после закрытого блока.
 С главной не связаны, начинать обход с них: /rewrite/ – адреса с лишним параметром, /guard/ – доступ по заголовку или cookie,
 /bots/ – 403 поисковым роботам, /filters/ – адрес, тяжёлый для регулярок, /members/ – открытая страница со ссылками на закрытый раздел,
-/schema/ – микроразметка schema.org, /locked/ – раздел за логином и паролем.
+/schema/ – микроразметка schema.org, /shop/ – товары с ценой и артикулом для своих полей, /locked/ – раздел за логином и паролем.
 Запуск: python3 -I fixture_server.py [порт] [страниц в /gen/, по умолчанию 5000] [stand] [v2]
 stand – закрытый стенд: весь сайт за логином и паролем, robots.txt – «Disallow: /», все ответы – с X-Robots-Tag: noindex.
 v2 – тот же сайт «после релиза», для сравнения обходов: по странице на изменение, `VERSION_2`."""
@@ -405,9 +405,24 @@ SCHEMA = {
     "local-business": ld('{"@context": "https://schema.org", "@type": "Dentist", "name": "Клиника", "url": "/", "telephone": "+7 495 000-00-00"}'),
 }
 
+# P-1066: свои поля. Наличие – в <header>, вне области контента; цена – текстом с неразрывными пробелами и в JSON-LD, артикул – в атрибуте. У /shop/oolong две цены
+# и три отзыва, у /shop/gaba цена «от» и с копейками, у /shop/request – словами, у /shop/no-price цены и артикула нет, а блок наличия пуст.
+def product(name, price, sku, stock="В наличии", ld_price=None, reviews=0):
+    data = ld('{"@context": "https://schema.org", "@type": "Product", "name": "%s", "sku": "%s", "offers": {"@type": "Offer", "price": "%s", "priceCurrency": "RUB"}}' % (name, sku, ld_price)) if ld_price else ""
+    return f'''<header><span class="stock">{stock}</span></header><div class="product"{f' data-sku="{sku}"' if sku else ""}>{price}</div>''' + '<p class="review">Отзыв</p>' * reviews + data
+
+SHOP = {
+    "puer": product("Пуэр", '<span class="price">1&nbsp;290&nbsp;₽</span>', "PU-0012", ld_price="1290.00"),
+    "oolong": product("Улун", '<s class="price">1&nbsp;100&nbsp;₽</s> <span class="price">900&nbsp;₽</span>', "OO-0002", ld_price="900.00", reviews=3),
+    "gaba": product("Габа", '<span class="price">от 2&nbsp;450,50 ₽</span>', "GA-0103", stock="Под заказ", ld_price="2450.50", reviews=1),
+    "request": product("Набор", '<span class="price">По запросу</span>', "NA-0001", stock="Под заказ"),
+    "no-price": product("Пиала", "", "", stock=""),
+}
+
 # P-1064: вторая версия сайта. /catalog/phones – другой title, /h1-long – короткий H1 вместо длинного, /near-clean – редирект, /h2-long удалена,
-# а на её месте в ссылках главной – новая /fresh. Обычный обход (без v2) от этого не меняется.
+# а на её месте в ссылках главной – новая /fresh. У /shop/puer другая цена. Обычный обход (без v2) от этого не меняется.
 if VERSION_2:
+    SHOP["puer"] = SHOP["puer"].replace("1&nbsp;290", "1&nbsp;190").replace("1290.00", "1190.00")
     def edit(path, old, new):
         code, html, ctype = ROUTES[path]
         assert old in html, path
@@ -418,6 +433,9 @@ if VERSION_2:
     del ROUTES["/h2-long"]
     ROUTES["/fresh"] = (200, page("Новая страница второй версии сайта SEOpars", "Новая страница", LOREM), "text/html; charset=utf-8")
     ROUTES["/near-clean"] = (301, "/about/", None)
+
+# P-1068: настоящие даты правки у трёх страниц, у /headings – текущее время, как у страницы, которую сервер собирает на лету.
+LAST_MODIFIED = {"/about/": "Mon, 02 Mar 2026 05:06:07 GMT", "/catalog/phones": "Tue, 10 Nov 2026 12:30:00 GMT", "/orphan": "Fri, 20 Feb 2026 08:00:00 GMT", "/headings": None}
 
 RATE_LOCK, RATE_SEEN = threading.Lock(), set()
 
@@ -490,6 +508,11 @@ class H(BaseHTTPRequestHandler):
             links = '<a href="/schema/">Назад</a>' if name else "".join(f'<a href="/schema/{n}">Разметка {n}</a> ' for n in SCHEMA)
             body = page(f"Микроразметка {name or 'главная'} – тестовый сайт SEOpars", f"Микроразметка {name or 'главная'}", LOREM + links + SCHEMA.get(name, ""), bare=True)
             return self.send(200, with_canonical(path, body), "text/html; charset=utf-8")
+        if path == "/shop/" or path.startswith("/shop/") and path[len("/shop/"):] in SHOP:
+            name = path[len("/shop/"):]
+            links = '<a href="/shop/">Назад</a>' if name else "".join(f'<a href="/shop/{n}">Товар {n}</a> ' for n in SHOP)
+            body = page(f"Товар {name or 'главная'} – тестовый сайт SEOpars", f"Товар {name or 'главная'}", LOREM + links + SHOP.get(name, ""), bare=True)
+            return self.send(200, with_canonical(path, body), "text/html; charset=utf-8")
         if path.startswith("/members/"):
             if path != "/members/": return self.send(403, "<h1>403</h1>", "text/html")
             return self.send(200, page("Открытая страница с закрытым разделом – тестовый сайт SEOpars", "Закрытый раздел",
@@ -502,7 +525,7 @@ class H(BaseHTTPRequestHandler):
             if 300 <= code < 400: return self.send(code, "", "text/html", {"Location": body})
             if path.startswith("/deep"): time.sleep(0.05)
             if code == 200 and isinstance(body, str): body = with_canonical(path, body)
-            return self.send(code, body, ctype)
+            return self.send(code, body, ctype, {"Last-Modified": LAST_MODIFIED[path] or self.date_time_string()} if path in LAST_MODIFIED else None)
         return self.send(404, page("404", "Не найдено", ""), "text/html; charset=utf-8")
 
 ThreadingHTTPServer(("127.0.0.1", PORT), H).serve_forever()

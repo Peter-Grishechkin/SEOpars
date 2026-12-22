@@ -63,6 +63,7 @@ import Testing
         (["report", "nope.seocrawl", "--brief-for", "content"], "только вместе с --brief"),
         (["report", "nope.seocrawl", "--brief-notices"], "только вместе с --brief"),
         (["report", "nope.seocrawl", "--brief", "тз.md", "--brief-for", "seo"], "Неверное значение --brief-for: seo. Допустимые: all, developer, content."),
+        (["report", "nope.seocrawl", "--sitemap"], "У ключа --sitemap нет значения"),
         (["compare", "a.seocrawl"], "Нужны два файла: обход «до» и обход «после»."),
         (["compare", "a.seocrawl", "b.seocrawl", "c.seocrawl"], "Лишний аргумент: c.seocrawl"),
         (["compare", "a.seocrawl", "b.seocrawl", "--rewrite", "^http://"], "Неверное значение --rewrite: ^http://"),
@@ -81,6 +82,9 @@ import Testing
         (["crawl", "https://example.com/", "--exclude", "/ok/", "--exclude", "(amp"], "Ошибка в регулярном выражении --exclude: (amp"),
         (["crawl", "https://example.com/", "--content-exclude", "nav, div > a"], "Неверное значение --content-exclude: div > a"),
         (["crawl", "https://example.com/", "--content-exclude", "", "--foo"], "Неизвестный ключ: --foo"),
+        (["crawl", "https://example.com/", "--field", ".price"], "Неверное значение --field: .price. Нужно 'имя=>селектор'"),
+        (["crawl", "https://example.com/", "--field", "Цена=>.a", "--field", "цена=>.b"], "Поле «цена» задано дважды"),
+        (["crawl", "https://example.com/", "--field", "Цена=>/(a/"], "Поле «Цена»: ошибка в регулярном выражении: (a"),
         (["crawl", "--list", "нет.txt"], "Не читается список адресов: нет.txt"),
         // Файла обхода нет, а ошибка – про ключ: значит, ключи проверены до его открытия.
         (["resume", "nope.seocrawl", "--delay", "abc"], "Неверное значение --delay: abc"),
