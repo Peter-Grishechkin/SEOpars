@@ -98,8 +98,11 @@ public final class MemoryVault: HeaderVault {
     }
 
     public func value(site: String, name: String) throws -> String? {
-        let own = values.withLock { $0["\(site) \(name.lowercased())"] ?? $0[name.lowercased()] }
-        return try own ?? fallback?.value(site: site, name: name)
+        if let own = values.withLock({ $0["\(site) \(name.lowercased())"] ?? $0[name.lowercased()] }) { return own }
+        // Прочитанное запоминается: второй раз Связка разрешения не спросит.
+        guard let value = try fallback?.value(site: site, name: name) else { return nil }
+        try save(value, site: site, name: name)
+        return value
     }
 
     public func save(_ value: String, site: String, name: String) throws {

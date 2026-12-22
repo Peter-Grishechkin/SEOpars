@@ -270,7 +270,7 @@ struct ZoneRulesSection: View {
                         .accessibilityLabel("Удалить правило")
                 }
                 if !rule.selector.isEmpty, let error = HTMLAnalyzer.selectorError(rule.selector) {
-                    Text(error).font(.caption).foregroundStyle(.red)
+                    Text(error).font(.caption).foregroundStyle(StatusColor.error)
                 }
             }
             Button("Добавить правило") { rules.append(ZoneRule(zone: .header, selector: "")) }
@@ -372,7 +372,7 @@ struct LinesEditor: View {
                 // Список сменился снаружи: «Сбросить настройки».
                 .onChange(of: lines) { _, new in if Self.parse(text) != new { text = new.joined(separator: "\n") } }
             if isRegex, let bad = lines.first(where: { (try? NSRegularExpression(pattern: $0)) == nil }) {
-                Text("Ошибка в выражении: \(bad)").font(.caption).foregroundStyle(.red)
+                Text("Ошибка в выражении: \(bad)").font(.caption).foregroundStyle(StatusColor.error)
             }
         }
         .onAppear { text = lines.joined(separator: "\n") }

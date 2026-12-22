@@ -5,7 +5,7 @@ windows-1251, utm, дубли по слэшу и регистру, сирота,
 HTML с неверным Content-Type, ошибки разметки head и body, содержимое, которое рисует JavaScript,
 ошибки исходящих ссылок и анкоров, адреса с ошибками, область контента, почти дубли текста, битые якоря, текст сразу после закрытого блока.
 С главной не связаны, начинать обход с них: /rewrite/ – адреса с лишним параметром, /guard/ – доступ по заголовку или cookie,
-/bots/ – 403 поисковым роботам, /members/ – открытая страница со ссылками на закрытый раздел.
+/bots/ – 403 поисковым роботам, /filters/ – адрес, тяжёлый для регулярок, /members/ – открытая страница со ссылками на закрытый раздел.
 Запуск: python3 -I fixture_server.py [порт] [страниц в /gen/, по умолчанию 5000]"""
 import gzip, random, sys, threading, time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -217,10 +217,12 @@ ROUTES["/anchors-clean"] = (200, page("Якоря без ошибок – тес
 ROUTES["/anchors-broken"] = (200, page("Битые якоря – тестовый сайт SEOpars", "Битые якоря", LOREM + ANCHORS_OK.replace(">Раздел</h2>", ">Раздел с битым оглавлением</h2>")
     + '<a href="/about/#net-takogo">Якоря нет</a> <a href="#staryj-razdel">Пункт оглавления</a>', h2=False), "text/html; charset=utf-8")
 
-# P-747-20: текст сразу после закрытого блока. Слов в области контента – 13: H1 – 3, «один … восемь» – 8,
-# «100900» – 1 (зачёркнутое в браузере строчное, пробела после него нет), H2 – 1. Раньше «дватри», «пятьшесть» и «семьвосемь» были одним словом.
-ROUTES["/glued"] = custom("Текст после закрытого блока", "<main><h1>Текст после блока</h1><p>один два</p>три четыре<ul><li>пять</li></ul>шесть "
-    "<div>семь</div><span>восемь</span> <s>100</s>900 <h2>Раздел</h2></main>")
+# P-747-20: текст сразу после закрытого блока. Слов в области контента – 18: H1 – 3, «один … восемь» – 8,
+# «100900» – 1 (зачёркнутое в браузере строчное, пробела после него нет), ссылки – 5, H2 – 1. Раньше «дватри», «пятьшесть» и «семьвосемь»
+# были одним словом. P-747-21: H1 – «Текст после блока», а не «Текстпосле блока», анкоры – «Чай 300 ₽» и «Глубина пять»: <b> слово не рвёт.
+ROUTES["/glued"] = custom("Текст после закрытого блока", "<main><h1><div>Текст</div>после блока</h1><p>один два</p>три четыре<ul><li>пять</li></ul>шесть "
+    '<div>семь</div><span>восемь</span> <s>100</s>900 <a href="/about/"><div>Чай</div>300 ₽</a> <a href="/deep5">Глу<b>бина</b><br>пять</a> '
+    '<a href="/">Главная</a> <h2>Раздел</h2></main>')
 
 # № 112: без <head> и <body> — HTML это разрешает, проверка отмечает.
 ROUTES["/no-head-body"] = (200, f"""<!doctype html><html lang="ru"><meta charset="utf-8">
@@ -336,6 +338,9 @@ REWRITE = {
     "/rewrite/sale/": '<a href="/rewrite/list?PAGEN_1=1">Список</a>',
 }
 
+# P-747-22: /filters/ ссылается на адрес, на котором выражение (a+)+$ перебирало бы варианты без конца, и на два обычных.
+SLOW = "/filters/" + "a" * 60 + "-1"
+
 # P-23 и P-765: доступ по белому списку. Каждый адрес /guard/… без заголовка X-Seopars-Access: fixture-token и без cookie rr=ok
 # отвечает 307 на себя же с ?__rr=N и ставит cookie – так ведёт себя защита от роботов на реальном сайте. /guard/leak уводит
 # на другой хост (localhost). /bots/… отвечает 403 на User-Agent поискового робота и подписывается заголовком Cloudflare.
@@ -389,6 +394,9 @@ class H(BaseHTTPRequestHandler):
             body = page(f"Раздел {path} – тестовый сайт SEOpars", f"Раздел {path.lower()}", LOREM + REWRITE[path.lower()], bare=True)
             return self.send(200, body, "text/html; charset=utf-8")
         if path == "/rewrite/old": return self.send(301, "", "text/html", {"Location": "/rewrite/Sale/"})
+        if path.startswith("/filters/"):
+            links = f'<a href="/filters/b">Б</a> <a href="{SLOW}">Много букв</a> <a href="/filters/c">В</a>' if path == "/filters/" else ""
+            return self.send(200, page(f"Раздел {path[:20]} – тестовый сайт SEOpars", path[:20], LOREM + links, bare=True), "text/html; charset=utf-8")
         if path.startswith("/guard/"):
             if self.headers.get("X-Seopars-Access") != ACCESS_TOKEN and "rr=ok" not in (self.headers.get("Cookie") or ""):
                 n = parse_qs(urlsplit(self.path).query).get("__rr", ["0"])[0]

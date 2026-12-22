@@ -24,7 +24,7 @@ SEOpars – нативный SEO-парсер сайта для macOS (SwiftUI +
 
 ## Код
 
-- Ядро без интерфейса — `Sources/SEOparsCore`, интерфейс — `Sources/SEOpars`, CLI — `Sources/seopars-cli`. Логику обхода и проверок добавлять в ядро с тестом в `Tests/SEOparsCoreTests`, а не во вью.
+- Ядро без интерфейса — `Sources/SEOparsCore`, интерфейс — `Sources/SEOpars`, CLI — `Sources/seopars-cli`, отрисовка страницы через WKWebView – `Sources/SEOparsRender` (отдельно, чтобы CLI не тянул WebKit). Логику обхода и проверок добавлять в ядро с тестом в `Tests/SEOparsCoreTests`, а не во вью.
 - Swift 6: из разбора HTML наружу выходят только `Sendable`-структуры.
 - Пороги длины title и description — рабочие ориентиры, а не нормы Яндекса или Google. Так и называть в интерфейсе и тексте.
 - Нормализация URL: слэш на конце и регистр пути не склеивать молча (п. 1.2 спецификации).

@@ -118,10 +118,16 @@ public enum HTMLAnalyzer {
 
         if let lang = try? doc.select("html").first()?.attr("lang"), !lang.isEmpty { info.lang = lang }
 
+        // Без области контента (обход начат до 2026-12-21) текст читается по-старому, склеенные слова тоже (P-747-20, P-747-21):
+        // иначе у страниц одного обхода разошлись бы хеши одинакового текста и дубли H1.
+        func text(of el: Element, skipping: Set<ObjectIdentifier> = []) -> String {
+            exclusion == nil ? (try? el.text()) ?? "" : Self.text(el, skipping: skipping)
+        }
+
         if let hs = try? doc.select("h1, h2, h3, h4, h5, h6") {
             for h in hs {
                 let level = Int(h.tagName().dropFirst()) ?? 0
-                info.headings.append(Heading(level: level, text: clean((try? h.text()) ?? ""), excluded: isInside(h, excludedIds) ? true : nil))
+                info.headings.append(Heading(level: level, text: clean(text(of: h)), excluded: isInside(h, excludedIds) ? true : nil))
             }
         }
 
@@ -167,7 +173,7 @@ public enum HTMLAnalyzer {
         if let anchors = try? doc.select("a[href], area[href]") {
             for a in anchors {
                 let href = (try? a.attr("href")) ?? ""
-                var anchor = clean((try? a.text()) ?? "")
+                var anchor = clean(text(of: a))
                 var kind = LinkKind.anchor
                 if anchor.isEmpty {
                     if let imgs = try? a.select("img"), !imgs.isEmpty() {
@@ -208,11 +214,9 @@ public enum HTMLAnalyzer {
 
         // Видимый текст: убираем то, что не показывается.
         _ = try? doc.select("script, style, noscript, template, svg, iframe").remove()
-        // Без области контента (обход начат до 2026-12-21) текст читается по-старому, склеенные слова тоже: иначе у страниц
-        // одного обхода разошлись бы хеши одинакового текста.
         func words(_ el: Element?) -> [Substring] {
             guard let el else { return [] }
-            return (exclusion == nil ? (try? el.text()) ?? "" : text(el, skipping: excludedIds))
+            return text(of: el, skipping: excludedIds)
                 .split(whereSeparator: { $0.isWhitespace }).filter { $0.contains(where: { $0.isLetter || $0.isNumber }) }
         }
         let excludedWords = excludedBlocks.flatMap { words($0) }

@@ -100,12 +100,15 @@ public actor Crawler {
     nonisolated let token: String
     let store: CrawlStore?
     private let headerVault: any HeaderVault
+    private var preparedHeaders: [String: HeaderValue]?
     private let continuation: AsyncStream<CrawlBatch>.Continuation
 
     private var scope: CrawlScope
     private var normalizer: URLNormalizer
-    private let includeRes: [NSRegularExpression]
-    private let excludeRes: [NSRegularExpression]
+    private let includes: [BoundedRegex]
+    private let excludes: [BoundedRegex]
+    /// Выражения фильтров, о большом переборе в которых уже сказано (P-747-22).
+    private var slowFilters: Set<String> = []
     private let skipExtensions: Set<String>
     /// Область контента (P-5). `nil` – обход начат до 2026-12-21: слова и хеши в нём по всему тексту, и продолжение считает
     /// так же, иначе страницы одного обхода нельзя было бы сравнить.
@@ -167,8 +170,8 @@ public actor Crawler {
         (events, continuation) = AsyncStream.makeStream(of: CrawlBatch.self, bufferingPolicy: .unbounded)
         normalizer = URLNormalizer(config)
         delay = .milliseconds(max(0, config.delayMs))
-        includeRes = config.includePatterns.compactMap { $0.isEmpty ? nil : try? NSRegularExpression(pattern: $0) }
-        excludeRes = config.excludePatterns.compactMap { $0.isEmpty ? nil : try? NSRegularExpression(pattern: $0) }
+        includes = config.includePatterns.compactMap(BoundedRegex.init)
+        excludes = config.excludePatterns.compactMap(BoundedRegex.init)
         skipExtensions = Set(config.skipExtensions.map { $0.lowercased() })
         contentExclusion = restored?.pages.contains { $0.html != nil && $0.html?.totalWords == nil } == true ? nil : config.contentExclusion
 
@@ -221,6 +224,10 @@ public actor Crawler {
         if let bad = config.rewriteRules.first(where: \.isInvalid) {
             return "Ошибка в регулярном выражении правила переписывания: \(bad.pattern)"
         }
+        // Обходчик такое выражение пропускает, и с ошибкой в «Обходить только» обошёл бы весь сайт.
+        if let bad = (config.includePatterns + config.excludePatterns).first(where: BoundedRegex.isInvalid) {
+            return "Ошибка в регулярном выражении фильтра URL: \(bad)"
+        }
         for (i, h) in config.customHeaders.enumerated() {
             if let problem = CustomHeader.nameProblem(h.name) { return problem }
             if config.customHeaders[..<i].contains(where: { $0.name.lowercased() == h.name.lowercased() }) { return "Заголовок \(h.name) задан дважды" }
@@ -239,32 +246,39 @@ public actor Crawler {
 
     /// Значения читаются перед запросами, а не при открытии файла: Связка может спросить разрешение. Сменилось значение –
     /// robots.txt загружается заново: без доступа вместо него мог прийти отказ.
+    ///
+    /// Каждое чтение Связки – возможный системный запрос, поэтому оно одно на запуск: проверка ошибки идёт здесь же, а новому
+    /// обходу значения отдаёт сессия, которая прочитала их до создания файла.
     private func loadHeaders() throws {
         var access = fetcher.access
-        access.headers = try config.headerValues(from: headerVault)
+        access.headers = try preparedHeaders ?? config.headerValues(from: headerVault)
+        preparedHeaders = nil
         guard access != fetcher.access else { return }
         fetcher = Fetcher(fetcher, maxConnections: config.concurrency, access: access)
         (robotsCache, robotsTasks) = ([:], [:])
     }
+
+    func useHeaders(_ values: [String: HeaderValue]) { preparedHeaders = values }
 
     public var hasPendingWork: Bool { !queueMain.isEmpty || !queueSecondary.isEmpty }
 
     // MARK: - Управление
 
     /// Запускает обход или продолжает его после паузы. Новая скорость (P-661) применяется здесь же, пока потоков нет:
-    /// очередь, счётчики повторов и пауза после 429 остаются как были.
-    public func start(concurrency: Int? = nil, delayMs: Int? = nil) {
-        guard runTask == nil else { return }
+    /// очередь, счётчики повторов и пауза после 429 остаются как были. Возвращает причину, если для заголовков нет значений.
+    @discardableResult
+    public func start(concurrency: Int? = nil, delayMs: Int? = nil) -> String? {
+        guard runTask == nil else { return nil }
         // Без файла обходчик нужен только для загрузки исходного кода: страницы складывать некуда.
         guard store != nil else {
             pendingBatch.messages.append("Обход не начат: нет файла, куда его записывать")
             flush()
-            return
+            return nil
         }
         do { try loadHeaders() } catch {
             pendingBatch.messages.append("Обход не запущен. \(error)")
             setState(.paused)
-            return
+            return "\(error)"
         }
         setSpeed(concurrency: concurrency ?? config.concurrency, delayMs: delayMs ?? config.delayMs)
         pauseRequested = false
@@ -272,6 +286,7 @@ public actor Crawler {
         writeFailed = false
         accessAdvised = false
         runTask = Task { await self.run() }
+        return nil
     }
 
     private func setSpeed(concurrency: Int, delayMs: Int) {
@@ -516,16 +531,37 @@ public actor Crawler {
         if !force {
             if config.maxDepth > 0, depth > config.maxDepth { return }
             if hasSkippedExtension(url) { return }
-            let ns = url as NSString
-            let range = NSRange(location: 0, length: ns.length)
-            if !includeRes.isEmpty, !includeRes.contains(where: { $0.firstMatch(in: url, range: range) != nil }) { return }
-            if excludeRes.contains(where: { $0.firstMatch(in: url, range: range) != nil }) { return }
+            do { if try isFilteredOut(url) { return } } catch {
+                seen.insert(id)  // второй раз этот адрес не проверяется
+                pauseOnSlowFilter(error.pattern, url)
+                return
+            }
         }
         seen.insert(id)
         seq += 1
         let item = QueueItem(id: id, depth: depth, priority: priority, seq: seq)
         if priority == 0 { queueMain.append(item) } else { queueSecondary.append(item) }
         pendingWrite.queueAdd.append(item)
+    }
+
+    private func isFilteredOut(_ url: String) throws(BoundedRegex.TooSlow) -> Bool {
+        func matches(_ filters: [BoundedRegex]) throws(BoundedRegex.TooSlow) -> Bool {
+            for f in filters where try f.matches(url) { return true }
+            return false
+        }
+        if !includes.isEmpty, try !matches(includes) { return true }
+        return try matches(excludes)
+    }
+
+    /// Подходит ли адрес под фильтр, узнать не удалось (P-747-22). Адрес не обходится, и обход встаёт на паузу: отключить выражение
+    /// значило бы молча выйти за границы – обойти исключённое или весь сайт вместо раздела. После «Продолжить» такие адреса пропускаются.
+    private func pauseOnSlowFilter(_ pattern: String, _ url: String) {
+        guard slowFilters.insert(pattern).inserted else { return }
+        pendingBatch.messages.append("Выражение фильтра «\(pattern)» перебирает слишком много вариантов на адресе \(URLNormalizer.display(url)). "
+            + "Адрес не обойдён, обход поставлен на паузу, чтобы не выйти за заданные границы. Упростите выражение и начните новый обход "
+            + "или продолжите этот: такие адреса будут пропускаться.")
+        pauseRequested = true
+        if state == .running { state = .pausing }
     }
 
     private func hasSkippedExtension(_ url: String) -> Bool {

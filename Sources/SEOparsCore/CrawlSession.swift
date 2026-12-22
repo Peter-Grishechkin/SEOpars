@@ -19,6 +19,7 @@ public final class CrawlSession {
     public private(set) var revision = 0
     /// Анализ сделан на полных данных (обход не идёт).
     public private(set) var analysisIsFinal = true
+    /// Почему обход не продолжился: нет значений своих заголовков (P-23).
     public private(set) var lastError: String?
 
     @ObservationIgnored private(set) var crawler: Crawler?
@@ -69,7 +70,9 @@ public final class CrawlSession {
     /// Новый обход: создаёт файл в `directory` и запускает.
     public func start(in directory: URL) throws {
         guard canStart else { return }
-        if let problem = Crawler.startProblem(config) ?? Crawler.accessProblem(config, vault: headerVault) { throw StoreError(description: problem) }
+        if let problem = Crawler.startProblem(config) { throw StoreError(description: problem) }
+        // До создания файла и один раз: Связка ключей может спросить разрешение.
+        let headers = try config.headerValues(from: headerVault)
         let url = CrawlLibrary.newFileURL(for: config, in: directory)
         let crawler = Crawler(config: config, store: try CrawlStore.create(at: url, config: config), headerVault: headerVault, protocolClasses: protocolClasses)
         try listen(to: crawler, file: url)
@@ -83,14 +86,18 @@ public final class CrawlSession {
         readStore = try? CrawlStore.open(at: url, readOnly: true)
         // Состояние меняем сразу, чтобы интерфейс не ждал первой пачки от обходчика.
         state = .preparing
-        startTask = Task { await crawler.start() }
+        startTask = Task {
+            await crawler.useHeaders(headers)
+            await crawler.start()
+        }
     }
 
     public func resume() {
         guard let crawler, canResume else { return }
         state = .running
+        lastError = nil
         let (concurrency, delayMs) = (data.config.concurrency, data.config.delayMs)
-        startTask = Task { await crawler.start(concurrency: concurrency, delayMs: delayMs) }
+        startTask = Task { lastError = await crawler.start(concurrency: concurrency, delayMs: delayMs) }
     }
 
     public func pause() {

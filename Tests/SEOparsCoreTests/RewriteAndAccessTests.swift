@@ -140,6 +140,72 @@ import Testing
     }
 }
 
+/// Предел перебора у «Исключить» и «Обходить только» (P-747-22).
+@Suite struct SlowFilterTests {
+    static let slow = "/" + String(repeating: "a", count: 60) + "-1"
+
+    /// Обход до паузы и, если нужно, после «Продолжить»: пути страниц, сообщения, чем кончилось.
+    static func crawl(exclude: [String] = [], include: [String] = [], resume: Bool = false) async throws -> (paths: Set<String>, messages: [String], state: CrawlState) {
+        let server = try await MiniServer { r in
+            r.path == "/" ? .init("<a href=/b/>Б</a> <a href=\(slow)>А</a> <a href=\(slow)2>А2</a> <a href=/c/>В</a>") : .init("<a href=\(slow)>А</a>")
+        }
+        var cfg = CrawlConfig()
+        cfg.startURL = server.url("/")
+        (cfg.excludePatterns, cfg.includePatterns, cfg.useSitemap, cfg.delayMs) = (exclude, include, false, 0)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-tests-\(UUID().uuidString).seocrawl")
+        defer { AccessTests.remove(file) }
+        let crawler = Crawler(config: cfg, store: try CrawlStore.create(at: file, config: cfg))
+        for _ in 0..<(resume ? 2 : 1) {
+            await crawler.start()
+            await crawler.waitUntilIdle()
+        }
+        let state = await crawler.state
+        var messages: [String] = [], left = resume ? 2 : 1
+        for await batch in crawler.events {
+            messages += batch.messages
+            if batch.state == .paused || batch.state == .finished { left -= 1 }
+            if left == 0 { break }
+        }
+        let stored = try CrawlStore.open(at: file, readOnly: true).load()
+        return (Set(stored.pages.map { "/" + ($0.url.split(separator: "/", maxSplits: 2).last ?? "") }.map { $0.hasPrefix("/127") ? "/" : $0 }), messages, state)
+    }
+
+    /// Исключённое не обходится, хотя подходит ли адрес, узнать не удалось; после «Продолжить» обход идёт дальше без него.
+    @Test func excludePausesInsteadOfCrossingTheBorder() async throws {
+        let started = ContinuousClock.now
+        let paused = try await Self.crawl(exclude: ["(a+)+$"])
+        #expect(paused.state == .paused && paused.paths == ["/"])
+        #expect(paused.messages.filter { $0.contains("Выражение фильтра «(a+)+$» перебирает слишком много вариантов") }.count == 1, "\(paused.messages)")
+        let resumed = try await Self.crawl(exclude: ["(a+)+$"], resume: true)
+        #expect(resumed.state == .finished && resumed.paths == ["/", "/b/", "/c/"])
+        #expect(resumed.messages.filter { $0.contains("перебирает") }.count == 1)
+        #expect(ContinuousClock.now - started < .seconds(10))
+    }
+
+    /// «Обходить только» не превращается в «обходить всё».
+    @Test func includeDoesNotOpenTheWholeSite() async throws {
+        let resumed = try await Self.crawl(include: ["/b/$", "(a+)+$"], resume: true)
+        #expect(resumed.state == .finished && resumed.paths == ["/", "/b/"], "\(resumed.paths)")
+        #expect(resumed.messages.filter { $0.contains("перебирает") }.count == 1)
+    }
+
+    @Test func ordinaryFiltersWorkAsBefore() async throws {
+        let r = try await Self.crawl(exclude: ["/c/", "-1"], include: ["/[abc]"])
+        #expect(r.state == .finished && r.paths == ["/", "/b/"] && r.messages.isEmpty, "\(r)")
+    }
+
+    @Test func invalidFilterIsAStartProblem() {
+        var cfg = CrawlConfig()
+        cfg.startURL = "https://e.com/"
+        cfg.includePatterns = ["/ok/", "(blog"]
+        #expect(Crawler.startProblem(cfg) == "Ошибка в регулярном выражении фильтра URL: (blog")
+        (cfg.includePatterns, cfg.excludePatterns) = (["", "/ok/"], ["[a"])
+        #expect(Crawler.startProblem(cfg) == "Ошибка в регулярном выражении фильтра URL: [a")
+        cfg.excludePatterns = []
+        #expect(Crawler.startProblem(cfg) == nil)
+    }
+}
+
 /// Строка, которую сервер теста узнаёт после своего запуска.
 final class Mutex2: @unchecked Sendable {
     private let lock = NSLock()
@@ -300,11 +366,12 @@ final class Mutex2: @unchecked Sendable {
         try store.write(w)
         try store.saveState(.paused)
         let session = try CrawlSession.open(file, headerVault: vault)
-        #expect(session.canResume)
+        #expect(session.canResume && session.lastError == nil)
         session.resume()
         await session.waitUntilIdle()
         #expect(session.state == .paused && session.canResume && server.requests.isEmpty)
         #expect(session.messages.contains { $0.hasPrefix("Обход не запущен. Для заголовка X-Token нет значения") })
+        #expect(session.lastError?.hasPrefix("Для заголовка X-Token нет значения") == true)
         guard case .failed(let reason) = await session.loadSource(for: 0) else {
             Issue.record("код загружен без заголовка")
             return
@@ -314,7 +381,35 @@ final class Mutex2: @unchecked Sendable {
         try session.config.saveHeaderValues([session.config.customHeaders[0].id: " \(Self.token)\n"], to: vault)
         session.resume()
         await session.waitUntilIdle()
-        #expect(session.state == .finished && session.stats.status2xx == 2)
+        #expect(session.state == .finished && session.stats.status2xx == 2 && session.lastError == nil)
+    }
+
+    /// Каждое чтение Связки – возможный системный запрос: на запуск и на продолжение их по одному.
+    @Test @MainActor func vaultIsReadOncePerStart() async throws {
+        final class CountingVault: HeaderVault {
+            let reads = Mutex2("")
+            func value(site: String, name: String) -> String? { reads.value += "|"; return AccessTests.token }
+            func save(_ value: String, site: String, name: String) {}
+        }
+        let server = try await Self.guarded()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-tests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var cfg = Self.config(server, headers: ["X-Token"])
+        (cfg.useSitemap, cfg.delayMs) = (false, 0)
+        let vault = CountingVault()
+        let session = CrawlSession(config: cfg, headerVault: vault)
+        try session.start(in: dir)
+        await session.waitUntilIdle()
+        #expect(session.state == .finished && vault.reads.value == "|")
+        let reopened = try CrawlSession.open(try #require(session.fileURL), headerVault: vault)
+        await reopened.waitUntilIdle()
+        #expect(vault.reads.value == "|")  // открытие файла Связку не трогает
+        _ = await reopened.loadSource(for: try #require(reopened.data.startId))
+        #expect(vault.reads.value == "||")
+        // CLI: проверка перед обходом и сам обход – одно чтение.
+        let cli = MemoryVault(fallback: vault)
+        #expect(Crawler.accessProblem(cfg, vault: cli) == nil && Crawler.accessProblem(cfg, vault: cli) == nil)
+        #expect(vault.reads.value == "|||")
     }
 
     @Test func valuesBelongToSite() throws {
@@ -532,5 +627,17 @@ final class Mutex2: @unchecked Sendable {
         #expect(Self.words("<nav>меню</nav>два", ContentExclusion(list: "")) == (2, 2))
         // Обход, начатый до 2026-12-21, продолжается со старым счётом: иначе разошлись бы хеши одинаковых страниц.
         #expect(Self.words("<div>один</div>два", nil) == (1, nil))
+    }
+
+    /// P-747-21: то же в H1–H6 и анкорах; в обходах, начатых раньше, – по-старому, иначе разошлись бы дубли H1.
+    @Test(arguments: [
+        ("<div>Чай</div>300 ₽", "Чай 300 ₽", "Чай300 ₽"), ("<div>Чай</div><span>улун</span>", "Чай улун", "Чайулун"),
+        ("Чай<br>улун", "Чай улун", "Чай улун"), ("Глу<b>би</b><span>на</span>", "Глубина", "Глубина"), ("<s>1</s>00 ₽", "100 ₽", "100 ₽"),
+        ("  Чай\n улун ", "Чай улун", "Чай улун"),
+    ]) func headingsAndAnchors(_ body: String, _ new: String, _ old: String) {
+        for (exclusion, expected) in [(ContentExclusion(), new), (ContentExclusion(list: ""), new), (nil, old)] {
+            let r = HTMLAnalyzer.parse("<body><h1>\(body)</h1><h3>\(body)</h3><a href=/x>\(body)</a></body>", exclusion: exclusion)
+            #expect(r.info.headings.map(\.text) == [expected, expected] && r.links.map(\.anchor) == [expected])
+        }
     }
 }

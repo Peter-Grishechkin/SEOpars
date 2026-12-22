@@ -274,6 +274,9 @@ struct CrawlView: View {
         .onChange(of: session.state) { _, new in
             if !new.isActive { app.refreshLibrary() }
         }
+        .onChange(of: session.lastError) { _, error in
+            if let error { app.errorMessage = error }
+        }
     }
 
     var windowTitle: String {
@@ -366,7 +369,7 @@ struct CrawlToolbar: ToolbarContent {
                     .help("Остановить обход (⌘.)")
                     .disabled(session.state == .pausing)
             } else if session.canResume {
-                Button { app.resume() } label: { Label("Продолжить", systemImage: "play.fill") }
+                Button { session.resume() } label: { Label("Продолжить", systemImage: "play.fill") }
                     .help("Продолжить обход")
             }
             Button { showSettings = true } label: { Label("Пороги и настройки", systemImage: "slider.horizontal.3") }

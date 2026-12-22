@@ -60,7 +60,7 @@ struct SEOparsApp: App {
                 let s = delegate.app.session
                 Button("Пауза") { s?.pause() }
                     .disabled(!(s?.isRunning ?? false) || s?.state == .pausing)
-                Button("Продолжить") { delegate.app.resume() }
+                Button("Продолжить") { s?.resume() }
                     .disabled(!(s?.canResume ?? false) || (s?.isRunning ?? false))
                 Button("Остановить") { s?.stop() }
                     .keyboardShortcut(".")
@@ -226,16 +226,6 @@ final class AppModel {
             refreshLibrary()
         } catch {
             errorMessage = "\(error)"
-        }
-    }
-
-    /// Без значений своих заголовков обход не продолжается: сайт ответил бы как чужому роботу (P-23).
-    func resume() {
-        guard let s = session else { return }
-        if let problem = Crawler.accessProblem(s.data.config, vault: s.headerVault) {
-            errorMessage = problem
-        } else {
-            s.resume()
         }
     }
 

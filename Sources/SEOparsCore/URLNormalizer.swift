@@ -265,6 +265,59 @@ public struct URLNormalizer: Sendable {
     }
 }
 
+// MARK: - Регулярки пользователя
+
+/// Регулярка из настроек с пределом перебора – общая для переписывания (P-6), «Исключить» и «Обходить только» (P-747-22).
+/// `(a+)+$` на длинном адресе не закончил бы работу никогда, а вместе с ним встал бы обход: «Пауза» и «Стоп» его ждут.
+///
+/// ICU сообщает о ходе поиска на каждой новой позиции строки и каждые 10 000 шагов перебора; предел – 200 таких сообщений
+/// сверх двух длин адреса (для `(a+)+$` и 75 символов – 0,05 с), а не время, чтобы на любом Mac выражение вело себя одинаково.
+struct BoundedRegex: Sendable {
+    struct TooSlow: Error { let pattern: String }
+
+    let pattern: String
+    private let regex: NSRegularExpression
+
+    /// nil – строка пустая или выражение с ошибкой.
+    init?(_ pattern: String) {
+        guard !pattern.isEmpty, let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        self.pattern = pattern
+        self.regex = regex
+    }
+
+    /// Выражение с ошибкой. Пустая строка – не ошибка: она ничего не делает.
+    static func isInvalid(_ pattern: String) -> Bool { !pattern.isEmpty && BoundedRegex(pattern) == nil }
+
+    func matches(_ s: String) throws(TooSlow) -> Bool { try !find(in: s, onlyFirst: true).isEmpty }
+
+    /// Все совпадения с заменой.
+    func replace(in s: String, with template: String) throws(TooSlow) -> String {
+        let matches = try find(in: s, onlyFirst: false)
+        if matches.isEmpty { return s }
+        let ns = s as NSString
+        var out = "", from = 0
+        for m in matches {
+            out += ns.substring(with: NSRange(location: from, length: m.range.location - from))
+            out += regex.replacementString(for: m, in: s, offset: 0, template: template)
+            from = m.range.upperBound
+        }
+        return out + ns.substring(from: from)
+    }
+
+    private func find(in s: String, onlyFirst: Bool) throws(TooSlow) -> [NSTextCheckingResult] {
+        let length = (s as NSString).length
+        var matches: [NSTextCheckingResult] = []
+        var steps = 0, failed = false
+        regex.enumerateMatches(in: s, options: .reportProgress, range: NSRange(location: 0, length: length)) { match, flags, stop in
+            if let match { matches.append(match) } else { steps += 1 }
+            failed = failed || flags.contains(.internalError) || steps > 2 * length + 200
+            if failed || (onlyFirst && match != nil) { stop.pointee = true }
+        }
+        if failed { throw TooSlow(pattern: pattern) }
+        return matches
+    }
+}
+
 // MARK: - Переписывание (P-6)
 
 /// Правило «регулярка → замена». В замене `$1` – группа из регулярки, пустая замена удаляет найденное.
@@ -278,8 +331,7 @@ public struct URLRewriteRule: Codable, Sendable, Hashable, Identifiable {
         self.replacement = replacement
     }
 
-    /// Регулярка с ошибкой. Пустая строка – не ошибка: такое правило ничего не делает.
-    public var isInvalid: Bool { !pattern.isEmpty && (try? NSRegularExpression(pattern: pattern)) == nil }
+    public var isInvalid: Bool { BoundedRegex.isInvalid(pattern) }
     public var summary: String { "\(pattern) → \(replacement.isEmpty ? "(пусто)" : replacement)" }
 }
 
@@ -296,16 +348,14 @@ public final class URLRewriter: Sendable {
     private enum Problem: Error { case tooSlow(Int), notAddress(String), foreignHost(String), unstable(String) }
     private struct State { var disabled: Set<Int> = [], seen: Set<String> = [], new: [String] = [] }
 
-    private let rules: [(rule: URLRewriteRule, regex: NSRegularExpression)]
+    private let rules: [(regex: BoundedRegex, replacement: String)]
     private let lowercase: Bool
     private let scope: CrawlScope?
     private let state = Mutex(State())
 
     /// nil – переписывать нечего: правил нет и регистр не меняется.
     public init?(rules: [URLRewriteRule], lowercase: Bool, scope: CrawlScope?) {
-        self.rules = rules.compactMap { rule in
-            rule.pattern.isEmpty ? nil : (try? NSRegularExpression(pattern: rule.pattern)).map { (rule, $0) }
-        }
+        self.rules = rules.compactMap { rule in BoundedRegex(rule.pattern).map { ($0, rule.replacement) } }
         self.lowercase = lowercase
         self.scope = scope
         if self.rules.isEmpty, !lowercase { return nil }
@@ -336,8 +386,7 @@ public final class URLRewriter: Sendable {
         let disabled = state.withLock { $0.disabled }
         var s = url
         for (i, r) in rules.enumerated() where !disabled.contains(i) {
-            guard let replaced = Self.replace(r.regex, in: s, with: r.rule.replacement) else { throw Problem.tooSlow(i) }
-            s = replaced
+            do { s = try r.regex.replace(in: s, with: r.replacement) } catch { throw Problem.tooSlow(i) }
         }
         var new = url
         if s != url {
@@ -348,31 +397,6 @@ public final class URLRewriter: Sendable {
         if new == url { return url }
         if let scope, !scope.isInternal(new) { throw Problem.foreignHost(new) }
         return new
-    }
-
-    /// Все совпадения с заменой. nil – перебор слишком большой: `(a+)+$` на длинном адресе не закончил бы работу никогда.
-    /// ICU сообщает о ходе поиска на каждой новой позиции строки и каждые 10 000 шагов перебора; предел – 200 таких сообщений
-    /// сверх двух длин адреса (для `(a+)+$` и 75 символов – 0,05 с), а не время, чтобы на любом Mac правило вело себя одинаково.
-    private static func replace(_ regex: NSRegularExpression, in s: String, with template: String) -> String? {
-        let ns = s as NSString
-        var matches: [NSTextCheckingResult] = []
-        var steps = 0, failed = false
-        regex.enumerateMatches(in: s, options: .reportProgress, range: NSRange(location: 0, length: ns.length)) { match, flags, stop in
-            if let match { matches.append(match) } else { steps += 1 }
-            if flags.contains(.internalError) || steps > 2 * ns.length + 200 {
-                failed = true
-                stop.pointee = true
-            }
-        }
-        if failed { return nil }
-        if matches.isEmpty { return s }
-        var out = "", from = 0
-        for m in matches {
-            out += ns.substring(with: NSRange(location: from, length: m.range.location - from))
-            out += regex.replacementString(for: m, in: s, offset: 0, template: template)
-            from = m.range.upperBound
-        }
-        return out + ns.substring(from: from)
     }
 
     /// Нижний регистр и для кириллицы: `%D0%9A` («К») → `%D0%BA` («к»). Закодированные `%2F` и подобные остаются закодированными.
@@ -403,7 +427,7 @@ public final class URLRewriter: Sendable {
         let from = "адрес \(URLNormalizer.display(url))"
         let (key, text) = switch problem {
         case .tooSlow(let i):
-            ("slow \(i)", "Правило переписывания «\(rules[i].rule.pattern)» перебирает слишком много вариантов и отключено, адреса после него могут повторяться: упростите регулярку и начните обход заново")
+            ("slow \(i)", "Правило переписывания «\(rules[i].regex.pattern)» перебирает слишком много вариантов и отключено, адреса после него могут повторяться: упростите регулярку и начните обход заново")
         case .notAddress(let new):
             ("address", "Правила переписывания превратили \(from) в «\(new)», это не адрес страницы. Такие адреса обходятся без правил")
         case .foreignHost(let new):
