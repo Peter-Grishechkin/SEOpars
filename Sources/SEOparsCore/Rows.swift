@@ -146,25 +146,29 @@ public struct PageRow: Identifiable, Sendable, Hashable {
     }
 }
 
-extension CrawlData {
-    /// Правило robots.txt, запретившее страницу, с группой: «Disallow: /blocked/ (User-agent: *)».
-    /// Пусто — страница не запрещена. Считается по сохранённому тексту robots.txt, поэтому работает и на старых обходах.
-    /// shortcut: в обходе хранится robots.txt только стартового хоста — для других хостов (режим «С поддоменами»)
+extension RobotsTxt {
+    /// Правило, запретившее адрес, с группой: «Disallow: /blocked/ (User-agent: *)». Пусто – адрес не запрещён.
+    /// shortcut: в обходе хранится robots.txt только стартового хоста – для других хостов (режим «С поддоменами»)
     /// правило не показывается. Переделать, если понадобится: запоминать правило в записи страницы при обходе.
-    public func robotsRule(for p: PageRecord, parsed: RobotsTxt? = nil) -> String {
-        guard p.state == .blockedByRobots,
-              let robots = parsed ?? robotsText.map(RobotsTxt.init(text:)),
-              let start = startId, CrawlScope.origin(of: p.url) == CrawlScope.origin(of: url(start)),
-              let decided = robots.decisiveRule(RobotsTxt.pathAndQuery(of: p.url), token: config.userAgentPreset.robotsToken),
-              !decided.rule.allow
+    func blockingRule(for url: String, start: String, preset: UserAgentPreset) -> String {
+        guard CrawlScope.origin(of: url) == CrawlScope.origin(of: start),
+              let decided = decisiveRule(RobotsTxt.pathAndQuery(of: url), token: preset.robotsToken), !decided.rule.allow
         else { return "" }
         return "\(decided.rule.line) (User-agent: \(decided.agent))"
     }
 }
 
+extension CrawlData {
+    /// `RobotsTxt.blockingRule` страницы, закрытой в robots.txt. Считается по сохранённому тексту robots.txt, поэтому работает и на старых обходах.
+    public func robotsRule(for p: PageRecord, parsed: RobotsTxt? = nil) -> String {
+        guard p.state == .blockedByRobots, let robots = parsed ?? robotsText.map(RobotsTxt.init(text:)), let start = startId else { return "" }
+        return robots.blockingRule(for: p.url, start: url(start), preset: config.userAgentPreset)
+    }
+}
+
 /// Строка таблицы ссылок.
 public struct LinkRow: Identifiable, Sendable, Hashable {
-    /// Индекс в `CrawlData.links`.
+    /// Индекс в `CrawlData.links`; у строк из файла обхода (`CrawlReader`) – `rowid` ссылки.
     public var id: Int
     public var sourceId: Int32
     public var targetId: Int32
@@ -256,35 +260,41 @@ public struct ChainRow: Identifiable, Sendable, Hashable {
 
     public static func build(_ data: CrawlData, _ a: CrawlAnalysis) -> [ChainRow] {
         let origin = data.startId.flatMap { CrawlScope.origin(of: data.url($0)) }.map(URLNormalizer.display) ?? ""
+        return data.pages.compactMap {
+            make(from: $0, inlinks: a.metrics[$0.id]?.inlinks ?? 0, origin: origin, page: data.page, canonical: { a.metrics[$0]?.canonicalTarget }, url: data.url)
+        }
+    }
+
+    /// Цепочка от страницы, nil – с неё никуда не ведёт. `canonical` – первый canonical страницы, `url` – адрес по id.
+    static func make(from start: PageRecord, inlinks: Int, origin: String, page: (Int32) throws -> PageRecord?, canonical: (Int32) throws -> Int32?,
+                     url: (Int32) throws -> String) rethrows -> ChainRow? {
         func short(_ url: String) -> String { URLNormalizer.pathDisplay(URLNormalizer.display(url), origin: origin) }
         /// Шаг со страницы: подпись и адрес, id – если адрес известен обходу.
-        func step(_ p: PageRecord) -> (label: String, url: String, id: Int32?)? {
+        func step(_ p: PageRecord) throws -> (label: String, url: String, id: Int32?)? {
             if p.isRedirect {
-                guard let url = p.redirectTo.map(data.url) ?? p.redirectURL else { return nil }
-                return (String(p.statusCode), url, p.redirectTo)
+                guard let to = try p.redirectTo.map(url) ?? p.redirectURL else { return nil }
+                return (String(p.statusCode), to, p.redirectTo)
             }
-            guard p.isContentPage, let ct = a.metrics[p.id]?.canonicalTarget, ct != p.id else { return nil }
-            return ("canonical", data.url(ct), ct)
+            guard p.isContentPage, let ct = try canonical(p.id), ct != p.id else { return nil }
+            return ("canonical", try url(ct), ct)
         }
-        return data.pages.compactMap { start in
-            guard step(start) != nil else { return nil }
-            var row = ChainRow(id: start.id, url: URLNormalizer.display(start.url), path: short(start.url), redirects: 0, canonicals: 0,
-                               finalURL: "", finalStatus: 0, loop: "", inlinks: a.metrics[start.id]?.inlinks ?? 0)
-            var visited: Set<Int32> = [start.id]
-            var last: (url: String, page: PageRecord?) = (start.url, start)
-            while let p = last.page, let next = step(p) {
-                row.path += " → \(next.label) → \(short(next.url))"
-                if p.isRedirect { row.redirects += 1 } else { row.canonicals += 1 }
-                last = (next.url, next.id.flatMap(data.page))
-                if let id = next.id, !visited.insert(id).inserted {
-                    row.loop = "петля"
-                    break
-                }
+        guard try step(start) != nil else { return nil }
+        var row = ChainRow(id: start.id, url: URLNormalizer.display(start.url), path: short(start.url), redirects: 0, canonicals: 0,
+                           finalURL: "", finalStatus: 0, loop: "", inlinks: inlinks)
+        var visited: Set<Int32> = [start.id]
+        var last: (url: String, page: PageRecord?) = (start.url, start)
+        while let p = last.page, let next = try step(p) {
+            row.path += " → \(next.label) → \(short(next.url))"
+            if p.isRedirect { row.redirects += 1 } else { row.canonicals += 1 }
+            last = (next.url, try next.id.flatMap(page))
+            if let id = next.id, !visited.insert(id).inserted {
+                row.loop = "петля"
+                break
             }
-            row.finalURL = URLNormalizer.display(last.url)
-            row.finalStatus = last.page?.statusCode ?? 0
-            return row
         }
+        row.finalURL = URLNormalizer.display(last.url)
+        row.finalStatus = last.page?.statusCode ?? 0
+        return row
     }
 }
 
@@ -315,58 +325,90 @@ public enum CSVDelimiter: String, CaseIterable, Sendable {
     }
 }
 
-public enum CSVWriter {
-    /// Пишет CSV в файл порциями (P-426): строки берутся из последовательности по одной, файл целиком в памяти
-    /// не собирается. UTF-8 с BOM, строки через CRLF – Excel и Numbers открывают кириллицу без настройки.
-    public static func write<S: Sequence>(_ rows: S, columns: [CSVColumn<S.Element>], delimiter: CSVDelimiter = .semicolon, to url: URL) throws {
+/// Файл CSV, который пишется порциями (P-426): целиком в памяти не собирается. UTF-8 с BOM, строки через CRLF – Excel и Numbers
+/// открывают кириллицу без настройки.
+final class CSVFile {
+    private static let chunk = 1 << 20
+    private let handle: FileHandle
+    private let delimiter: UInt8
+    private var buf: [UInt8] = [0xEF, 0xBB, 0xBF]
+    private var isFirst = true
+
+    init(_ url: URL, titles: [String], delimiter: CSVDelimiter) throws {
         guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
             throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: url.path])
         }
-        let handle = try FileHandle(forWritingTo: url)
-        defer { try? handle.close() }
-        let chunk = 1 << 20
-        let d = delimiter.rawValue.utf8.first!
-        var buf: [UInt8] = [0xEF, 0xBB, 0xBF]
-        buf.reserveCapacity(chunk + 65_536)
-        for (i, c) in columns.enumerated() {
-            if i > 0 { buf.append(d) }
-            append(c.title, to: &buf, delimiter: d)
-        }
-        buf += [0x0D, 0x0A]
-        for r in rows {
-            for (i, c) in columns.enumerated() {
-                if i > 0 { buf.append(d) }
-                append(c.value(r, delimiter), to: &buf, delimiter: d)
-            }
-            buf += [0x0D, 0x0A]
-            if buf.count >= chunk {
-                try handle.write(contentsOf: buf)
-                buf.removeAll(keepingCapacity: true)
-            }
-        }
+        handle = try FileHandle(forWritingTo: url)
+        self.delimiter = delimiter.rawValue.utf8.first!
+        buf.reserveCapacity(Self.chunk + 65_536)
+        titles.forEach(field)
+        try endRow()
+    }
+
+    func field(_ text: String) {
+        var text = text
+        text.withUTF8(field)
+    }
+
+    /// Поле уже байтами UTF-8: выгрузка ссылок не создаёт строку на каждое.
+    func field(_ bytes: UnsafeBufferPointer<UInt8>) {
+        if !isFirst { buf.append(delimiter) }
+        isFirst = false
+        CSVWriter.append(bytes, to: &buf, delimiter: delimiter)
+    }
+
+    func endRow() throws {
+        buf.append(0x0D)
+        buf.append(0x0A)
+        isFirst = true
+        if buf.count >= Self.chunk { try flush() }
+    }
+
+    private func flush() throws {
         try handle.write(contentsOf: buf)
+        buf.removeAll(keepingCapacity: true)
+    }
+
+    /// Без него последние строки в файл не попадут.
+    func close() throws {
+        try flush()
+        try handle.close()
+    }
+}
+
+public enum CSVWriter {
+    /// Строки берутся из последовательности по одной.
+    public static func write<S: Sequence>(_ rows: S, columns: [CSVColumn<S.Element>], delimiter: CSVDelimiter = .semicolon, to url: URL) throws {
+        try write(columns: columns, delimiter: delimiter, to: url) { write in for r in rows { try write(r) } }
+    }
+
+    /// Строки приносит `rows`: чтение из файла обхода может прерваться ошибкой, а последовательность её не передаёт.
+    static func write<Row>(columns: [CSVColumn<Row>], delimiter: CSVDelimiter, to url: URL, rows: ((Row) throws -> Void) throws -> Void) throws {
+        let file = try CSVFile(url, titles: columns.map(\.title), delimiter: delimiter)
+        try rows { row in
+            for c in columns { file.field(c.value(row, delimiter)) }
+            try file.endRow()
+        }
+        try file.close()
     }
 
     /// Одно поле. Работает по байтам UTF-8: разделитель, кавычка и перевод строки – ASCII.
-    static func append(_ field: String, to buf: inout [UInt8], delimiter d: UInt8) {
-        var s = field
-        s.withUTF8 { p in
-            guard let first = p.first, let last = p.last else { return }
-            // Защита от выполнения формул в Excel.
-            let formula = first == UInt8(ascii: "=") || first == UInt8(ascii: "+") || first == UInt8(ascii: "@")
-            let space = UInt8(ascii: " "), quote = UInt8(ascii: "\"")
-            let quoted = first == space || last == space || p.contains { $0 == d || $0 == quote || $0 == 0x0A || $0 == 0x0D }
-            if quoted { buf.append(quote) }
-            if formula { buf.append(UInt8(ascii: "'")) }
-            if quoted {
-                for b in p {
-                    if b == quote { buf.append(quote) }
-                    buf.append(b)
-                }
-                buf.append(quote)
-            } else {
-                buf.append(contentsOf: p)
+    static func append(_ p: UnsafeBufferPointer<UInt8>, to buf: inout [UInt8], delimiter d: UInt8) {
+        guard let first = p.first, let last = p.last else { return }
+        // Защита от выполнения формул в Excel.
+        let formula = first == UInt8(ascii: "=") || first == UInt8(ascii: "+") || first == UInt8(ascii: "@")
+        let space = UInt8(ascii: " "), quote = UInt8(ascii: "\"")
+        let quoted = first == space || last == space || p.contains { $0 == d || $0 == quote || $0 == 0x0A || $0 == 0x0D }
+        if quoted { buf.append(quote) }
+        if formula { buf.append(UInt8(ascii: "'")) }
+        if quoted {
+            for b in p {
+                if b == quote { buf.append(quote) }
+                buf.append(b)
             }
+            buf.append(quote)
+        } else {
+            buf.append(contentsOf: p)
         }
     }
 }
@@ -459,14 +501,25 @@ public enum CSVColumns {
 
     /// Все заголовки страниц по порядку – по строке на заголовок.
     public static func writeHeadingOutline(_ data: CrawlData, delimiter: CSVDelimiter = .semicolon, to url: URL) throws {
-        struct R { var url: String; var level: Int; var text: String; var order: Int }
-        let rows = data.pages.lazy.filter(\.isContentPage).flatMap { p in
-            (p.html?.headings ?? []).enumerated().map { R(url: URLNormalizer.display(p.url), level: $0.element.level, text: $0.element.text, order: $0.offset + 1) }
-        }
-        let cols: [CSVColumn<R>] = [
-            .init("URL") { $0.url }, .init("№") { String($0.order) },
-            .init("Уровень") { "H\($0.level)" }, .init("Текст") { $0.text },
-        ]
-        try CSVWriter.write(rows, columns: cols, delimiter: delimiter, to: url)
+        let rows = data.pages.lazy.filter(\.isContentPage).flatMap { OutlineRow.rows($0.html?.headings ?? [], url: URLNormalizer.display($0.url)) }
+        try CSVWriter.write(rows, columns: headingOutline, delimiter: delimiter, to: url)
     }
+
+    struct OutlineRow {
+        var url: String, order: Int, heading: Heading
+        static func rows(_ headings: [Heading], url: String) -> [OutlineRow] {
+            headings.enumerated().map { OutlineRow(url: url, order: $0.offset + 1, heading: $0.element) }
+        }
+    }
+    static let headingOutline: [CSVColumn<OutlineRow>] = [
+        .init("URL") { $0.url }, .init("№") { String($0.order) },
+        .init("Уровень") { "H\($0.heading.level)" }, .init("Текст") { $0.heading.text },
+    ]
+
+    /// Строка issues.csv: проблема на странице.
+    struct IssueLine { var issue: String; var severity: String; var url: String; var fix: String; var details: String }
+    static let issues: [CSVColumn<IssueLine>] = [
+        .init("Проблема") { $0.issue }, .init("Важность") { $0.severity }, .init("URL") { $0.url },
+        .init("Как исправить") { $0.fix }, .init("Подробности") { $0.details },
+    ]
 }

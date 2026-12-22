@@ -80,15 +80,25 @@ enum SchemaV2 {
     CREATE TABLE queue(id INTEGER PRIMARY KEY, depth INTEGER, priority INTEGER, seq INTEGER);
     CREATE TABLE sitemap(id INTEGER PRIMARY KEY);
     CREATE TABLE sitemap_files(id INTEGER, file TEXT, PRIMARY KEY(id, file));
-    -- Результаты проверок, пока пустые: заполняют P-430 и P-431. Поля – как в PageMetrics, issue – IssueID.rawValue.
-    CREATE TABLE metrics(
+    """
+
+    /// Таблицы результатов анализа (P-430, P-431). Это кэш: `StoreAnalyzer` каждый раз пишет их заново рядом, с окончанием в имени, и подменяет
+    /// прежние вместе с отметкой в `meta`. Поэтому колонки здесь меняются свободно, вместе с `StoreAnalyzer.rulesVersion`,
+    /// а в 0.10–0.13 эти таблицы пустые и не читаются.
+    ///
+    /// `metrics` – как `PageMetrics`. `near_page` и `near_percent` – самая похожая страница без порога, `flags` – `PageFlags`,
+    /// `out_degree` – уникальных целей ссылок, на них делится вес. `issues.issue` – `IssueID.rawValue`, `redirects` – как `RedirectInfo`.
+    static let resultTables = ["metrics", "issues", "redirects"]
+    static func resultsDDL(suffix: String = "") -> String { """
+    CREATE TABLE metrics\(suffix)(
         id INTEGER PRIMARY KEY, depth INTEGER, inlinks INTEGER, unique_inlinks INTEGER, out_internal INTEGER, out_external INTEGER,
         broken_outlinks INTEGER, redirect_outlinks INTEGER, nofollow_outlinks INTEGER,
-        canonical_target INTEGER, indexability TEXT, issues_count INTEGER, weight REAL, weight_rank INTEGER
+        canonical_target INTEGER, indexability TEXT, issues_count INTEGER, weight REAL, weight_rank INTEGER,
+        out_degree INTEGER, near_page INTEGER, near_percent INTEGER, flags INTEGER
     );
-    CREATE TABLE issues(issue TEXT, page INTEGER, PRIMARY KEY(issue, page)) WITHOUT ROWID;
-    CREATE INDEX issues_page ON issues(page);
-    """
+    CREATE TABLE issues\(suffix)(issue TEXT, page INTEGER, PRIMARY KEY(issue, page)) WITHOUT ROWID;
+    CREATE TABLE redirects\(suffix)(id INTEGER PRIMARY KEY, final_id INTEGER, final_url TEXT, final_status INTEGER, hops INTEGER, loop INTEGER);
+    """ }
 
     /// Строка `pages`. `preset` – робот обхода: от него зависят noindex и nofollow, после начала обхода он не меняется.
     static func row(_ p: PageRecord, preset: UserAgentPreset, encoder: JSONEncoder) throws -> KeyValuePairs<String, Any?> {
@@ -100,7 +110,6 @@ enum SchemaV2 {
         func texts(_ level: Int) -> [String]? { h?.headings.filter { $0.level == level }.map(\.text) }
         func count(_ level: Int) -> Int? { h?.headings.count { $0.level == level } }
         let h1 = texts(1), h2 = texts(2)
-        let (directives, bot) = CrawlAnalyzer.robotsDirectives(of: p, preset: preset)
         return [
             "id": p.id, "state": p.state.rawValue, "status": p.statusCode, "error": p.error,
             "redirect_url": p.redirectURL, "redirect_to": p.redirectTo,
@@ -130,19 +139,22 @@ enum SchemaV2 {
             "anchor_ids": h?.anchorIds, "fragment_links": try json(h?.fragmentLinks),
 
             "url_key": key(CrawlAnalyzer.variantKey(p.url)),
-            "title_length": h?.title?.count, "title_key": key(CrawlAnalyzer.key(h?.title)),
-            "description_length": h?.description?.count, "description_key": key(CrawlAnalyzer.key(h?.description)),
-            "h1": h1?.first, "h1_key": key(CrawlAnalyzer.key(h1?.first)), "h1_max_length": h1?.map(\.count).max(),
+            "title_length": h?.title?.count, "title_key": textKey(h?.title),
+            "description_length": h?.description?.count, "description_key": textKey(h?.description),
+            "h1": h1?.first, "h1_key": textKey(h1?.first), "h1_max_length": h1?.map(\.count).max(),
             "h1_equals_title": h1?.first.map { !$0.isEmpty && $0.lowercased() == (h?.title ?? "").lowercased() },
             // h2 и h2_key – первый H2 области контента (P-5), остальное по H2 – по всем заголовкам страницы.
-            "h2": h?.firstH2, "h2_key": key(CrawlAnalyzer.key(h?.firstH2)), "h2_max_length": h2?.map(\.count).max(),
+            "h2": h?.firstH2, "h2_key": textKey(h?.firstH2), "h2_max_length": h2?.map(\.count).max(),
             "h1_count": h1?.count, "h2_count": h2?.count, "h3_count": count(3), "h4_count": count(4), "h5_count": count(5), "h6_count": count(6),
-            "noindex": CrawlAnalyzer.hasNoindex(directives) || CrawlAnalyzer.xRobotsNoindex(p.xRobotsTag, bot: bot),
+            "noindex": CrawlAnalyzer.isNoindex(p, preset: preset),
             "nofollow": CrawlAnalyzer.hasNofollow(p, preset: preset),
             "meta_refresh_valid": h?.metaRefresh.map { HTMLAnalyzer.parseMetaRefresh($0) != nil },
             "hreflang_invalid": h.map { $0.hreflang.contains { !CrawlAnalyzer.isValidHreflang($0.lang) } },
         ]
     }
+
+    /// Ключ дубля для текста. «й» одним знаком и двумя (так копируется с Mac) – одна буква, как при сравнении строк в Swift (P-747-24).
+    static func textKey(_ text: String?) -> Int64? { key(CrawlAnalyzer.key(text)?.precomposedStringWithCanonicalMapping) }
 
     /// Ключ дубля: FNV-1a, 64 бита. Одинаковые тексты дают одинаковое число, случайное совпадение разных
     /// на 500 тысячах страниц – порядка 10⁻⁸.

@@ -145,71 +145,44 @@ func runCrawler(_ crawler: Crawler) async {
     await printer.value
 }
 
-/// `withAccessNotice` – подсказка про защиту от роботов: у crawl и resume она уже есть среди сообщений обхода.
-func report(_ file: URL, csvDir: String?, weightsList: String? = nil, withAccessNotice: Bool = false) throws {
+/// Итог по файлу обхода, без загрузки в память (P-433). `afterCrawl` – сразу после crawl и resume: результаты анализа сохраняются в файл, а подсказка
+/// про защиту от роботов уже была среди сообщений обхода. Команда `report` чужой файл не меняет: если результатов в нём нет, они считаются
+/// во временную базу.
+func report(_ file: URL, csvDir: String?, weightsList: String? = nil, afterCrawl: Bool = false) throws {
     // Список адресов читается до анализа: ошибка в пути – сразу, а не после расчёта.
     let list = weightsList.map(readAddressList)
-    let stored = try CrawlStore.open(at: file, readOnly: true).load()
-    let data = CrawlData(stored: stored)
-    let a = CrawlAnalyzer.analyze(data)
-    let indexable = a.metrics.values.filter { $0.indexability.isIndexable }.count
+    let reader = try CrawlReader(CrawlResults.saved(in: file) ?? StoreAnalyzer.analyze(file, preliminary: !afterCrawl))
+    let (summary, overview, config) = (reader.summary, try reader.overview(), reader.config)
     print("\nФайл: \(file.path)")
-    print("Страниц: \(data.pages.count), индексируются: \(indexable), ссылок: \(data.links.count), URL в sitemap: \(data.sitemapIds.count), в очереди: \(stored.queue.filter { data.pageIndex[$0.id] == nil }.count)")
-    if withAccessNotice {
-        var stats = CrawlStats()
-        for p in data.pages { stats.add(p) }
-        if let notice = stats.accessNotice(userAgent: data.config.userAgent, final: true) { print(notice) }
-    }
+    print("Страниц: \(summary.pages), индексируются: \(summary.indexable), ссылок: \(reader.linkCount), URL в sitemap: \(overview.sitemapURLs), в очереди: \(overview.stats.queued)")
+    if !afterCrawl, let notice = overview.stats.accessNotice(userAgent: config.userAgent, final: true) { print(notice) }
     // Обход до 2026-12-21 считал слова по всему тексту, хотя настройка у него читается как обычная.
-    if let whole = data.countsWholeText {
-        let kept = data.pages.count { $0.html?.contentAreaIsEmpty == true }
-        print("Слова и дубли текста: " + (whole ? "по всему тексту страницы" : "без \(data.config.contentExclusion.summary)")
+    if let whole = overview.countsWholeText {
+        let kept = overview.contentAreaEmpty
+        print("Слова и дубли текста: " + (whole ? "по всему тексту страницы" : "без \(config.contentExclusion.summary)")
             + (kept > 0 ? "; страниц, где весь текст в этих блоках и посчитан целиком: \(kept)" : ""))
     }
-    if let pr = a.pageRank {
-        let l = pr.leaks
+    if let g = summary.graph {
+        let l = g.leaks
         func pct(_ v: Double) -> String { String(format: "%.1f %%", v * 100) }
-        print("Вес по ссылкам: \(pr.graph.nodeCount) страниц, \(pr.graph.from.count) рёбер, \(pr.iterations) итераций. За шаг уходит: наружу \(pct(l.external)), в nofollow \(pct(l.nofollow)), на адреса вне обхода \(pct(l.notCrawled)), в страницы без исходящих \(pct(l.deadEnds)), на редиректах \(pct(l.redirects)); по ссылкам внутри – \(pct(l.passed))")
+        print("Вес по ссылкам: \(g.pages) страниц, \(g.edges) рёбер, \(g.iterations) итераций. За шаг уходит: наружу \(pct(l.external)), в nofollow \(pct(l.nofollow)), на адреса вне обхода \(pct(l.notCrawled)), в страницы без исходящих \(pct(l.deadEnds)), на редиректах \(pct(l.redirects)); по ссылкам внутри – \(pct(l.passed))")
     }
+    let export = CrawlExport(reader)
     if let list {
         let out = URL(fileURLWithPath: csvDir ?? FileManager.default.currentDirectoryPath, isDirectory: true)
         try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
         let dest = out.appendingPathComponent("weights.csv")
-        let r = try WeightReport.write(list: list, data: data, analysis: a, to: dest)
+        let r = try export.writeWeights(list, to: dest)
         print("Отчёт по весам: \(r.rows) адресов, не найдено в обходе: \(r.notFound) – \(dest.path)")
     }
     print("Проблемы:")
-    let t = data.config.thresholds
-    for id in IssueID.allCases {
-        guard let pages = a.issues[id], !pages.isEmpty else { continue }
-        print(String(format: "  %-14@ %4d  %@", id.severity.title as NSString, pages.count, id.title(t) as NSString))
+    for id in IssueID.allCases where summary.count(id) > 0 {
+        print(String(format: "  %-14@ %4d  %@", id.severity.title as NSString, summary.count(id), id.title(summary.thresholds) as NSString))
     }
     guard let dir = csvDir else { return }
     let out = URL(fileURLWithPath: dir, isDirectory: true)
     try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
-    let rows = PageRow.build(data, a)
-    try CSVWriter.write(rows, columns: CSVColumns.pages, to: out.appendingPathComponent("pages.csv"))
-    try CSVWriter.write(rows, columns: CSVColumns.meta, to: out.appendingPathComponent("meta.csv"))
-    try CSVWriter.write(rows, columns: CSVColumns.headings, to: out.appendingPathComponent("headings.csv"))
-    try CSVColumns.writeHeadingOutline(data, to: out.appendingPathComponent("headings-outline.csv"))
-    // Строки ссылок не копятся в памяти: каждая строится перед записью (P-426).
-    let display = data.urls.map(URLNormalizer.display)
-    let links = data.links.indices.lazy.map { LinkRow.make($0, data.links[$0], data, display: display) }
-    try CSVWriter.write(links, columns: CSVColumns.links, to: out.appendingPathComponent("links.csv"))
-    try CSVWriter.write(RedirectRow.build(data, a), columns: CSVColumns.redirects, to: out.appendingPathComponent("redirects.csv"))
-    try CSVWriter.write(ChainRow.build(data, a), columns: CSVColumns.chains, to: out.appendingPathComponent("chains.csv"))
-    struct IssueLine { var issue: String; var severity: String; var url: String; var fix: String; var details: String }
-    let details = IssueDetails(data, a)
-    var lines: [IssueLine] = []
-    for id in IssueID.allCases {
-        let fix = id.howToFix(t)
-        for pid in a.issues[id] ?? [] {
-            lines.append(IssueLine(issue: id.title(t), severity: id.severity.title, url: URLNormalizer.display(data.url(pid)), fix: fix,
-                                   details: details.text(id, page: pid) ?? ""))
-        }
-    }
-    try CSVWriter.write(lines, columns: [.init("Проблема") { $0.issue }, .init("Важность") { $0.severity }, .init("URL") { $0.url },
-                                         .init("Как исправить") { $0.fix }, .init("Подробности") { $0.details }], to: out.appendingPathComponent("issues.csv"))
+    try export.writeAll(to: out)
     print("CSV: \(out.path)")
 }
 
@@ -273,7 +246,7 @@ do {
         if FileManager.default.fileExists(atPath: file.path) { fail("Файл уже существует: \(file.path)") }
         let store = try CrawlStore.create(at: file, config: cfg)
         await runCrawler(Crawler(config: cfg, store: store, headerVault: MemoryVault(headers)))
-        try report(file, csvDir: csv)
+        try report(file, csvDir: csv, afterCrawl: true)
 
     case "resume":
         let csv = option("--csv")
@@ -281,6 +254,7 @@ do {
         let headers = headerOptions()
         guard let path = positional() else { fail("Не указан файл.\(helpHint)") }
         let file = URL(fileURLWithPath: path)
+        try CrawlStore.checkVersion(at: file)
         let store = try CrawlStore.open(at: file)
         var stored = try store.load()
         // Скорость можно сменить: например, после совета снизить её из-за ответов 429 (P-4). Заголовок – добавить: владелец сайта
@@ -296,13 +270,13 @@ do {
         }
         print("Продолжаю: \(stored.pages.count) страниц уже обойдено, в очереди \(stored.queue.filter { !Set(stored.pages.map(\.id)).contains($0.id) }.count)")
         await runCrawler(Crawler(config: stored.config, store: store, restored: stored, headerVault: vault))
-        try report(file, csvDir: csv)
+        try report(file, csvDir: csv, afterCrawl: true)
 
     case "report":
         let csv = option("--csv")
         let weights = option("--weights")
         guard let path = positional() else { fail("Не указан файл.\(helpHint)") }
-        try report(URL(fileURLWithPath: path), csvDir: csv, weightsList: weights, withAccessNotice: true)
+        try report(URL(fileURLWithPath: path), csvDir: csv, weightsList: weights)
 
     default:
         fail("Неизвестная команда: \(command).\(helpHint)")

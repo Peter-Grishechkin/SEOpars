@@ -239,7 +239,7 @@ enum V1File {
         let store = try CrawlStore.create(at: file, config: CrawlConfig())
         #expect(try store.meta("schema") == Data("2".utf8))
         let names = try V1File.schema(file).map { String($0.prefix { $0 != ":" }) }
-        for name in ["links_source", "links_target", "metrics", "issues", "issues_page"] { #expect(names.contains(name)) }
+        for name in ["links_source", "links_target", "metrics", "issues", "redirects"] { #expect(names.contains(name)) }
         // Поверх существующего обхода новый не создаётся.
         #expect(throws: StoreError.self) { try CrawlStore.create(at: file, config: CrawlConfig()) }
     }

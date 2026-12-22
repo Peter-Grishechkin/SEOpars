@@ -10,6 +10,20 @@ let usage = """
 seopars-bench parts <файл.seocrawl>     память по частям: адреса, страницы, ссылки
 seopars-bench pipeline <файл.seocrawl>  открытие, анализ, строки таблиц и CSV по шагам, как в приложении
 seopars-bench open <файл.seocrawl>      CrawlSession.open целиком и время до готового анализа
+seopars-bench analyze <файл.seocrawl> [--threads N] [--temporary] [--reuse] [--compare]
+                                        анализ по файлу обхода (P-430, P-431) по шагам. Результаты пишутся в файл обхода,
+                                        с --temporary – во временную базу. --reuse – взять из файла готовые метрики, как после
+                                        смены порогов, без него – полный пересчёт. --compare – сверка с CrawlAnalyzer
+seopars-bench read <файл.seocrawl> [--search текст]
+                                        чтение для окна (P-433): порядок страниц по колонкам, фильтрам и поиску, порции строк, инспектор,
+                                        ссылки. Каждая колонка – с нуля, затем в обратную сторону по готовым местам
+seopars-bench export <файл.seocrawl> [--only имя]
+                                        выгрузки CSV по одной: время и прирост памяти. Файлы пишутся во временную папку и удаляются.
+                                        Кроме таблиц целиком – показанные (⌘E): shown-pages, shown-links (внутренние), sorted-links (по анкору)
+seopars-bench during <адрес> [--analysis-threads N] [--pause N] [--pages N] [--dir папка]
+                                        обход без пауз с предварительным анализом по файлу (0 потоков – без анализа):
+                                        насколько анализ замедляет обход и растёт ли -wal. Пауза между анализами –
+                                        N длительностей прошлого (4), но не меньше 0,5 с
 seopars-bench live <адрес> [--threads N] [--delay MS] [--dir папка]
                                         обход через CrawlSession, как в приложении (анализ раз в 0,5 с)
 """
@@ -60,6 +74,20 @@ func stage<T>(_ name: String, _ body: () throws -> T) rethrows -> T {
                  mb(f) as NSString, secs(dt) as NSString))
     lastFootprint = f
     return r
+}
+
+// Неверный ключ – ошибка, как в seopars-cli (P-747-2): иначе замер молча идёт с настройками по умолчанию.
+@MainActor func option(_ name: String) -> String? {
+    guard let i = args.firstIndex(of: name) else { return nil }
+    guard i + 1 < args.count, !args[i + 1].hasPrefix("--") else { fail("У ключа \(name) нет значения.") }
+    let v = args[i + 1]
+    args.removeSubrange(i...(i + 1))
+    return v
+}
+@MainActor func intOption(_ name: String, min: Int) -> Int? {
+    guard let v = option(name) else { return nil }
+    guard let n = Int(v), n >= min else { fail("Неверное значение \(name): \(v). Нужно целое число не меньше \(min).") }
+    return n
 }
 
 switch command {
@@ -118,20 +146,137 @@ case "open":
     }
     print("анализ и строки готовы: \(secs(clock.now - t0)) с от начала, \(mb(footprint().now)) МБ, пик \(mb(footprint().peak)) МБ")
 
+case "analyze":
+    func flag(_ name: String) -> Bool {
+        guard let i = args.firstIndex(of: name) else { return false }
+        args.remove(at: i)
+        return true
+    }
+    let threads = intOption("--threads", min: 1) ?? ProcessInfo.processInfo.activeProcessorCount
+    let temporary = flag("--temporary"), reuse = flag("--reuse"), compare = flag("--compare")
+    if let key = args.first(where: { $0.hasPrefix("-") }) { fail("Неизвестный ключ: \(key).") }
+    let url = URL(fileURLWithPath: args[1])
+    let t0 = clock.now
+    let results = try StoreAnalyzer.analyze(url, preliminary: temporary, fresh: !reuse, threads: threads) { name, time in
+        malloc_zone_pressure_relief(nil, 0)
+        print(String(format: "%-28@ %6@ с  сейчас %6@ МБ  пик %6@ МБ", name as NSString, secs(time) as NSString, mb(footprint().now) as NSString,
+                     mb(footprint().peak) as NSString))
+    }
+    print("всего \(secs(clock.now - t0)) с, пик \(mb(footprint().peak)) МБ, страниц \(results.summary.pages), "
+        + "проблем \(IssueID.allCases.reduce(0) { $0 + results.summary.count($1) }), граф: "
+        + (results.summary.graph.map { "\($0.edges) рёбер, \($0.iterations) итераций" } ?? "нет") + (results.notSaved.map { ", не сохранено: \($0)" } ?? ""))
+    if !temporary {
+        let t1 = clock.now
+        print("готовые результаты: \(try CrawlResults.saved(in: url) == nil ? "НЕ НАШЛИСЬ" : "есть"), \(secs(clock.now - t1)) с")
+    }
+    if compare {
+        let data = CrawlData(stored: try CrawlStore.open(at: url, readOnly: true).load())
+        let off = try results.differences(from: CrawlAnalyzer.analyze(data), data)
+        print(off.isEmpty ? "с CrawlAnalyzer совпадает" : "отличий от CrawlAnalyzer: \(off.count)\n" + off.prefix(20).joined(separator: "\n"))
+        if !off.isEmpty { exit(1) }
+    }
+
+case "read":
+    let q = option("--search") ?? "а"
+    let url = URL(fileURLWithPath: args[1])
+    let results = try CrawlResults.saved(in: url) ?? StoreAnalyzer.analyze(url)
+    let reader = try stage("CrawlReader") { try CrawlReader(results) }
+    let ids = try stage("страницы по порядку id") { try reader.order() }
+    let first = try stage("200 строк PageRow") { try reader.rows(ids.prefix(200)) }
+    print("страниц \(ids.count), ссылок \(reader.linkCount), строк \(first.count)")
+    for c in PageColumn.allCases {
+        _ = try stage("порядок: \(c.rawValue)") { try reader.order(sort: [.init(c)]) }
+        if c == .url { _ = try stage("  в обратную сторону, под фильтром") { try reader.order(filter: .indexable, sort: [.init(c, descending: true)]) } }
+    }
+    for f in PageFilter.allCases where f != .all { _ = try stage("фильтр: \(f.rawValue)") { try reader.order(filter: f) } }
+    let found = try stage("поиск") { try reader.order(search: q) }
+    let popular = try reader.order(sort: [.init(.inlinks, descending: true)]).first ?? 0
+    let page = try stage("инспектор: самая популярная страница") { try reader.page(popular) }
+    print("найдено \(found.count), входящих у популярной \(page?.incoming ?? 0)")
+    _ = try stage("  входящие, первые 200") { try reader.links(LinkQuery(.incoming(popular)), limit: 200) }
+    _ = try stage("  входящие по источнику") { try reader.links(LinkQuery(.incoming(popular), sort: [.init(.source)]), limit: 200) }
+    _ = try stage("  анкоры входящих") { try reader.anchors(to: popular, top: 30) }
+    _ = try stage("обзор") { try reader.overview() }
+    let queries: [(String, LinkQuery)] = [
+        ("внутренние", .init(filter: .internalLinks)), ("битые", .init(filter: .broken)), ("поиск", .init(filter: .internalLinks, search: q)),
+        ("по цели", .init(filter: .internalLinks, sort: [.init(.target)])), ("по анкору", .init(filter: .internalLinks, sort: [.init(.anchor)])),
+        ("по анкору ещё раз, вниз", .init(filter: .internalLinks, sort: [.init(.anchor, descending: true)])),
+    ]
+    for (name, query) in queries {
+        let page = try stage("ссылки: \(name)") { try reader.links(query, limit: 5000) }
+        print("  строк \(page.rows.count) из \(page.matched)")
+    }
+    _ = try stage("редиректы по адресу") { try reader.redirectOrder([.init(.url)]) }
+    _ = try stage("цепочки по пути") { try reader.chainOrder([.init(.path)]) }
+    print("пик: \(mb(footprint().peak)) МБ")
+
+case "export":
+    let only = option("--only")
+    let url = URL(fileURLWithPath: args[1])
+    let results = try stage("результаты анализа") { try CrawlResults.saved(in: url) ?? StoreAnalyzer.analyze(url) }
+    let export = CrawlExport(try stage("CrawlReader") { try CrawlReader(results) })
+    var jobs: [(name: String, write: (URL) throws -> Void)] = CrawlExport.Table.allCases.map { t in (t.rawValue, { try export.write(t, to: $0) }) }
+    jobs.append(("shown-pages", { try export.writePages(CSVColumns.meta, ids: export.reader.order(sort: [.init(.title)]), to: $0) }))
+    jobs.append(("shown-links", { try export.writeLinks(LinkQuery(filter: .internalLinks), to: $0) }))
+    jobs.append(("sorted-links", { try export.writeLinks(LinkQuery(filter: .internalLinks, sort: [.init(.anchor)]), to: $0) }))
+    if let only {
+        jobs = jobs.filter { $0.name == only }
+        if jobs.isEmpty { fail("Нет такой выгрузки: \(only).") }
+    }
+    let before = footprint().now
+    for job in jobs {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-bench-\(UUID().uuidString).csv")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try stage(job.name) { try job.write(file) }
+        print("  файл \(mb((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)) МБ, пик процесса \(mb(footprint().peak)) МБ, прибавка к пику до выгрузок +\(mb(footprint().peak - before)) МБ")
+    }
+
+case "during":
+    var cfg = CrawlConfig()
+    cfg.useSitemap = false
+    cfg.delayMs = 0
+    let analysisThreads = intOption("--analysis-threads", min: 0) ?? 2, pauseFactor = intOption("--pause", min: 0) ?? 4, limit = intOption("--pages", min: 1) ?? .max
+    let dir = URL(fileURLWithPath: option("--dir") ?? NSTemporaryDirectory(), isDirectory: true)
+    guard args.count == 2 else { fail(args.count < 2 ? "Не указан адрес." : "Лишний аргумент: \(args[2]).") }
+    cfg.startURL = args[1]
+    let file = CrawlLibrary.newFileURL(for: cfg, in: dir)
+    let crawler = Crawler(config: cfg, store: try CrawlStore.create(at: file, config: cfg))
+    let t0 = clock.now
+    await crawler.start()
+    let watcher = Task.detached {
+        var wal = 0, crawled = 0
+        for await batch in crawler.events {
+            crawled = batch.stats.crawled
+            if crawled >= limit { await crawler.stop() }
+            wal = max(wal, (try? FileManager.default.attributesOfItem(atPath: file.path + "-wal")[.size] as? Int) ?? 0)
+            for m in batch.messages { print("  \(m)") }
+            if !batch.state.isActive, batch.state != .idle { break }
+        }
+        return (wal, crawled)
+    }
+    let analysis = Task.detached { () -> [String] in
+        var passes: [String] = [], pause = Duration.milliseconds(500)
+        while analysisThreads > 0, !Task.isCancelled {
+            try? await Task.sleep(for: pause)
+            let start = clock.now
+            defer { pause = max(pause, (clock.now - start) * pauseFactor) }
+            do {
+                let r = try StoreAnalyzer.analyze(file, preliminary: true, threads: analysisThreads)
+                passes.append("\(r.summary.pages): \(secs(clock.now - start))")
+            } catch { print("  анализ: \(error)") }
+        }
+        return passes
+    }
+    await crawler.waitUntilIdle()
+    let (wal, crawled) = await watcher.value
+    let time = clock.now - t0
+    analysis.cancel()
+    let passes = await analysis.value
+    print("обход: \(crawled) страниц за \(secs(time)) с, -wal до \(mb(wal)) МБ, пик памяти \(mb(footprint().peak)) МБ")
+    print("анализов \(passes.count), последние «страниц: секунд» – \(passes.suffix(5).joined(separator: ", "))")
+    print("файл: \(file.path)")
+
 case "live":
-    // Неверный ключ – ошибка, как в seopars-cli (P-747-2): иначе замер молча идёт с настройками по умолчанию.
-    func option(_ name: String) -> String? {
-        guard let i = args.firstIndex(of: name) else { return nil }
-        guard i + 1 < args.count, !args[i + 1].hasPrefix("--") else { fail("У ключа \(name) нет значения.") }
-        let v = args[i + 1]
-        args.removeSubrange(i...(i + 1))
-        return v
-    }
-    func intOption(_ name: String, min: Int) -> Int? {
-        guard let v = option(name) else { return nil }
-        guard let n = Int(v), n >= min else { fail("Неверное значение \(name): \(v). Нужно целое число не меньше \(min).") }
-        return n
-    }
     var cfg = CrawlConfig()
     cfg.useSitemap = false
     if let v = intOption("--threads", min: 1) { cfg.concurrency = v }

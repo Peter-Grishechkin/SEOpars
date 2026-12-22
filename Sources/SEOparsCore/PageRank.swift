@@ -52,7 +52,7 @@ public struct LinkGraph: Sendable {
 
 /// Куда уходит вес страниц за один шаг: доли от всего веса (сумма весов – 1).
 /// Остальное (`passed`) передаётся по ссылкам без nofollow на страницы обхода.
-public struct WeightLeaks: Sendable, Equatable {
+public struct WeightLeaks: Sendable, Equatable, Codable {
     /// По ссылкам на другие сайты.
     public var external = 0.0
     /// По внутренним ссылкам с nofollow, sponsored или ugc (и со страниц с meta robots nofollow).
@@ -65,6 +65,69 @@ public struct WeightLeaks: Sendable, Equatable {
     public var redirects = 0.0
 
     public var passed: Double { max(0, 1 - external - nofollow - notCrawled - deadEnds - redirects) }
+
+    /// Потери одного узла с весом `pr`; остальное – как у `LinkGraph.outDegree` и соседних полей.
+    mutating func add(_ pr: Double, outDegree: Int32, external: Int32, nofollow: Int32, lost: Int32, redirectLoss: Double) {
+        let deg = Double(outDegree)
+        guard deg > 0 else { deadEnds += pr; return }
+        self.external += pr * Double(external) / deg
+        self.nofollow += pr * Double(nofollow) / deg
+        notCrawled += pr * Double(lost) / deg
+        redirects += pr * redirectLoss / deg
+    }
+}
+
+/// Куда уходит вес одной страницы: уникальные цели её ссылок. Правила склейки повторов – здесь, одни для графа в памяти
+/// (`PageRank.graph`) и для файла обхода (`StoreAnalyzer`).
+struct OutTargets {
+    enum Kind { case follow, nofollow, external, lost }
+    struct Target {
+        /// id URL, по которому склеиваются повторы: у ссылки на редирект – конечная страница цепочки.
+        var key: Int32
+        /// Узел, которому достаётся вес, -1 – никому.
+        var node: Int32
+        var kind: Kind
+        var hops: UInt8
+        /// Номер ссылки у того, кто добавлял.
+        var tag: Int32
+    }
+    private var all: [Target] = []
+    private var order: [UInt64] = []
+    /// Уникальные цели по возрастанию `key`.
+    private(set) var unique: [Target] = []
+    private(set) var nofollow: Int32 = 0, external: Int32 = 0, lost: Int32 = 0
+    /// Σ (1 − 0,9^шагов) по целям, которым вес передаётся.
+    private(set) var redirectLoss = 0.0
+
+    mutating func reset() {
+        all.removeAll(keepingCapacity: true)
+        unique.removeAll(keepingCapacity: true)
+        (nofollow, external, lost, redirectLoss) = (0, 0, 0, 0)
+    }
+
+    mutating func add(_ t: Target) { all.append(t) }
+
+    /// Склеивает повторы: вес идёт, если хоть одна из ссылок без nofollow, и по самой короткой из таких (прямая лучше,
+    /// чем через редирект).
+    mutating func finish() {
+        order.removeAll(keepingCapacity: true)
+        for (i, t) in all.enumerated() {
+            let rank = t.kind == .follow ? UInt64(t.hops) : 256
+            order.append(UInt64(UInt32(bitPattern: t.key)) << 32 | rank << 23 | UInt64(i))
+        }
+        order.sort()
+        for o in order {
+            let t = all[Int(o & 0x7f_ffff)]
+            if unique.last?.key == t.key { continue }
+            unique.append(t)
+            switch t.kind {
+            case .follow: redirectLoss += 1 - PageRank.hopFactor[Int(t.hops)]
+            case .nofollow: nofollow += 1
+            case .external: external += 1
+            case .lost: lost += 1
+            }
+        }
+    }
 }
 
 public struct PageRankResult: Sendable {
@@ -121,6 +184,11 @@ extension String {
     public var decimalComma: String { replacingOccurrences(of: ".", with: ",") }
 }
 
+extension RelFlags {
+    /// nofollow, sponsored и ugc веса не передают.
+    var passesWeight: Bool { isDisjoint(with: [.nofollow, .sponsored, .ugc]) }
+}
+
 public enum PageRank {
     public static let damping = 0.85
     /// Доля веса, которую передаёт один шаг редиректа (решение Петра 2026-12-17: 90 %). Цепочка из двух – 81 %.
@@ -135,30 +203,46 @@ public enum PageRank {
     public static func iterate(nodeCount n: Int, inStart: [Int32], from: [Int32], hops: [UInt8] = [], outDegree: [Int32],
                                damping d: Double = damping, tolerance: Double = 1e-9,
                                maxIterations: Int = 200) -> (pr: [Double], iterations: Int) {
-        guard n > 0 else { return ([], 0) }
         let hops = hops.isEmpty ? [UInt8](repeating: 0, count: from.count) : hops
         precondition(hops.count == from.count, "hops и from разной длины")
+        return iterate(outDegree: outDegree, damping: d, tolerance: tolerance, maxIterations: maxIterations) { share, next in
+            from.withUnsafeBufferPointer { src in
+                inStart.withUnsafeBufferPointer { start in
+                    hops.withUnsafeBufferPointer { hop in
+                        hopFactor.withUnsafeBufferPointer { f in
+                            for t in 0..<n {
+                                var sum = 0.0
+                                for k in Int(start[t])..<Int(start[t + 1]) { sum += share[Int(src[k])] * f[Int(hop[k])] }
+                                next[t] = sum
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Тот же расчёт для любого хранения рёбер. `gather` записывает в `next` (там нули) сумму долей, пришедших узлу по ссылкам:
+    /// Σ `share[источник]` × 0,9 за каждый шаг редиректа. Если складывать по возрастанию источника, результат совпадает до бита.
+    static func iterate(outDegree: [Int32], damping d: Double = damping, tolerance: Double = 1e-9, maxIterations: Int = 200,
+                        gather: (_ share: UnsafePointer<Double>, _ next: UnsafeMutablePointer<Double>) -> Void) -> (pr: [Double], iterations: Int) {
+        let n = outDegree.count
+        guard n > 0 else { return ([], 0) }
         var pr = [Double](repeating: 1 / Double(n), count: n)
         var next = [Double](repeating: 0, count: n)
         var share = [Double](repeating: 0, count: n)
         var iterations = 0
         while iterations < maxIterations {
             iterations += 1
-            for s in 0..<n { share[s] = outDegree[s] > 0 ? pr[s] / Double(outDegree[s]) : 0 }
+            for s in 0..<n {
+                share[s] = outDegree[s] > 0 ? pr[s] / Double(outDegree[s]) : 0
+                next[s] = 0
+            }
+            gather(share, &next)
             var total = 0.0
-            from.withUnsafeBufferPointer { src in
-                inStart.withUnsafeBufferPointer { start in
-                  hops.withUnsafeBufferPointer { hop in
-                    hopFactor.withUnsafeBufferPointer { f in
-                    for t in 0..<n {
-                        var sum = 0.0
-                        for k in Int(start[t])..<Int(start[t + 1]) { sum += share[Int(src[k])] * f[Int(hop[k])] }
-                        next[t] = d * sum
-                        total += next[t]
-                    }
-                    }
-                  }
-                }
+            for t in 0..<n {
+                next[t] *= d
+                total += next[t]
             }
             let spread = (1 - total) / Double(n)
             var diff = 0.0
@@ -180,12 +264,8 @@ public enum PageRank {
         let (pr, iterations) = iterate(nodeCount: n, inStart: g.inStart, from: g.from, hops: g.hops, outDegree: g.outDegree)
         var leaks = WeightLeaks()
         for s in 0..<n {
-            let deg = Double(g.outDegree[s])
-            guard deg > 0 else { leaks.deadEnds += pr[s]; continue }
-            leaks.external += pr[s] * Double(g.outExternal[s]) / deg
-            leaks.nofollow += pr[s] * Double(g.outNofollow[s]) / deg
-            leaks.notCrawled += pr[s] * Double(g.outLost[s]) / deg
-            leaks.redirects += pr[s] * g.outRedirectLoss[s] / deg
+            leaks.add(pr[s], outDegree: g.outDegree[s], external: g.outExternal[s], nofollow: g.outNofollow[s], lost: g.outLost[s],
+                      redirectLoss: g.outRedirectLoss[s])
         }
         let weight = pr.map { $0 * Double(n) }
         return PageRankResult(graph: g, weight: weight, rank: ranks(weight), iterations: iterations, leaks: leaks)
@@ -221,65 +301,35 @@ public enum PageRank {
         g.outLost = g.outDegree
         g.outRedirectLoss = [Double](repeating: 0, count: n)
 
-        // Уникальные цели одного источника: stamp[key] == источник – цель уже встречалась, slot[key] – её место в entries.
-        enum Kind { case follow, nofollow, external, lost }
-        var stamp = [Int32](repeating: -1, count: urlCount)
-        var slot = [Int32](repeating: 0, count: urlCount)
-        var entries: [(key: Int32, node: Int32, kind: Kind, hops: UInt8)] = []
+        var targets = OutTargets()
         var edgeTarget: [Int32] = [], edgeSource: [Int32] = [], edgeHops: [UInt8] = []
         let preset = data.config.userAgentPreset
         for s in 0..<n {
             let pid = g.pages[s]
             guard let indices = outlinks[pid], let page = data.page(pid) else { continue }
             let pageNofollow = CrawlAnalyzer.hasNofollow(page, preset: preset)
-            entries.removeAll(keepingCapacity: true)
+            targets.reset()
             for i in indices {
                 let l = data.links[i]
                 guard l.kind == .anchor || l.kind == .image, l.target != pid else { continue }
-                let follow = !pageNofollow && l.rel.isDisjoint(with: [.nofollow, .sponsored, .ugc])
-                let key: Int32, node: Int32, kind: Kind
-                var hops: UInt8 = 0
+                let follow = !pageNofollow && l.rel.passesWeight
                 if l.external {
-                    (key, node, kind) = (l.target, -1, .external)
+                    targets.add(.init(key: l.target, node: -1, kind: .external, hops: 0, tag: 0))
                 } else if let t = g.node(forURL: l.target) {
                     if t == s { continue }  // ссылка на себя через редирект
-                    (key, node, kind) = (g.pages[t], Int32(t), follow ? .follow : .nofollow)
-                    if g.pages[t] != l.target { hops = UInt8(min(255, max(1, redirects[l.target]?.hops ?? 1))) }
+                    let hops = g.pages[t] == l.target ? 0 : UInt8(min(255, max(1, redirects[l.target]?.hops ?? 1)))
+                    targets.add(.init(key: g.pages[t], node: Int32(t), kind: follow ? .follow : .nofollow, hops: hops, tag: 0))
                 } else {
-                    (key, node, kind) = (l.target, -1, .lost)
+                    targets.add(.init(key: l.target, node: -1, kind: .lost, hops: 0, tag: 0))
                 }
-                let k = Int(key)
-                guard k >= 0, k < urlCount else {
-                    // Адреса нет в таблице URL (в настоящем обходе не бывает): считаем ссылку без склейки повторов.
-                    entries.append((key, node, kind, hops))
-                    continue
-                }
-                if stamp[k] == Int32(s) {
-                    // Повтор цели: ребро есть, если хоть одна из ссылок без nofollow; из ссылок без nofollow
-                    // берётся самая короткая (прямая лучше, чем через редирект).
-                    let j = Int(slot[k])
-                    if kind == .follow, entries[j].kind == .nofollow || (entries[j].kind == .follow && hops < entries[j].hops) {
-                        entries[j].kind = .follow
-                        entries[j].hops = hops
-                    }
-                    continue
-                }
-                stamp[k] = Int32(s)
-                slot[k] = Int32(entries.count)
-                entries.append((key, node, kind, hops))
             }
-            g.outDegree[s] = Int32(entries.count)
-            for e in entries {
-                switch e.kind {
-                case .follow:
-                    edgeTarget.append(e.node)
-                    edgeSource.append(Int32(s))
-                    edgeHops.append(e.hops)
-                    g.outRedirectLoss[s] += 1 - hopFactor[Int(e.hops)]
-                case .nofollow: g.outNofollow[s] += 1
-                case .external: g.outExternal[s] += 1
-                case .lost: g.outLost[s] += 1
-                }
+            targets.finish()
+            g.outDegree[s] = Int32(targets.unique.count)
+            (g.outNofollow[s], g.outExternal[s], g.outLost[s], g.outRedirectLoss[s]) = (targets.nofollow, targets.external, targets.lost, targets.redirectLoss)
+            for t in targets.unique where t.kind == .follow {
+                edgeTarget.append(t.node)
+                edgeSource.append(Int32(s))
+                edgeHops.append(t.hops)
             }
         }
 

@@ -222,8 +222,8 @@ import Testing
         let m = TextSketch.Matrix(try texts.map { try #require(TextSketch.make($0.joined(separator: " "))) })
         let found = TextSketch.nearest(m)
         for i in 0..<20 {
-            #expect(found[i * 7]?.index == 200 + i && found[200 + i]?.index == i * 7, "\(i)")
-            #expect((found[200 + i]?.similarity ?? 0) > 0.9)
+            #expect(found[i * 7].index == Int32(200 + i) && found[200 + i].index == Int32(i * 7), "\(i)")
+            #expect(found[200 + i].similarity > 0.9)
         }
         #expect(TextSketch.nearest(TextSketch.Matrix([])).isEmpty)
     }
@@ -361,5 +361,12 @@ extension CrawlSessionTests {
         paused.resume()
         await paused.waitUntilIdle()
         #expect(words(paused, "/p20") == [1, 4, 0])
+    }
+}
+
+extension TextSketch.Matrix {
+    convenience init(_ sketches: [Data]) {
+        self.init(count: sketches.count)
+        for (i, s) in sketches.enumerated() { s.withUnsafeBytes { set(i, $0) } }
     }
 }

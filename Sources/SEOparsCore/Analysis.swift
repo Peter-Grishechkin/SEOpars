@@ -493,11 +493,16 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
     /// shortcut: пороги (20 адресов, 10 слов) подобраны 2026-12-02 по одному реальному сайту и публичным (прототип – 10 страниц, проверка CLI – 7 сайтов); контент,
     /// который скрипт загружает запросом к серверу, так не виден. Переделать, когда появится отрисовка через WKWebView (этап 3).
     public static func looksClientRendered(_ h: HTMLInfo) -> Bool {
+        looksClientRendered(scriptOnlyLinks: h.scriptOnlyLinks, anchorTargets: h.anchorTargets, scriptCount: h.scriptCount, words: h.totalWords ?? h.wordCount)
+    }
+
+    /// `words` – слова всей страницы: меню и подвал в HTML значат, что она не пустая (P-5). В обходах старше 2026-12-02
+    /// счётчиков нет (nil) – ответ всегда «нет».
+    static func looksClientRendered(scriptOnlyLinks: Int?, anchorTargets: Int?, scriptCount: Int?, words: Int) -> Bool {
         // Ссылки меню и каталога лежат данными в скриптах, а ссылок <a> на странице меньше, чем таких адресов.
-        if let only = h.scriptOnlyLinks, only >= 20, only > (h.anchorTargets ?? 0) { return true }
+        if let only = scriptOnlyLinks, only >= 20, only > (anchorTargets ?? 0) { return true }
         // Пустая оболочка приложения: скрипты есть, текста почти нет. Так же выглядит заглушка защиты от роботов.
-        // Слова – по всей странице: меню и подвал в HTML значат, что она не пустая (P-5).
-        if let scripts = h.scriptCount, scripts > 0, h.totalWords ?? h.wordCount < 10 { return true }
+        if let scriptCount, scriptCount > 0, words < 10 { return true }
         return false
     }
 
@@ -558,7 +563,11 @@ extension CrawlAnalyzer {
     /// Цепочка от страницы-редиректа до конечной страницы, каждый шаг с кодом. Последний шаг – первая страница
     /// не с кодом 3xx, адрес, который не загружался, или повтор адреса при петле. Для не-редиректа – пусто.
     public static func redirectChain(from id: Int32, in data: CrawlData) -> [RedirectStep] {
-        guard var cur = data.page(id), cur.isRedirect else { return [] }
+        redirectChain(from: id, page: data.page, url: data.url)
+    }
+
+    static func redirectChain(from id: Int32, page: (Int32) throws -> PageRecord?, url: (Int32) throws -> String) rethrows -> [RedirectStep] {
+        guard var cur = try page(id), cur.isRedirect else { return [] }
         func step(_ p: PageRecord) -> RedirectStep {
             RedirectStep(url: p.url, status: p.state == .fetched ? p.statusCode : nil)
         }
@@ -569,8 +578,8 @@ extension CrawlAnalyzer {
                 if let url = cur.redirectURL { steps.append(RedirectStep(url: url, status: nil)) }
                 break
             }
-            guard let np = data.page(next) else {
-                steps.append(RedirectStep(url: data.url(next), status: nil))
+            guard let np = try page(next) else {
+                steps.append(RedirectStep(url: try url(next), status: nil))
                 break
             }
             steps.append(step(np))
@@ -615,11 +624,11 @@ public enum CrawlAnalyzer {
         var followedTargets: Set<Int32> = []
         var linksToOthers: Set<Int32> = []
         /// Проверки по отдельным ссылкам (P-12, P-747-11, P-747-12): что нужно от каждого адреса, разобранные анкоры, итог по страницам.
-        let linkChecks = LinkChecks(data.config)
+        let linkChecks = LinkChecks(t)
         let addresses = data.urls.map(LinkChecks.Address.init)
         func address(_ id: Int32) -> LinkChecks.Address { addresses.indices.contains(Int(id)) ? addresses[Int(id)] : LinkChecks.Address("") }
-        var anchorIssues: [String: IssueID?] = [:]
-        var linkIssues: [Int32: Set<IssueID>] = [:]
+        var anchors = LinkChecks.KnownAnchors()
+        var linkIssues: [Int32: LinkChecks.Mask] = [:]
         for (i, l) in data.links.enumerated() {
             a.outlinks[l.source, default: []].append(i)
             a.inlinks[l.target, default: []].append(i)
@@ -637,9 +646,8 @@ public enum CrawlAnalyzer {
             case .anchor, .image:
                 break
             }
-            for i in linkChecks.issues(l, source: address(l.source), target: address(l.target), anchors: &anchorIssues) {
-                linkIssues[l.source, default: []].insert(i)
-            }
+            let found = linkChecks.mask(l, source: address(l.source), target: address(l.target), &anchors)
+            if found != 0 { linkIssues[l.source, default: 0] |= found }
             if l.external {
                 a.metrics[l.source]?.outExternal += 1
                 continue
@@ -654,7 +662,7 @@ public enum CrawlAnalyzer {
                 if !l.rel.contains(.nofollow) { followedTargets.insert(l.target) }
             }
             if let target = data.page(l.target) {
-                if target.state == .failed || (target.statusCode >= 400 && !target.isRateLimited) { a.metrics[l.source]?.brokenOutlinks += 1 }
+                if target.response.isBroken { a.metrics[l.source]?.brokenOutlinks += 1 }
                 else if target.isRedirect { a.metrics[l.source]?.redirectOutlinks += 1 }
             }
         }
@@ -680,20 +688,13 @@ public enum CrawlAnalyzer {
 
         // 3. Редиректы: конечная точка и число шагов.
         for p in data.pages where p.isRedirect {
-            var hops = 1
-            var visited: Set<Int32> = [p.id]
-            var cur = p
-            var loop = false
-            while let next = cur.redirectTo, let np = data.page(next) {
-                if visited.contains(next) { loop = true; break }
-                visited.insert(next)
-                cur = np
-                if np.isRedirect { hops += 1 } else { break }
-            }
+            let end = followRedirects(from: p.id, next: { data.page($0)?.redirectTo.flatMap { data.page($0) == nil ? nil : $0 } },
+                                      isRedirect: { data.page($0)?.isRedirect == true })
+            let cur = data.page(end.last) ?? p
             let finalURL = cur.isRedirect ? (cur.redirectURL ?? cur.url) : cur.url
             a.redirects[p.id] = RedirectInfo(finalId: cur.isRedirect ? cur.redirectTo : cur.id, finalURL: finalURL,
                                              finalStatus: cur.isRedirect ? (data.page(cur.redirectTo ?? -1)?.statusCode ?? 0) : cur.statusCode,
-                                             hops: hops, loop: loop)
+                                             hops: end.hops, loop: end.loop)
         }
 
         // 3а. Внутренний PageRank (P-18): только в режиме «паук», в списке URL граф неполный, как и входящие.
@@ -739,145 +740,45 @@ public enum CrawlAnalyzer {
         let dupTitles = dupSet(titles), dupDescs = dupSet(descs), dupH1 = dupSet(h1s), dupH2 = dupSet(h2s)
         let dupContent = dupSet(hashes), dupVariants = dupSet(variants)
 
-        // 6. Проблемы по страницам.
-        let isSpider = data.config.mode == .spider
+        // 6. Проблемы по страницам: правила – `PageRules`, здесь – только то, что известно из ссылок, дублей и sitemap.
+        let rules = PageRules(t: t, isSpider: data.config.mode == .spider, startId: data.startId, sitemapLoaded: !data.sitemapIds.isEmpty)
         for p in data.pages {
             guard var m = a.metrics[p.id] else { continue }
-            var issues: [IssueID] = []
-            func add(_ i: IssueID) { issues.append(i) }
-
-            switch p.state {
-            case .blockedByRobots: add(.blockedByRobots)
-            case .failed: add(.connectionError)
-            case .fetched:
-                if p.isRateLimited { add(.rateLimited429) } else if (400..<500).contains(p.statusCode) { add(.client4xx) }
-                if p.statusCode >= 500 { add(.server5xx) }
-                if p.isRedirect {
-                    add(.redirect3xx)
-                    if let r = a.redirects[p.id] {
-                        if r.loop { add(.redirectLoop) } else if r.hops >= 2 { add(.redirectChain) }
-                    }
-                }
-                if p.responseTimeMs > t.slowResponseMs { add(.slowResponse) }
-                if p.statusCode == 200, p.sniffedHTML == true { add(.nonHTMLContentType) }
+            var f = PageFlags(rawValue: UInt32(linkIssues[p.id] ?? 0))
+            func set(_ flag: PageFlags, _ condition: Bool) { if condition { f.insert(flag) } }
+            set(.inSitemap, data.sitemapIds.contains(p.id))
+            set(.inSeveralSitemaps, (data.sitemapFiles[p.id]?.count ?? 0) > 1)
+            set(.linksToOthers, linksToOthers.contains(p.id))
+            set(.followedInlink, followedTargets.contains(p.id))
+            set(.indexableInlink, uniqueSources[p.id]?.contains { a.metrics[$0]?.indexability.isIndexable == true } ?? false)
+            set(.severalCanonicals, m.canonicalTargets.count > 1)
+            set(.differentCanonicals, Set(m.canonicalTargets).count > 1)
+            if let ct = m.canonicalTarget, ct != p.id { set(.wrongCanonicalTarget, data.page(ct)?.response.isWrongForCanonical ?? false) }
+            if let targets = hreflangTargets[p.id] {
+                f.insert(.hreflangLinks)
+                set(.hreflangSelf, targets.contains(p.id))
+                set(.wrongHreflangTarget, targets.contains { data.page($0)?.response.isWrongForHreflang ?? false })
+                set(.hreflangNoReturn, targets.contains { t in
+                    guard t != p.id, let tp = data.page(t), tp.isContentPage else { return false }
+                    return !(hreflangTargets[t] ?? []).contains(p.id)
+                })
             }
-
-            switch m.indexability {
-            case .noindex: add(.noindex)
-            case .canonicalized: add(.canonicalOther)
-            default: break
+            if let r = a.redirects[p.id] {
+                set(.redirectLoop, r.loop)
+                set(.redirectChain, r.hops >= 2)
             }
-            if let ct = m.canonicalTarget, ct != p.id, let target = data.page(ct), target.state != .fetched || (target.statusCode != 200 && !target.isRateLimited) {
-                add(.canonicalToNon200)
-            }
-            if data.sitemapIds.contains(p.id), !m.indexability.isIndexable { add(.nonIndexableInSitemap) }
-            if (data.sitemapFiles[p.id]?.count ?? 0) > 1 { add(.inMultipleSitemaps) }
-
             if p.isContentPage, let h = p.html {
-                // Значение, которое браузер не примет (`content=""`, `url=/x` без времени), ничего не делает.
-                if let raw = h.metaRefresh, HTMLAnalyzer.parseMetaRefresh(raw) != nil { add(.metaRefresh) }
-                // Только если sitemap загрузился: без него «не в sitemap» была бы каждая страница.
-                if !data.sitemapIds.isEmpty, m.indexability.isIndexable, !data.sitemapIds.contains(p.id) { add(.notInSitemap) }
-                // № 112. В обходах старше 2026-11-12 счётчиков нет (nil) — проверки молчат.
-                if h.headBreaker != nil { add(.headInvalidElement) }
-                if (h.headCount ?? 0) > 1 || (h.bodyCount ?? 0) > 1 { add(.headBodyMultiple) }
-                if h.headCount == 0 || h.bodyCount == 0 { add(.headBodyMissing) }
-
-                let title = h.title ?? ""
-                if title.isEmpty { add(.titleMissing) }
-                else {
-                    if title.count < t.titleMin { add(.titleTooShort) }
-                    if title.count > t.titleMax { add(.titleTooLong) }
-                }
-                if h.titles.count > 1 { add(.titleMultiple) }
-                if dupTitles.contains(p.id) { add(.titleDuplicate) }
-
-                let desc = h.description ?? ""
-                if desc.isEmpty { add(.descriptionMissing) }
-                else {
-                    if desc.count < t.descriptionMin { add(.descriptionTooShort) }
-                    if desc.count > t.descriptionMax { add(.descriptionTooLong) }
-                }
-                if h.descriptions.count > 1 { add(.descriptionMultiple) }
-                if dupDescs.contains(p.id) { add(.descriptionDuplicate) }
-
-                let h1 = h.h1s
-                if h1.isEmpty { add(.h1Missing) }
-                if h1.count > 1 { add(.h1Multiple) }
-                if h1.contains(where: { $0.isEmpty }) { add(.h1Empty) }
-                if dupH1.contains(p.id) { add(.h1Duplicate) }
-                if let first = h1.first, !first.isEmpty, first.lowercased() == title.lowercased() { add(.h1EqualsTitle) }
-                if h1.contains(where: { $0.count > t.h1Max }) { add(.h1TooLong) }
-
-                if hasSkippedLevel(h.headings) { add(.headingSkippedLevel) }
-                if h.headings.contains(where: { $0.level > 1 && $0.text.isEmpty }) { add(.headingEmpty) }
-                if let firstH1 = h.headings.firstIndex(where: { $0.level == 1 }), h.headings[..<firstH1].contains(where: { $0.level > 1 }) {
-                    add(.headingBeforeH1)
-                }
-                if h.firstH2 == nil { add(.h2Missing) }
-                if h.headings.contains(where: { $0.level == 2 && $0.text.count > t.h2Max }) { add(.h2TooLong) }
-                if dupH2.contains(p.id) { add(.h2Duplicate) }
-
-                // Canonical: адреса сравниваются после нормализации, чтобы `/about/` и полный адрес были одним.
-                if m.canonicalTargets.isEmpty, h.canonicals.isEmpty { add(.canonicalMissing) }
-                if m.canonicalTargets.count > 1 {
-                    add(Set(m.canonicalTargets).count > 1 ? .canonicalMultipleDifferent : .canonicalMultipleSame)
-                }
-                if h.canonicals.contains(where: isRelativeURL) { add(.canonicalRelative) }
-
-                if !h.hreflang.isEmpty {
-                    if h.hreflang.contains(where: { !isValidHreflang($0.lang) }) { add(.hreflangInvalidCode) }
-                    if !h.hreflang.contains(where: { $0.lang.lowercased() == "x-default" }) { add(.hreflangNoXDefault) }
-                    // Проверки по целям — только если обходчик записал связи hreflang:
-                    // в обходах до 2026-11-11 их нет, и без этого условия «нет ссылки на себя» было бы везде.
-                    let targets = hreflangTargets[p.id] ?? []
-                    if !targets.isEmpty {
-                        if !targets.contains(p.id) { add(.hreflangNoSelf) }
-                        if targets.contains(where: { t in data.page(t).map { $0.state == .failed || ($0.state == .fetched && $0.statusCode != 200 && !$0.isRateLimited) } ?? false }) {
-                            add(.hreflangTargetNon200)
-                        }
-                        let noReturn = targets.contains { t in
-                            guard t != p.id, let tp = data.page(t), tp.isContentPage else { return false }
-                            return !(hreflangTargets[t] ?? []).contains(p.id)
-                        }
-                        if noReturn { add(.hreflangNoReturn) }
-                    }
-                }
-
-                if dupContent.contains(p.id) { add(.duplicateContent) }
-                if m.nearDuplicate != nil { add(.nearDuplicateContent) }
-                if dupVariants.contains(p.id) { add(.urlVariantDuplicate) }
-                if h.wordCount < t.minWords { add(.lowWordCount) }
-                if h.imagesWithoutAlt > 0 { add(.imagesWithoutAlt) }
-                if h.imagesEmptyAlt > 0 { add(.imagesEmptyAlt) }
-                if h.longAltCount(max: t.altMax) > 0 { add(.imagesLongAlt) }
-                // В обходах старше 2026-12-02 признаков нет (nil) – проверка молчит.
-                if IssueID.looksClientRendered(h) { add(.jsRenderedContent) }
-                if (h.insecureResources ?? 0) > 0 { add(.mixedContent) }
-
-                if m.brokenOutlinks > 0 { add(.brokenInternalLinks) }
-                if m.redirectOutlinks > 0 { add(.linksToRedirects) }
-                if m.nofollowOutlinks > 0 { add(.internalNofollow) }
-                if !linksToOthers.contains(p.id) { add(.noInternalOutlinks) }
-                if m.outInternal > t.outInternalMax { add(.tooManyInternalOutlinks) }
-                if m.outExternal > t.outExternalMax { add(.tooManyExternalOutlinks) }
-                if let found = linkIssues[p.id] { for i in LinkChecks.ids where found.contains(i) { add(i) } }
-                if h.fragmentLinks.contains(where: { PageAnchors.isBroken($0, target: data.page($0.target)) }) { add(.brokenAnchors) }
-                for i in URLChecks.issues(p.url, t) { add(i) }
-
-                // Входящие считаются только в режиме «паук»: в списке URL они неполные.
-                // Неиндексируемой странице вес не нужен, поэтому проверки по входящим — только для индексируемых.
-                if isSpider, m.indexability.isIndexable, p.id != data.startId {
-                    if data.sitemapIds.contains(p.id), m.uniqueInlinks == 0 { add(.orphanPages) }
-                    if let d = m.depth, d > t.maxClickDepth { add(.deepPages) }
-                    if (1...max(1, t.fewInlinksMax)).contains(m.uniqueInlinks) { add(.fewInlinks) }
-                    if let sources = uniqueSources[p.id], !sources.isEmpty {
-                        if !followedTargets.contains(p.id) { add(.nofollowInlinksOnly) }
-                        if !sources.contains(where: { a.metrics[$0]?.indexability.isIndexable == true }) { add(.nonIndexableInlinksOnly) }
-                    }
-                }
+                set(.brokenAnchors, h.fragmentLinks.contains { PageAnchors.isBroken($0, target: data.page($0.target)) })
             }
+            set(.titleDuplicate, dupTitles.contains(p.id))
+            set(.descriptionDuplicate, dupDescs.contains(p.id))
+            set(.h1Duplicate, dupH1.contains(p.id))
+            set(.h2Duplicate, dupH2.contains(p.id))
+            set(.contentDuplicate, dupContent.contains(p.id))
+            set(.urlDuplicate, dupVariants.contains(p.id))
 
+            var issues: [IssueID] = []
+            rules.issues(PageFacts(p), id: p.id, url: p.url, m, f, into: &issues)
             m.issues = issues
             a.metrics[p.id] = m
             for i in issues { a.issues[i, default: []].append(p.id) }
@@ -943,18 +844,38 @@ public enum CrawlAnalyzer {
     }
 
     static func indexability(of p: PageRecord, canonicalTarget: Int32?, preset: UserAgentPreset) -> Indexability {
-        switch p.state {
+        indexability(p.response, noindex: isNoindex(p, preset: preset), canonicalized: canonicalTarget != nil && canonicalTarget != p.id)
+    }
+
+    /// `canonicalized` – первый canonical ведёт на другой адрес.
+    static func indexability(_ r: TargetResponse, noindex: @autoclosure () -> Bool, canonicalized: Bool) -> Indexability {
+        switch r.state {
         case .blockedByRobots: return .blockedByRobots
         case .failed: return .failed
         case .fetched: break
         }
-        if p.isRedirect { return .redirect(p.statusCode) }
-        if p.isRateLimited { return .notChecked }
-        if p.statusCode != 200 { return .status(p.statusCode) }
-        let (directives, botName) = robotsDirectives(of: p, preset: preset)
-        if hasNoindex(directives) || xRobotsNoindex(p.xRobotsTag, bot: botName) { return .noindex }
-        if let ct = canonicalTarget, ct != p.id { return .canonicalized }
-        return .indexable
+        if r.isRedirect { return .redirect(r.status) }
+        if r.isRateLimited { return .notChecked }
+        if r.status != 200 { return .status(r.status) }
+        if noindex() { return .noindex }
+        return canonicalized ? .canonicalized : .indexable
+    }
+
+    static func isNoindex(_ p: PageRecord, preset: UserAgentPreset) -> Bool {
+        let (directives, bot) = robotsDirectives(of: p, preset: preset)
+        return hasNoindex(directives) || xRobotsNoindex(p.xRobotsTag, bot: bot)
+    }
+
+    /// Конец цепочки редиректов. `next` – загруженная страница, на которую ведёт эта, `nil` – дальше обходчик не ходил.
+    static func followRedirects(from start: Int32, next: (Int32) -> Int32?, isRedirect: (Int32) -> Bool) -> (last: Int32, hops: Int, loop: Bool) {
+        var hops = 1, visited: Set<Int32> = [start], last = start
+        while let n = next(last) {
+            if !visited.insert(n).inserted { return (last, hops, true) }
+            last = n
+            guard isRedirect(n) else { break }
+            hops += 1
+        }
+        return (last, hops, false)
     }
 
     /// Значения meta robots и meta своего робота, имя робота для префикса в X-Robots-Tag.

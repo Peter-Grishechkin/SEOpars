@@ -121,6 +121,10 @@ final class Statement {
 
     // Привязка без `Any?`: ссылок миллионы, и приведение типов стоило бы столько же, сколько сама вставка.
     func set(_ idx: Int32, _ value: Int) { sqlite3_bind_int64(stmt, idx, Int64(value)) }
+    func set(_ idx: Int32, _ value: Double) { sqlite3_bind_double(stmt, idx, value) }
+    func setNull(_ idx: Int32) { sqlite3_bind_null(stmt, idx) }
+    /// Готовит запрос к повтору, оставляя привязанные значения.
+    func rewind() { sqlite3_reset(stmt) }
     /// С длиной, а не до нулевого байта: U+0000 внутри текста не должен его обрезать.
     func set(_ idx: Int32, _ value: String) {
         var value = value
@@ -148,6 +152,11 @@ final class Statement {
     func string(_ col: Int32) -> String? {
         guard let p = sqlite3_column_text(stmt, col) else { return nil }
         return String(decoding: UnsafeBufferPointer(start: p, count: Int(sqlite3_column_bytes(stmt, col))), as: UTF8.self)
+    }
+    /// Текст или blob без копии: указатель жив до следующего `step()`.
+    func bytes(_ col: Int32) -> UnsafeBufferPointer<UInt8> {
+        let p = sqlite3_column_blob(stmt, col)?.assumingMemoryBound(to: UInt8.self)
+        return UnsafeBufferPointer(start: p, count: p == nil ? 0 : Int(sqlite3_column_bytes(stmt, col)))
     }
     func data(_ col: Int32) -> Data? {
         guard let p = sqlite3_column_blob(stmt, col) else { return nil }
@@ -244,7 +253,7 @@ public final class CrawlStore: @unchecked Sendable {
         try store.db.exec(writerPragmas)
         // Одной транзакцией: файл без версии считался бы старым.
         try store.db.transaction {
-            try store.db.exec(SchemaV2.ddl)
+            try store.db.exec(SchemaV2.ddl + SchemaV2.resultsDDL())
             try SchemaV2.addMissingColumns(store.db)
             try store.setMeta("schema", Data(String(SchemaV2.version).utf8))
             try store.setMeta("config", try store.encoder.encode(config))
@@ -272,6 +281,16 @@ public final class CrawlStore: @unchecked Sendable {
             else if try !SchemaV2.missingColumns(db).isEmpty { try db.transaction { try SchemaV2.addMissingColumns(db) } }
         }
         return CrawlStore(fileURL: url, db: db, schema: schema)
+    }
+
+    /// Обходы 0.9.0 и старше (схема v1) не поддерживаются (решение 2026-12-21). Файл открывается только для чтения и не меняется,
+    /// поэтому вызывать до `open` на запись.
+    public static func checkVersion(at url: URL) throws {
+        let store = try open(at: url, readOnly: true)
+        guard store.schema == 1 else { return }
+        // Настроек нет – это не старый обход, а пустой файл или копия без -wal: о них скажет `config()`.
+        _ = try store.config()
+        throw StoreError(description: "Обход сделан в SEOpars 0.9.0 или старше, эта версия такие файлы не открывает: \(url.path)")
     }
 
     /// Версии в файле нет – формат v1. Таблицы `meta` нет в пустом файле и в копии без -wal: об этом скажет `load()`.
@@ -369,7 +388,7 @@ public final class CrawlStore: @unchecked Sendable {
 
     // MARK: - Чтение
 
-    private func config() throws -> CrawlConfig {
+    func config() throws -> CrawlConfig {
         let data: Data?
         do { data = try meta("config") } catch {
             // Так выглядит копия обхода до P-7, у которого данные остались в -wal.
