@@ -71,10 +71,25 @@ end run
 EOF
 }
 
-MAIN='group 2 of splitter group 1 of group 1 of window 1'
+# Нажимает пункт меню приложения по названию (P-735): вкладки обхода и инспектор есть в меню с P-730, и названия
+# не зависят ни от порядка вкладок, ни от того, какими элементами они нарисованы в окне.
+menu() {
+  ax "
+    repeat with m in menu bar items of menu bar 1
+      if exists menu item \"$1\" of menu 1 of m then
+        click menu item \"$1\" of menu 1 of m
+        return
+      end if
+    end repeat
+    error \"в меню нет пункта: $1\"" >/dev/null
+  sleep 1
+}
 
-tab() { ax "click radio button $1 of radio group 1 of $MAIN" >/dev/null; sleep 1; }
-inspector() { ax "click checkbox 1 of $MAIN" >/dev/null; sleep 1; }
+# Обход завершён – по файлу обхода во временной папке: в окне состояние стоит в подзаголовке, а не текстом внутри.
+crawl_finished() {
+  [[ $(sqlite3 -readonly "$HOME_DIR/Library/Application Support/SEOpars/Crawls/"*.seocrawl \
+    "SELECT CAST(value AS TEXT) FROM meta WHERE key='state'" 2>/dev/null) == finished ]]
+}
 
 # Выделяет строку таблицы или списка, в которой есть текст $1.
 # entire contents идёт в глубину, поэтому текст стоит после своей строки.
@@ -90,7 +105,7 @@ select_row() {
 
 select_row_once() {
   ax "
-    set els to entire contents of $MAIN
+    set els to entire contents of window 1
     set lastRow to missing value
     set done to false
     repeat with i from 1 to count of els
@@ -134,6 +149,8 @@ for MODE in ${MODES:-light dark}; do
   echo "Тема: $MODE"
   HOME_DIR="$WORK/home-$MODE"
   mkdir -p "$HOME_DIR"
+  # Вкладка и видимость инспектора хранятся в настройках (P-730): вторая тема начинала бы со скрытым инспектором.
+  defaults delete $BUNDLE >/dev/null 2>&1 || true
   # Через open (LaunchServices): только так macOS даёт новому окну фокус, пока активно другое приложение.
   # Тему задаёт appearance.dylib: системная тема не меняется.
   open -n -F --env HOME="$HOME_DIR" --env CFFIXED_USER_HOME="$HOME_DIR" \
@@ -145,25 +162,23 @@ for MODE in ${MODES:-light dark}; do
   for _ in {1..40}; do APP=$(pgrep -n -f "$WORK/SEOpars.app/Contents/MacOS/SEOpars" || true); [[ -n $APP ]] && break; sleep 0.25; done
   [[ -n $APP ]] || { echo "SEOpars не запустился" >&2; exit 1; }
 
-  for _ in {1..120}; do
-    [[ $(ax "exists static text \"Завершён\" of $MAIN" 2>/dev/null) == true ]] && break
-    sleep 0.5
-  done
-  [[ $(ax "exists static text \"Завершён\" of $MAIN") == true ]] || { echo "обход не завершился" >&2; exit 1; }
+  for _ in {1..120}; do crawl_finished && break; sleep 0.5; done
+  crawl_finished || { echo "обход не завершился" >&2; exit 1; }
+  sleep 2  # окно дочитывает последние страницы и пересчитывает проблемы
 
-  tab 2
+  menu "Страницы"
   select_row "shu-puer-guntin-2018"
   shot "pages-$MODE.png"
 
-  inspector
-  tab 1
+  menu "Скрыть инспектор"
+  menu "Обзор"
   shot "overview-$MODE.png"
 
-  tab 7
+  menu "Проблемы"
   select_row "Title повторяется"
   shot "issues-$MODE.png"
 
-  tab 5
+  menu "Ссылки"
   shot "links-$MODE.png"
 
   kill "$APP" 2>/dev/null || true

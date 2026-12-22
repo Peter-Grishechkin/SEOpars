@@ -378,12 +378,12 @@ struct StatsBar: View {
             if session.isRunning { ProgressView().controlSize(.small) }
             stat("Обойдено", s.crawled)
             stat("В очереди", s.queued)
-            stat("2xx", s.status2xx, .green)
-            stat("3xx", s.status3xx, .orange)
-            stat("4xx", s.status4xx, .red)
-            if s.rateLimited > 0 { stat("429", s.rateLimited, .orange) }
-            stat("5xx", s.status5xx, .red)
-            stat("Нет ответа", s.errors, .red)
+            stat("2xx", s.status2xx, .ok)
+            stat("3xx", s.status3xx, .warning)
+            stat("4xx", s.status4xx, .error)
+            if s.rateLimited > 0 { stat("429", s.rateLimited, .warning) }
+            stat("5xx", s.status5xx, .error)
+            stat("Нет ответа", s.errors, .error)
             stat("robots.txt", s.blocked)
             if session.isRunning {
                 Text(String(format: "%.1f URL/с", s.urlsPerSecond).decimalComma).monospacedDigit().foregroundStyle(.secondary)
@@ -410,10 +410,10 @@ struct StatsBar: View {
 
     static let provisionalText = "Обход не завершён: дубли, сироты и глубина — промежуточные"
 
-    func stat(_ title: String, _ value: Int, _ color: Color = .primary) -> some View {
+    func stat(_ title: String, _ value: Int, _ color: StatusColor = .plain) -> some View {
         HStack(spacing: 4) {
             Text(title).foregroundStyle(.secondary)
-            Text("\(value)").monospacedDigit().foregroundStyle(value > 0 ? color : .secondary)
+            Text("\(value)").monospacedDigit().foregroundStyle(value > 0 ? color : .muted)
         }
         .fixedSize()
     }

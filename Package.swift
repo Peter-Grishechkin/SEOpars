@@ -19,15 +19,17 @@ let package = Package(
             dependencies: ["SwiftSoup"],
             linkerSettings: [.linkedLibrary("sqlite3"), .linkedLibrary("z")]
         ),
+        // Отрисовка страницы через WKWebView (P-30) – отдельно от ядра, чтобы CLI не линковал WebKit.
+        .target(name: "SEOparsRender", dependencies: ["SEOparsCore"]),
         .executableTarget(
             name: "SEOpars",
-            dependencies: ["SEOparsCore", .product(name: "Sparkle", package: "Sparkle")],
+            dependencies: ["SEOparsCore", "SEOparsRender", .product(name: "Sparkle", package: "Sparkle")],
             // Sparkle.framework лежит в Contents/Frameworks собранного приложения (scripts/build-app.sh).
             linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]
         ),
         .executableTarget(name: "seopars-cli", dependencies: ["SEOparsCore"]),
         // Стенд замеров памяти и скорости (P-1), не входит в приложение и релиз.
         .executableTarget(name: "seopars-bench", dependencies: ["SEOparsCore"]),
-        .testTarget(name: "SEOparsCoreTests", dependencies: ["SEOparsCore"]),
+        .testTarget(name: "SEOparsCoreTests", dependencies: ["SEOparsCore", "SEOparsRender"]),
     ]
 )

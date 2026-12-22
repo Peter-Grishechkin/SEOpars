@@ -215,6 +215,11 @@ public final class CrawlSession {
         return await crawler.loadSource(url(id))
     }
 
+    /// Сравнивает ответ сервера с HTML страницы после JavaScript (P-30). В файл ничего не пишет.
+    public func compareRendered(for id: Int32, server: String, rendered: String) async -> RenderComparison? {
+        await crawler?.compareRendered(url(id), server: server, rendered: rendered)
+    }
+
     public func linkRows(_ indices: [Int]) -> [LinkRow] {
         let display = displayURLs()
         return indices.compactMap { i in i < data.links.count ? LinkRow.make(i, data.links[i], data, display: display) : nil }

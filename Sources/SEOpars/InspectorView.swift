@@ -3,7 +3,7 @@ import SEOparsCore
 import SwiftUI
 
 enum InspectorTab: String, CaseIterable, Identifiable {
-    case summary, headings, inlinks, outlinks, http, source
+    case summary, headings, inlinks, outlinks, http, source, javascript
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -13,6 +13,7 @@ enum InspectorTab: String, CaseIterable, Identifiable {
         case .outlinks: "Исходящие"
         case .http: "HTTP"
         case .source: "Код"
+        case .javascript: "JavaScript"
         }
     }
 }
@@ -59,6 +60,9 @@ struct InspectorView: View {
                     case .source:
                         // Своё состояние на каждую страницу: загрузка прежней отменяется, а её поздний ответ не покажется.
                         SourcePane(session: session, page: page).id(id)
+                    case .javascript:
+                        // То же: выбрана другая страница – отрисовка прежней прерывается.
+                        RenderPane(session: session, page: page).id(id)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -258,13 +262,13 @@ struct HeadingsPane: View {
                             Text("H\(h.level)")
                                 .font(.caption.monospaced().bold())
                                 .padding(.horizontal, 5).padding(.vertical, 1)
-                                .background(color(h.level).opacity(0.2), in: RoundedRectangle(cornerRadius: 4))
+                                .background(color(h.level).base.opacity(0.2), in: RoundedRectangle(cornerRadius: 4))
                                 .foregroundStyle(color(h.level))
                             Text(h.text.isEmpty ? "(пустой заголовок)" : h.text)
-                                .foregroundStyle(h.text.isEmpty ? Color.red : Color.primary)
+                                .foregroundStyle(h.text.isEmpty ? StatusColor.error : .plain)
                                 .textSelection(.enabled)
                             if prev > 0, h.level > prev + 1 {
-                                Text("пропуск уровня: H\(prev) → H\(h.level)").font(.caption).foregroundStyle(.orange)
+                                Text("пропуск уровня: H\(prev) → H\(h.level)").font(.caption).foregroundStyle(StatusColor.warning)
                             }
                         }
                         .padding(.leading, CGFloat(max(0, h.level - 1)) * 18)
@@ -276,11 +280,11 @@ struct HeadingsPane: View {
         }
     }
 
-    func color(_ level: Int) -> Color {
+    func color(_ level: Int) -> StatusColor {
         switch level {
-        case 1: .red
-        case 2: .orange
-        case 3: .green
+        case 1: .error
+        case 2: .warning
+        case 3: .ok
         case 4: .blue
         default: .purple
         }
@@ -410,12 +414,12 @@ struct SourcePane: View {
             case .missing where page.state == .blockedByRobots:
                 Text("Страница закрыта в robots.txt, обходчик её не загружал").foregroundStyle(.secondary)
             case .missing:
-                prompt("Исходный код в файле обхода не хранится. Его можно загрузить с сайта: он может отличаться от того, что получил обходчик.",
-                       button: "Загрузить исходный код")
+                InspectorPrompt("Исходный код в файле обхода не хранится. Его можно загрузить с сайта: он может отличаться от того, что получил обходчик.",
+                                button: "Загрузить исходный код", action: load)
             case .loading:
                 ProgressView("Загрузка исходного кода…")
             case .result(.failed(let message)):
-                prompt("Не удалось загрузить исходный код. \(message)", button: "Повторить")
+                InspectorPrompt("Не удалось загрузить исходный код. \(message)", button: "Повторить", action: load)
             case .result(.loaded(let text, let date, let truncatedAt)):
                 VStack(spacing: 0) {
                     Text(note(date, truncatedAt))
@@ -444,25 +448,38 @@ struct SourcePane: View {
         }
     }
 
-    func prompt(_ text: String, button: String) -> some View {
-        VStack(spacing: 12) {
-            Text(text)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .textSelection(.enabled)
-                .frame(maxWidth: 480)
-            Button(button) {
-                content = .loading
-                attempt += 1
-            }
-        }
-        .padding(12)
+    func load() {
+        content = .loading
+        attempt += 1
     }
 
     func note(_ date: Date, _ truncatedAt: Int?) -> String {
         var s = "Загружено сейчас, \(date.formatted(date: .numeric, time: .standard)), а не во время обхода."
         if let truncatedAt { s += " Показаны первые \(truncatedAt / 1_048_576) МБ: больше обходчик не читает." }
         return s
+    }
+}
+
+/// Пояснение с кнопкой посреди вкладки инспектора: «Код» и «JavaScript» обращаются к сайту только по ней.
+struct InspectorPrompt: View {
+    let text: String
+    let button: String
+    let action: () -> Void
+
+    init(_ text: String, button: String, action: @escaping () -> Void) {
+        (self.text, self.button, self.action) = (text, button, action)
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Text(text)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .textSelection(.enabled)
+                .frame(maxWidth: 480)
+            Button(button, action: action)
+        }
+        .padding(12)
     }
 }
 

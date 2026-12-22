@@ -44,13 +44,18 @@ public final class Fetcher: Sendable {
 
     deinit { session.invalidateAndCancel() }
 
-    /// Загружает адрес. Тело читается только если `wantBody` вернул true для Content-Type.
-    public func fetch(_ url: URL, userAgent: String, maxBytes: Int, wantBody: @Sendable (String) -> Bool) async -> FetchResult {
+    /// Запрос страницы: с теми же заголовками её просит и отрисовка (P-30), чтобы сервер отдал то же самое.
+    public static func request(_ url: URL, userAgent: String) -> URLRequest {
         var req = URLRequest(url: url)
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
         req.setValue("ru-RU,ru;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+        return req
+    }
 
+    /// Загружает адрес. Тело читается только если `wantBody` вернул true для Content-Type.
+    public func fetch(_ url: URL, userAgent: String, maxBytes: Int, wantBody: @Sendable (String) -> Bool) async -> FetchResult {
+        let req = Self.request(url, userAgent: userAgent)
         var result = FetchResult()
         let start = ContinuousClock.now
         do {
@@ -99,7 +104,7 @@ public final class Fetcher: Sendable {
         return Int(d.components.seconds * 1000 + d.components.attoseconds / 1_000_000_000_000_000)
     }
 
-    static func describe(_ error: Error) -> String {
+    public static func describe(_ error: Error) -> String {
         guard let e = error as? URLError else { return error.localizedDescription }
         switch e.code {
         case .timedOut: return "Тайм-аут"

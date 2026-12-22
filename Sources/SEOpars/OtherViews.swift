@@ -106,7 +106,7 @@ struct LinksView: View {
             if matched > rows.count {
                 Text("В таблице первые \(rows.count) из \(matched). Уточните фильтр или поиск, все строки — в CSV.")
                     .font(.caption)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(StatusColor.warning)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 12)
                     .padding(.bottom, 6)
@@ -204,17 +204,17 @@ struct RedirectsView: View {
             .padding(.bottom, 8)
             Table(rows, selection: $selection, sortOrder: $sortOrder) {
                 TableColumn("URL", value: \RedirectRow.url) { URLCell(url: $0.url, origin: session.displayOrigin) }.width(min: 180, ideal: 300)
-                TableColumn("Код", value: \RedirectRow.status) { Text("\($0.status)").monospacedDigit().foregroundStyle(.orange) }.width(min: 40, ideal: 50)
+                TableColumn("Код", value: \RedirectRow.status) { Text("\($0.status)").monospacedDigit().foregroundStyle(StatusColor.warning) }.width(min: 40, ideal: 50)
                 TableColumn("Куда", value: \RedirectRow.target) { URLCell(url: $0.target, origin: session.displayOrigin) }.width(min: 160, ideal: 260)
                 TableColumn("Конечный URL", value: \RedirectRow.finalURL) { URLCell(url: $0.finalURL, origin: session.displayOrigin) }.width(min: 160, ideal: 260)
                 TableColumn("Код конечного", value: \RedirectRow.finalStatus) { r in
                     Text(r.finalStatus == 0 ? "—" : "\(r.finalStatus)").monospacedDigit()
-                        .foregroundStyle(r.finalStatus == 200 ? Color.green : Color.red)
+                        .foregroundStyle(r.finalStatus == 200 ? StatusColor.ok : .error)
                 }.width(min: 50, ideal: 70)
                 TableColumn("Шагов", value: \RedirectRow.hops) { r in
-                    Text("\(r.hops)").monospacedDigit().foregroundStyle(r.hops > 1 ? Color.orange : Color.primary)
+                    Text("\(r.hops)").monospacedDigit().foregroundStyle(r.hops > 1 ? StatusColor.warning : .plain)
                 }.width(min: 40, ideal: 50)
-                TableColumn("Петля", value: \RedirectRow.loop) { Text($0.loop).foregroundStyle(.red) }.width(min: 40, ideal: 50)
+                TableColumn("Петля", value: \RedirectRow.loop) { Text($0.loop).foregroundStyle(StatusColor.error) }.width(min: 40, ideal: 50)
                 TableColumn("Входящие", value: \RedirectRow.inlinks) { Text("\($0.inlinks)").monospacedDigit() }.width(min: 50, ideal: 64)
             }
         }
@@ -463,17 +463,17 @@ enum IssueHelp {
         case .titleDuplicate, .descriptionDuplicate, .h1Duplicate, .duplicateContent:
             "Сравниваются только индексируемые страницы с кодом 200. Во время обхода число растёт."
         case .h2Duplicate:
-            "Сравниваются только индексируемые страницы с кодом 200. Во время обхода число растёт. Часто первым H2 оказывается заголовок блока в подвале. Если в браузере первый H2 другой, H2 текста вставляет JavaScript: SEOpars читает HTML ответа сервера, как робот без отрисовки. Сравните с исходным кодом страницы (Cmd+Option+U) и посмотрите проблему «Похоже, часть содержимого рисует JavaScript»."
+            "Сравниваются только индексируемые страницы с кодом 200. Во время обхода число растёт. Часто первым H2 оказывается заголовок блока в подвале. Если в браузере первый H2 другой, H2 текста вставляет JavaScript: SEOpars читает HTML ответа сервера, как робот без отрисовки. Проверьте страницу на вкладке «JavaScript» инспектора и посмотрите проблему «Похоже, часть содержимого рисует JavaScript»."
         case .h1Missing:
-            "Если в браузере H1 есть, а здесь нет – его вставляет JavaScript: SEOpars читает HTML ответа сервера, как робот без отрисовки. Сравните с исходным кодом страницы (Cmd+Option+U) и посмотрите проблему «Похоже, часть содержимого рисует JavaScript»."
+            "Если в браузере H1 есть, а здесь нет – его вставляет JavaScript: SEOpars читает HTML ответа сервера, как робот без отрисовки. Проверьте страницу на вкладке «JavaScript» инспектора и посмотрите проблему «Похоже, часть содержимого рисует JavaScript»."
         case .brokenInternalLinks:
             "Страницы, на которых есть ссылки на адреса с кодом 4xx/5xx или ошибкой. Сами ссылки — во вкладке «Исходящие» инспектора или в «Ссылках» с фильтром «Битые»."
         case .linksToRedirects:
             "Ссылку лучше заменить на конечный адрес редиректа. Список — «Ссылки» → «На редирект»."
         case .orphanPages:
-            "Адрес есть в sitemap, но ни одна обойдённая страница на него не ссылается. Если в браузере ссылки на страницу есть, а здесь их нет, их вставляет JavaScript: SEOpars читает HTML ответа сервера, как робот без отрисовки. Сравните с исходным кодом страницы (Cmd+Option+U) и посмотрите проблему «Похоже, часть содержимого рисует JavaScript»."
+            "Адрес есть в sitemap, но ни одна обойдённая страница на него не ссылается. Если в браузере ссылки на страницу есть, а здесь их нет, их вставляет JavaScript: SEOpars читает HTML ответа сервера, как робот без отрисовки. Проверьте страницу на вкладке «JavaScript» инспектора и посмотрите проблему «Похоже, часть содержимого рисует JavaScript»."
         case .jsRenderedContent:
-            "Признаки по HTML ответа сервера: в скриптах страницы не меньше 20 адресов этого сайта, которых нет среди ссылок <a>, и их больше, чем самих ссылок; или в HTML меньше 10 слов при подключённых скриптах. Сам JavaScript SEOpars не выполняет, поэтому это подсказка, а не замер. Пустую страницу со скриптами отдаёт и защита от роботов. Содержимое, которое скрипт догружает запросом к серверу, по этим признакам не видно. В обходах до 2026-12-02 признаки не записывались – нужен повторный обход."
+            "Признаки по HTML ответа сервера: в скриптах страницы не меньше 20 адресов этого сайта, которых нет среди ссылок <a>, и их больше, чем самих ссылок; или в HTML меньше 10 слов при подключённых скриптах. При обходе SEOpars JavaScript не выполняет, поэтому это подсказка, а не замер: точный ответ для одной страницы даёт вкладка «JavaScript» инспектора. Пустую страницу со скриптами отдаёт и защита от роботов. Содержимое, которое скрипт догружает запросом к серверу, по этим признакам не видно. В обходах до 2026-12-02 признаки не записывались – нужен повторный обход."
         case .deepPages:
             "Глубина — кратчайший путь в кликах от стартовой страницы по ссылкам и редиректам."
         case .nofollowInlinksOnly:
@@ -546,11 +546,11 @@ struct OverviewView: View {
                 // Два ряда (P-730-9): что сломано – и сколько всего. Клик по плитке открывает список (P-730-1).
                 TileSection(title: "Ошибки") {
                     LazyVGrid(columns: grid, spacing: 12) {
-                        Tile(title: "Ошибки 4xx", value: s.status4xx, color: .red) { app.showPages(.clientError) }
-                        Tile(title: "Ошибки 5xx", value: s.status5xx, color: .red) { app.showPages(.serverError) }
-                        Tile(title: "Нет ответа", value: s.errors, color: .red) { app.showPages(.noResponse) }
+                        Tile(title: "Ошибки 4xx", value: s.status4xx, color: .error) { app.showPages(.clientError) }
+                        Tile(title: "Ошибки 5xx", value: s.status5xx, color: .error) { app.showPages(.serverError) }
+                        Tile(title: "Нет ответа", value: s.errors, color: .error) { app.showPages(.noResponse) }
                         Tile(title: "Закрыто в robots.txt", value: s.blocked) { app.showPages(.blocked) }
-                        if s.rateLimited > 0 { Tile(title: "Не проверено (429)", value: s.rateLimited, color: .orange) { app.showPages(.notChecked) } }
+                        if s.rateLimited > 0 { Tile(title: "Не проверено (429)", value: s.rateLimited, color: .warning) { app.showPages(.notChecked) } }
                     }
                 }
                 TileSection(title: "Объём") {
@@ -558,7 +558,7 @@ struct OverviewView: View {
                         Tile(title: "Обойдено URL", value: s.crawled) { app.showPages(.all) }
                         Tile(title: "HTML с кодом 200", value: content) { app.showPages(.content) }
                         Tile(title: "Индексируются", value: indexable) { app.showPages(.indexable) }
-                        Tile(title: "Редиректы 3xx", value: s.status3xx, color: .orange) { app.showPages(.redirects) }
+                        Tile(title: "Редиректы 3xx", value: s.status3xx, color: .warning) { app.showPages(.redirects) }
                         // Без перехода: «Ссылки» считают все виды ссылок и показывают до 5000 строк, число не совпадёт.
                         Tile(title: "Внутренних ссылок", value: internalLinks)
                         Tile(title: "URL в sitemap", value: session.data.sitemapIds.count) { app.showPages(.inSitemap) }
@@ -640,10 +640,10 @@ struct Tile: View {
     let title: String
     let text: String
     let isZero: Bool
-    var color: Color = .primary
+    var color: StatusColor = .plain
     var action: (() -> Void)?
 
-    init(title: String, value: Int, color: Color = .primary, action: (() -> Void)? = nil) {
+    init(title: String, value: Int, color: StatusColor = .plain, action: (() -> Void)? = nil) {
         self.title = title
         self.text = "\(value)"
         self.isZero = value == 0
@@ -669,7 +669,7 @@ struct Tile: View {
 
     var card: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(text).font(.title2.bold()).monospacedDigit().foregroundStyle(isZero ? .secondary : color)
+            Text(text).font(.title2.bold()).monospacedDigit().foregroundStyle(isZero ? .muted : color)
             // Подпись в одну строку и крупнее (P-730-9): плитки одной высоты и читаются.
             Text(title).font(.callout).foregroundStyle(.secondary).lineLimit(1)
         }

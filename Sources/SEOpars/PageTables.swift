@@ -245,7 +245,7 @@ struct PagesTableView: View {
                         Text(r.h1.isEmpty ? (r.h1Count > 0 ? "(пусто)" : "") : r.h1).help(r.h1)
                     }.width(min: 160, ideal: 300).customizationID("h1")
                     TableColumn("Число H1", value: \PageRow.h1Count) { r in
-                        Text("\(r.h1Count)").monospacedDigit().foregroundStyle(r.h1Count == 1 ? Color.primary : Color.red)
+                        Text("\(r.h1Count)").monospacedDigit().foregroundStyle(r.h1Count == 1 ? StatusColor.plain : .error)
                     }.width(min: 50, ideal: 64).customizationID("h1count")
                     TableColumn("H2", value: \PageRow.h2Count) { Text("\($0.h2Count)").monospacedDigit() }.width(min: 30, ideal: 40).customizationID("h2")
                     TableColumn("H3", value: \PageRow.h3Count) { Text("\($0.h3Count)").monospacedDigit() }.width(min: 30, ideal: 40).customizationID("h3")
@@ -254,7 +254,7 @@ struct PagesTableView: View {
                     TableColumn("H6", value: \PageRow.h6Count) { Text("\($0.h6Count)").monospacedDigit() }.width(min: 30, ideal: 40).customizationID("h6")
                 }
                 Group {
-                    TableColumn("Проблемы", value: \PageRow.headingIssues) { Text($0.headingIssues).foregroundStyle(.orange) }
+                    TableColumn("Проблемы", value: \PageRow.headingIssues) { Text($0.headingIssues).foregroundStyle(StatusColor.warning) }
                         .width(min: 100, ideal: 160).customizationID("hissues")
                     TableColumn("Title", value: \PageRow.title) { Text($0.title).help($0.title) }
                         .width(min: 120, ideal: 220).customizationID("title")
@@ -306,21 +306,8 @@ struct IndexabilityText: View {
     var body: some View {
         Text(row.indexabilityShort)
             .lineLimit(1)
-            .foregroundStyle(row.indexable ? Color.primary : Color.orange)
+            .foregroundStyle(row.indexable ? StatusColor.plain : .warning)
             .help(row.indexability)
-    }
-}
-
-/// Цвет кода ответа (компонент «Код ответа» в Penpot): 2xx — `color.status.ok`, 3xx — `redirect`,
-/// 4xx/5xx и ошибка соединения — `error`. Без ответа (не проверялся) — основной цвет текста.
-enum StatusColor {
-    static func of(_ status: Int, failed: Bool = false) -> Color {
-        switch status {
-        case 200..<300: .green
-        case 300..<400, 429: .orange  // 429 – не проверено, а не ошибка (P-4)
-        case 400...: .red
-        default: failed ? .red : .primary
-        }
     }
 }
 
@@ -341,12 +328,12 @@ struct LengthText: View {
             .accessibilityLabel(verdict.spokenText(value))
     }
 
-    var color: Color {
+    var color: StatusColor {
         switch verdict {
-        case .notApplicable: .secondary
-        case .missing: .red
-        case .tooShort, .tooLong: .orange
-        case .normal: .primary
+        case .notApplicable: .muted
+        case .missing: .error
+        case .tooShort, .tooLong: .warning
+        case .normal: .plain
         }
     }
 }

@@ -570,6 +570,15 @@ public actor Crawler {
         return .loaded(text: text, at: Date(), truncatedAt: res.truncated ? await config.maxBodyBytes : nil)
     }
 
+    /// Сравнение ответа сервера с отрисованной страницей для инспектора (P-30): адреса ссылок – после той же
+    /// нормализации и с теми же границами сайта, что при обходе. Разбор идёт не на потоке обходчика.
+    nonisolated func compareRendered(_ address: String, server: String, rendered: String) async -> RenderComparison? {
+        guard let url = URL(string: address) else { return nil }
+        let (normalizer, scope) = await (self.normalizer, self.scope)
+        func content(_ html: String) -> PageContent { PageContent(html: html, url: url, normalizer: normalizer, scope: scope) }
+        return RenderComparison(server: content(server), rendered: content(rendered))
+    }
+
     /// Учитывает ответ в доле 429 и, если это 429, придерживает все потоки и возвращает адрес в конец очереди.
     /// false – ответ обычный или повторы кончились: адрес записывается как есть.
     private func retryRateLimited(_ job: Job, _ res: FetchResult) -> Bool {
