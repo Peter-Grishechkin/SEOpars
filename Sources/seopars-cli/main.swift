@@ -13,6 +13,9 @@ let usage = """
                                                     итог обхода, выгрузка CSV; с --weights – отчёт
                                                     по весам для адресов из файла (weights.csv),
                                                     с --brief – ТЗ по найденным проблемам
+  seopars-cli compare <до.seocrawl> <после.seocrawl> [--csv папка] [ключи]
+                                                    что изменилось между двумя обходами одного сайта;
+                                                    файлы обходов не меняются
   seopars-cli help                                  эта справка (или --help, -h)
 
 Лимита числа страниц нет: обход идёт до конца очереди. Остановить – Ctrl+C, продолжить – resume.
@@ -59,6 +62,14 @@ let usage = """
                      в issue-….csv рядом, поэтому удобнее новая папка: --brief тз/тз.md. Готовые файлы не перезаписываются
   --brief-for all|developer|content     кому: всем, программисту или контент-менеджеру (all)
   --brief-notices    добавить в ТЗ замечания
+
+Ключи compare:
+  --csv DIR          compare-pages.csv – новые, пропавшие и изменившиеся страницы, «было → стало»;
+                     compare-issues.csv – проверка, статус страницы в ней, адрес
+  --rewrite 'REGEX=>ЗАМЕНА'             правило для адресов «до», если сайт переехал, можно несколько раз – по порядку:
+                                        '^http://(.+)$=>https://$1'
+  --lowercase        приводить адреса «до» к нижнему регистру
+  --percent N        показывать изменения числа слов и ссылок больше чем на N % (\(CrawlComparison.Options().percent))
 """
 let helpHint = "\nСправка: seopars-cli --help"
 
@@ -154,15 +165,30 @@ func shown(_ address: String) -> String { CrawlConfig.hasCredentials(address) ? 
     return true
 }
 
+/// `--rewrite 'регулярка=>замена'`, сколько задано.
+@MainActor func rewriteOptions() -> [URLRewriteRule] {
+    var rules: [URLRewriteRule] = []
+    while let v = option("--rewrite") {
+        guard let arrow = v.range(of: "=>", options: .backwards) else { fail("Неверное значение --rewrite: \(v). Нужно 'регулярка=>замена'.\(helpHint)") }
+        func side(_ s: Substring) -> String { s.trimmingCharacters(in: .whitespaces) }
+        let rule = URLRewriteRule(pattern: side(v[..<arrow.lowerBound]), replacement: side(v[arrow.upperBound...]))
+        if rule.pattern.isEmpty || rule.isInvalid { fail("Ошибка в регулярном выражении --rewrite: \(v)\(helpHint)") }
+        rules.append(rule)
+    }
+    return rules
+}
+
 /// То, что осталось после ключей: адрес или файл. Ключ, который никто не забрал, – ошибка,
 /// а не адрес «https://--ключ» с новым файлом обхода (P-8).
-@MainActor func positional() -> String? {
+@MainActor func positional() -> String? { positionals(1).first }
+
+@MainActor func positionals(_ count: Int) -> [String] {
     if let key = args.first(where: { $0.hasPrefix("-") }) {
         // Без «=…»: у `--header="X: токен"` там значение.
         fail("Неизвестный ключ: \(key.prefix { $0 != "=" }). Адрес и файл не могут начинаться с «-».\(helpHint)")
     }
-    if args.count > 1 { fail("Лишний аргумент: \(shown(args[1])).\(helpHint)") }
-    return args.first
+    if args.count > count { fail("Лишний аргумент: \(shown(args[count])).\(helpHint)") }
+    return args
 }
 
 func readAddressList(_ path: String) -> [String] {
@@ -238,6 +264,33 @@ func report(_ file: URL, csvDir: String?, weightsList: String? = nil, brief: (pa
     print("CSV: \(out.path)")
 }
 
+/// Итог сравнения двух обходов (P-1064).
+func compare(_ before: String, _ after: String, _ options: CrawlComparison.Options, csvDir: String?) throws {
+    let c = try CrawlComparison.make(before: URL(fileURLWithPath: before), after: URL(fileURLWithPath: after), options: options)
+    let s = c.summary, t = c.after.summary.thresholds
+    for (name, reader) in [("До", c.before), ("После", c.after)] {
+        print("\(name): \(reader.results.file.path) – страниц \(reader.pageCount), \(reader.config.mode == .list ? "список URL" : URLNormalizer.display(reader.startURL))")
+    }
+    for note in s.notes { print("Внимание: \(note)") }
+    if !s.settings.isEmpty {
+        print("Настройки обходов отличаются, разница может быть из-за них:")
+        for d in s.settings { print("  \(d.name): \(d.before) → \(d.after)") }
+    }
+    print("Страницы: новых \(s.count(.added)), пропало \(s.count(.missing)), изменилось \(s.count(.changed)), без отличий \(s.count(.all) - s.count(.different))"
+        + (s.count(.merged) > 0 ? ", склеилось по правилам \(s.count(.merged))" : ""))
+    for list in CompareList.ready where s.count(list) > 0 { print("  \(list.title): \(s.count(list))") }
+    print(s.changedIssues.isEmpty ? "Проблемы: без изменений" : "Проблемы (страниц – появилась, новая, ушла, пропала):")
+    for issue in s.changedIssues {
+        let d = s.diff(issue)
+        print("  " + CompareIssueStatus.allCases.map { String(format: "%6d", d.count($0)) }.joined() + "  \(issue.title(t))" + (d.unknownText.map { " – \($0)" } ?? ""))
+    }
+    guard let dir = csvDir else { return }
+    let out = URL(fileURLWithPath: dir, isDirectory: true)
+    try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+    try c.writeAll(to: out)
+    print("CSV: \(out.path)")
+}
+
 // Ошибки – понятным текстом и кодом 1, а не «Fatal error» (P-7).
 do {
     switch command {
@@ -263,13 +316,7 @@ do {
             if (try? NSRegularExpression(pattern: ex)) == nil { fail("Ошибка в регулярном выражении --exclude: \(ex)\(helpHint)") }
             cfg.excludePatterns.append(ex)
         }
-        while let v = option("--rewrite") {
-            guard let arrow = v.range(of: "=>", options: .backwards) else { fail("Неверное значение --rewrite: \(v). Нужно 'регулярка=>замена'.\(helpHint)") }
-            func side(_ s: Substring) -> String { s.trimmingCharacters(in: .whitespaces) }
-            let rule = URLRewriteRule(pattern: side(v[..<arrow.lowerBound]), replacement: side(v[arrow.upperBound...]))
-            if rule.pattern.isEmpty || rule.isInvalid { fail("Ошибка в регулярном выражении --rewrite: \(v)\(helpHint)") }
-            cfg.rewriteRules.append(rule)
-        }
+        cfg.rewriteRules = rewriteOptions()
         if flag("--lowercase") { cfg.lowercaseURLs = true }
         if flag("--cookies") { cfg.acceptCookies = true }
         let headers = headerOptions()
@@ -335,6 +382,13 @@ do {
         if brief == nil, audience != nil || notices { fail("Ключи --brief-for и --brief-notices – только вместе с --brief.\(helpHint)") }
         guard let path = positional() else { fail("Не указан файл.\(helpHint)") }
         try report(URL(fileURLWithPath: path), csvDir: csv, weightsList: weights, brief: brief.map { ($0, audience ?? .all, notices) })
+
+    case "compare":
+        let csv = option("--csv"), rules = rewriteOptions(), percent = intOption("--percent", min: 0)
+        let options = CrawlComparison.Options(rules: rules, lowercase: flag("--lowercase"), percent: percent ?? CrawlComparison.Options().percent)
+        let files = positionals(2)
+        guard files.count == 2 else { fail("Нужны два файла: обход «до» и обход «после».\(helpHint)") }
+        try compare(files[0], files[1], options, csvDir: csv)
 
     default:
         fail("Неизвестная команда: \(command).\(helpHint)")

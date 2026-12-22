@@ -7,8 +7,9 @@ HTML с неверным Content-Type, ошибки разметки head и bod
 С главной не связаны, начинать обход с них: /rewrite/ – адреса с лишним параметром, /guard/ – доступ по заголовку или cookie,
 /bots/ – 403 поисковым роботам, /filters/ – адрес, тяжёлый для регулярок, /members/ – открытая страница со ссылками на закрытый раздел,
 /schema/ – микроразметка schema.org, /locked/ – раздел за логином и паролем.
-Запуск: python3 -I fixture_server.py [порт] [страниц в /gen/, по умолчанию 5000] [stand]
-stand – закрытый стенд: весь сайт за логином и паролем, robots.txt – «Disallow: /», все ответы – с X-Robots-Tag: noindex."""
+Запуск: python3 -I fixture_server.py [порт] [страниц в /gen/, по умолчанию 5000] [stand] [v2]
+stand – закрытый стенд: весь сайт за логином и паролем, robots.txt – «Disallow: /», все ответы – с X-Robots-Tag: noindex.
+v2 – тот же сайт «после релиза», для сравнения обходов: по странице на изменение, `VERSION_2`."""
 import base64, gzip, random, sys, threading, time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -16,6 +17,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 18990
 BASE = f"http://127.0.0.1:{PORT}"
 STAND = "stand" in sys.argv[3:]
+VERSION_2 = "v2" in sys.argv[3:]
 
 # P-747-7: текст страницы – 120 слов, свой для каждого title. Общий текст сделал бы почти дублями почти все страницы фикстуры.
 LOREM = "<p>" + " ".join(["слово"] * 120) + "</p>"
@@ -402,6 +404,20 @@ SCHEMA = {
     "breadcrumbs": ld(CRUMBS.replace(', "item": {"@id": "/schema/tea", "name": "Чай"}', ', "name": "Чай"')),
     "local-business": ld('{"@context": "https://schema.org", "@type": "Dentist", "name": "Клиника", "url": "/", "telephone": "+7 495 000-00-00"}'),
 }
+
+# P-1064: вторая версия сайта. /catalog/phones – другой title, /h1-long – короткий H1 вместо длинного, /near-clean – редирект, /h2-long удалена,
+# а на её месте в ссылках главной – новая /fresh. Обычный обход (без v2) от этого не меняется.
+if VERSION_2:
+    def edit(path, old, new):
+        code, html, ctype = ROUTES[path]
+        assert old in html, path
+        ROUTES[path] = (code, html.replace(old, new), ctype)
+    edit("/catalog/phones", "<title>Телефоны — каталог тестового сайта SEOpars</title>", "<title>Телефоны и планшеты – каталог тестового сайта SEOpars</title>")
+    edit("/h1-long", "<h1>Очень длинный заголовок первого уровня, который не помещается в семьдесят символов</h1>", "<h1>Короткий H1</h1>")
+    edit("/", 'href="/h2-long"', 'href="/fresh"')
+    del ROUTES["/h2-long"]
+    ROUTES["/fresh"] = (200, page("Новая страница второй версии сайта SEOpars", "Новая страница", LOREM), "text/html; charset=utf-8")
+    ROUTES["/near-clean"] = (301, "/about/", None)
 
 RATE_LOCK, RATE_SEEN = threading.Lock(), set()
 

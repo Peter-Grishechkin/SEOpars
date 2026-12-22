@@ -424,12 +424,12 @@ public final class URLRewriter: Sendable {
     }
 
     private func report(_ problem: Problem, _ url: String) {
-        let from = "адрес \(URLNormalizer.display(url))"
+        let from = "адрес \(URLNormalizer.display(url))", work = scope == nil ? "сопоставляются" : "обходятся"
         let (key, text) = switch problem {
         case .tooSlow(let i):
-            ("slow \(i)", "Правило переписывания «\(rules[i].regex.pattern)» перебирает слишком много вариантов и отключено, адреса после него могут повторяться: упростите регулярку и начните обход заново")
+            ("slow \(i)", "Правило переписывания «\(rules[i].regex.pattern)» перебирает слишком много вариантов и \(scope == nil ? "отключено, часть адресов сопоставлена без него: упростите регулярку и сравните заново" : "отключено, адреса после него могут повторяться: упростите регулярку и начните обход заново")")
         case .notAddress(let new):
-            ("address", "Правила переписывания превратили \(from) в «\(new)», это не адрес страницы. Такие адреса обходятся без правил")
+            ("address", "Правила переписывания превратили \(from) в «\(new)», это не адрес страницы. Такие адреса \(work) без правил")
         case .foreignHost(let new):
             ("host", "Правила переписывания уводят \(from) на чужой хост: \(URLNormalizer.display(new)). Такие адреса обходятся без правил")
         case .unstable(let new):

@@ -63,6 +63,11 @@ import Testing
         (["report", "nope.seocrawl", "--brief-for", "content"], "только вместе с --brief"),
         (["report", "nope.seocrawl", "--brief-notices"], "только вместе с --brief"),
         (["report", "nope.seocrawl", "--brief", "тз.md", "--brief-for", "seo"], "Неверное значение --brief-for: seo. Допустимые: all, developer, content."),
+        (["compare", "a.seocrawl"], "Нужны два файла: обход «до» и обход «после»."),
+        (["compare", "a.seocrawl", "b.seocrawl", "c.seocrawl"], "Лишний аргумент: c.seocrawl"),
+        (["compare", "a.seocrawl", "b.seocrawl", "--rewrite", "^http://"], "Неверное значение --rewrite: ^http://"),
+        (["compare", "a.seocrawl", "b.seocrawl", "--percent", "-1"], "Неверное значение --percent: -1"),
+        (["compare", "--csv", "out", "a.seocrawl", "b.seocrawl"], "Файл не найден"),
         // Неверное значение раньше молча пропускалось, и обход шёл с настройками по умолчанию (P-220).
         (["crawl", "https://example.com/", "--depth", "abc"], "Неверное значение --depth: abc. Нужно целое число не меньше 0."),
         (["crawl", "https://example.com/", "--depth", "-1"], "Неверное значение --depth: -1"),

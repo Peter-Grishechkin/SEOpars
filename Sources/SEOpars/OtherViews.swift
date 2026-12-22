@@ -180,6 +180,8 @@ struct IssuesView: View {
     let session: CrawlSession
     @Binding var selection: Int32?
     @State private var selectedIssue: IssueID?
+    /// Одна на все проверки и держится, как в других таблицах, когда уходят на другую вкладку: у `IssueDetail` своё состояние для каждой проверки.
+    @State private var sort: [ColumnSort<PageColumn>] = []
 
     var body: some View {
         let summary = session.summary
@@ -231,7 +233,7 @@ struct IssuesView: View {
             Group {
                 if let selectedIssue {
                     // У каждой проверки свой список: строки прежней под новым заголовком не покажутся.
-                    IssueDetail(session: session, issue: selectedIssue, selection: $selection).id(selectedIssue)
+                    IssueDetail(session: session, issue: selectedIssue, selection: $selection, sort: $sort).id(selectedIssue)
                 } else {
                     Text("Выберите проблему слева").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -280,8 +282,8 @@ struct IssueDetail: View {
     let session: CrawlSession
     let issue: IssueID
     @Binding var selection: Int32?
+    @Binding var sort: [ColumnSort<PageColumn>]
     @State private var list = RowList<IssueRow>()
-    @State private var sort: [ColumnSort<PageColumn>] = []
 
     var body: some View {
         let t = session.summary?.thresholds ?? session.config.thresholds

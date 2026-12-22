@@ -22,6 +22,8 @@ seopars-bench read <файл.seocrawl> [--search текст]
 seopars-bench export <файл.seocrawl> [--only имя]
                                         выгрузки CSV по одной: время и прирост памяти. Файлы пишутся во временную папку и удаляются.
                                         Кроме таблиц целиком – показанные (⌘E): shown-pages, shown-links (внутренние), sorted-links (по анкору)
+seopars-bench compare <до.seocrawl> <после.seocrawl>
+                                        сравнение двух обходов (P-1064) по шагам, затем порядок и порции строк, как в окне
 seopars-bench graph <файл.seocrawl> [--limit N] [--root /раздел/]
                                         вкладка «Граф» (P-432): страницы и разделы, структура и подсказки, они же после смены порогов, снимок
                                         графа с раскладкой
@@ -248,6 +250,22 @@ case "export":
         try stage(job.name) { try job.write(file) }
         print("  файл \(mb((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)) МБ, пик процесса \(mb(footprint().peak)) МБ, прибавка к пику до выгрузок +\(mb(footprint().peak - before)) МБ")
     }
+
+case "compare":
+    let before = footprint().now
+    let start = clock.now
+    func mark(_ name: String) { print("\(secs(clock.now - start)) с, \(mb(footprint().now)) МБ, пик \(mb(footprint().peak)) МБ – \(name)") }
+    let c = try CrawlComparison.make(before: URL(fileURLWithPath: args[1]), after: URL(fileURLWithPath: args[2])) { mark($0) }
+    mark("готово; прибавка к пику +\(mb(footprint().peak - before)) МБ")
+    print("  новых \(c.summary.count(.added)), пропало \(c.summary.count(.missing)), изменилось \(c.summary.count(.changed)), проверок с отличиями \(c.summary.changedIssues.count)")
+    let all = try stage("все страницы по порядку") { try c.order(CompareQuery(list: .all)) }
+    _ = try stage("200 строк") { try c.rows(all.prefix(200)) }
+    for column in CompareColumn.allCases { _ = try stage("порядок: \(column.rawValue)") { try c.order(CompareQuery(list: .all, sort: [ColumnSort(column)])) } }
+    _ = try stage("поиск") { try c.order(CompareQuery(list: .all, search: "12")) }
+    if let issue = IssueID.allCases.max(by: { c.after.summary.count($0) < c.after.summary.count($1) }) {
+        _ = try stage("проверка \(issue.rawValue)") { try c.order(CompareQuery(list: .all, issue: issue)) }
+    }
+    print("пик \(mb(footprint().peak)) МБ")
 
 case "graph":
     let limit = intOption("--limit", min: 1) ?? 500, root = option("--root") ?? "/"

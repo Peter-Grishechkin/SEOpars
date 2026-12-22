@@ -62,6 +62,8 @@ struct SidebarView: View {
                     .tag(item.fileURL)
                     .contextMenu {
                         Button("Показать в Finder") { NSWorkspace.shared.activateFileViewerSelecting([item.fileURL]) }
+                        Button("Сравнить с открытым обходом") { app.compare(.file(item.fileURL)) }
+                            .disabled(item.isOutdated || app.session?.fileURL == item.fileURL || !(app.session?.canCompare ?? false))
                         Divider()
                         Button("Переместить в корзину…", role: .destructive) { pendingTrash = item.fileURL }
                     }
@@ -203,7 +205,7 @@ struct URLListSheet: View {
 // MARK: - Экран обхода
 
 enum CrawlTab: String, CaseIterable, Identifiable {
-    case overview, pages, meta, headings, links, graph, redirects, issues
+    case overview, pages, meta, headings, links, graph, redirects, issues, compare
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -215,6 +217,7 @@ enum CrawlTab: String, CaseIterable, Identifiable {
         case .graph: "Граф"
         case .redirects: "Редиректы"
         case .issues: "Проблемы"
+        case .compare: "Сравнение"
         }
     }
 }
@@ -226,6 +229,7 @@ struct CrawlView: View {
     @State private var showSettings = false
     @State private var showBrief = false
     @State private var graphArrangement = GraphArrangement()
+    @State private var comparison = CompareModel()
 
     var body: some View {
         @Bindable var app = app
@@ -238,7 +242,7 @@ struct CrawlView: View {
                 StatsBar(session: session)
                 Divider()
             }
-            // Узкое окно: когда счётчики не помещаются, остаются одни названия – все восемь вкладок видны целиком.
+            // Узкое окно: когда счётчики не помещаются, остаются одни названия – все девять вкладок видны целиком.
             CrawlTabBar(selection: $app.crawlTab, titles: CrawlTab.allCases.map(tabTitle), short: CrawlTab.allCases.map(\.title))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 12)
@@ -252,7 +256,9 @@ struct CrawlView: View {
                     .frame(minHeight: 200, maxHeight: .infinity)
                     .layoutPriority(1)
                 if app.showInspector {
-                    InspectorView(session: session, pageId: $selectedPage)
+                    // Пропавшая страница есть только в обходе «до»: у него свои номера страниц и свой файл.
+                    let before = app.crawlTab == .compare ? comparison.beforePage : nil
+                    InspectorView(session: session, other: before == nil ? nil : comparison.result?.before, pageId: before == nil ? $selectedPage : $comparison.beforePage)
                         .frame(minHeight: 160, maxHeight: .infinity)
                 }
             }
@@ -266,6 +272,7 @@ struct CrawlView: View {
             ThresholdsSheet(session: session)
         }
         .sheet(isPresented: $showBrief) { BriefSheet(session: session) }
+        .modifier(CompareRequests(session: session, model: comparison))
         .onChange(of: session.state) { _, new in
             if !new.isActive { app.refreshLibrary() }
         }
@@ -305,6 +312,7 @@ struct CrawlView: View {
         case .graph: LinkGraphView(session: session, arrangement: graphArrangement, selection: $selectedPage)
         case .redirects: RedirectsView(session: session, selection: $selectedPage)
         case .issues: IssuesView(session: session, selection: $selectedPage)
+        case .compare: CompareView(session: session, model: comparison, selection: $selectedPage)
         }
     }
 }
