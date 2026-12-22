@@ -57,6 +57,7 @@ public struct URLNormalizer: Sendable {
             host = Self.punycodeHost(host)
         }
         while host.hasSuffix(".") { host.removeLast() }
+        if host.isEmpty { return nil }  // http://./
 
         var result = schemeRaw + "://" + host
         if let port = comps.port, !(schemeRaw == "http" && port == 80), !(schemeRaw == "https" && port == 443) {

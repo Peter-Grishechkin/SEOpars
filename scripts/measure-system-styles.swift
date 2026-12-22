@@ -1,5 +1,7 @@
 // Замер системных цветов и стилей текста macOS для дизайн-системы (DESIGN-SYSTEM-2026-11-09.md).
-// Запуск: source scripts/sdk.sh; swiftc -sdk "${SDKROOT:-$(xcrun --show-sdk-path)}" scripts/measure-system-styles.swift -o build/measure && build/measure
+// Собирать с версией SDK 15.0, как у приложения: по ней macOS выбирает палитру, и со свежим SDK фон окна и разделители
+// выходят другими (P-747-16, подробнее – scripts/measure-contrast.swift).
+// Запуск: source scripts/sdk.sh; swiftc -sdk "${SDKROOT:-$(xcrun --show-sdk-path)}" -target arm64-apple-macosx15.0 -Xlinker -platform_version -Xlinker macos -Xlinker 15.0 -Xlinker 15.0 scripts/measure-system-styles.swift -o build/measure && build/measure
 
 import AppKit
 func hex(_ c: NSColor) -> String {

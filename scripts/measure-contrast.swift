@@ -1,5 +1,6 @@
 // Контраст текста статусов по формуле WCAG: как было (системный цвет) и как стало (Sources/SEOpars/StatusColor.swift).
-// Числа – в DESIGN-SYSTEM-2026-11-09.md, раздел «Наблюдения». Код 1, если в светлой теме что-то ниже 4,5:1.
+// Числа – в DESIGN-SYSTEM-2026-11-09.md, раздел «Наблюдения». Код 1, если текст где-то ниже 4,5:1 или значок важности
+// ниже 3:1.
 // Собирать с версией SDK 15.0, как её записывает в приложение SwiftPM (vtool -show-build): по ней macOS выбирает
 // палитру, и у программы со свежим SDK фон окна белый, а у SEOpars – #ECECEC (проверено 2026-12-21, macOS 27).
 // Запуск: source scripts/sdk.sh; swiftc -parse-as-library -sdk "${SDKROOT:-$(xcrun --show-sdk-path)}" -target arm64-apple-macosx15.0 -Xlinker -platform_version -Xlinker macos -Xlinker 15.0 -Xlinker 15.0 scripts/measure-contrast.swift Sources/SEOpars/StatusColor.swift -o build/contrast && build/contrast
@@ -33,7 +34,8 @@ typealias RGB = [Double]
 
     static func resolved(_ c: Color, _ env: EnvironmentValues) -> RGB {
         let r = c.resolve(in: env)
-        return [Double(r.red), Double(r.green), Double(r.blue)]
+        // Осветлённый красный чуть выходит за sRGB: считаем, как на обычном экране, где он обрежется.
+        return [r.red, r.green, r.blue].map { min(1, max(0, Double($0))) }
     }
 
     static func hex(_ c: RGB) -> String { "#" + c.map { String(format: "%02X", Int(($0 * 255).rounded())) }.joined() }
@@ -57,17 +59,21 @@ typealias RGB = [Double]
             var selected = env
             selected.backgroundProminence = .increased
             print("== \(title): " + backgrounds.map { "\($0.0) \(hex($0.1))" }.joined(separator: ", ") + ", выделение \(hex(selection))")
-            let colors: [(String, StatusColor)] = [("зелёный", .ok), ("оранжевый", .warning), ("красный", .error), ("синий", .blue), ("фиолетовый", .purple)]
-            for (label, status) in colors {
+            // Норма WCAG: 4,5:1 для текста, 3:1 для значка.
+            let colors: [(String, StatusColor, Double)] = [
+                ("зелёный", .ok, 4.5), ("оранжевый", .warning, 4.5), ("красный", .error, 4.5), ("синий", .blue, 4.5), ("фиолетовый", .purple, 4.5),
+                ("значок ошибки", .errorIcon, 3), ("значок предупреждения", .warningIcon, 3), ("значок замечания", .noticeIcon, 3),
+            ]
+            for (label, status, norm) in colors {
                 let (old, new) = (resolved(status.base, env), resolved(status.resolve(in: env), env))
                 let badge = over(old, 0.2, window)
                 print("\(label) \(hex(old)) → \(hex(new))")
                 func line(_ place: String, _ before: Double, _ after: Double) {
-                    if scheme == .light, after < 4.5 { failed = true }
+                    if after < norm { failed = true }
                     print("  \(place): " + String(format: "%.2f → %.2f", before, after))
                 }
                 for (place, b) in backgrounds { line(place, contrast(old, b), contrast(new, b)) }
-                line("бейдж H1–H6", contrast(old, badge), contrast(new, badge))
+                if norm != 3 { line("бейдж H1–H6", contrast(old, badge), contrast(new, badge)) }
                 line("выделенная строка", contrast(old, selection), contrast(resolved(status.resolve(in: selected), selected), selection))
             }
         }

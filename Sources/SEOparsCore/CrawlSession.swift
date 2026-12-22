@@ -66,6 +66,7 @@ public final class CrawlSession {
     /// Новый обход: создаёт файл в `directory` и запускает.
     public func start(in directory: URL) throws {
         guard canStart else { return }
+        if let problem = Crawler.startProblem(config) { throw StoreError(description: problem) }
         let url = CrawlLibrary.newFileURL(for: config, in: directory)
         let crawler = Crawler(config: config, store: try CrawlStore.create(at: url, config: config), protocolClasses: protocolClasses)
         try listen(to: crawler, file: url)

@@ -203,6 +203,7 @@ do {
         } else if let url {
             fail("С --list адрес не нужен: \(url).\(helpHint)")
         }
+        if let problem = Crawler.startProblem(cfg) { fail(problem + helpHint) }
         let file = outPath.map { URL(fileURLWithPath: $0) } ?? CrawlLibrary.newFileURL(for: cfg, in: URL(fileURLWithPath: FileManager.default.currentDirectoryPath))
         if FileManager.default.fileExists(atPath: file.path) { fail("Файл уже существует: \(file.path)") }
         let store = try CrawlStore.create(at: file, config: cfg)

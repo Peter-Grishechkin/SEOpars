@@ -162,9 +162,7 @@ public actor Crawler {
         excludeRes = config.excludePatterns.compactMap { $0.isEmpty ? nil : try? NSRegularExpression(pattern: $0) }
         skipExtensions = Set(config.skipExtensions.map { $0.lowercased() })
 
-        let starts = config.mode == .list ? config.listURLs : [config.startURL]
-        let normalizedStarts = starts.compactMap { URLNormalizer(ignoredParams: config.ignoredParams).normalize(Self.withScheme($0)) }
-        scope = CrawlScope(kind: config.scope, startURLs: normalizedStarts)
+        scope = CrawlScope(kind: config.scope, startURLs: Self.startURLs(config))
 
         if let r = restored {
             urlList = r.urls
@@ -194,6 +192,20 @@ public actor Crawler {
         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
         if t.lowercased().hasPrefix("http://") || t.lowercased().hasPrefix("https://") { return t }
         return "https://" + t
+    }
+
+    /// Стартовые адреса после нормализации.
+    static func startURLs(_ config: CrawlConfig) -> [String] {
+        let normalizer = URLNormalizer(ignoredParams: config.ignoredParams)
+        return (config.mode == .list ? config.listURLs : [config.startURL]).compactMap { normalizer.normalize(withScheme($0)) }
+    }
+
+    /// Почему обход нельзя начать: стартового адреса нет или в нём нет домена. Проверять до создания файла обхода,
+    /// иначе от `http://` остаётся пустой .seocrawl (P-747-1). nil – начать можно.
+    public static func startProblem(_ config: CrawlConfig) -> String? {
+        guard startURLs(config).isEmpty else { return nil }
+        return config.mode == .list ? "В списке нет ни одного корректного адреса."
+            : "Некорректный адрес: «\(config.startURL)». Нужен адрес сайта, например https://example.ru/."
     }
 
     public var hasPendingWork: Bool { !queueMain.isEmpty || !queueSecondary.isEmpty }
@@ -284,8 +296,7 @@ public actor Crawler {
     // MARK: - Подготовка
 
     private func prepare() async {
-        let starts = config.mode == .list ? config.listURLs : [config.startURL]
-        let normalized = starts.compactMap { normalizer.normalize(Self.withScheme($0)) }
+        let normalized = Self.startURLs(config)
         guard let first = normalized.first else {
             pendingBatch.messages.append("Некорректный стартовый адрес")
             pauseRequested = true
@@ -424,7 +435,7 @@ public actor Crawler {
                     continue
                 }
                 if res.statusCode == 200 {
-                    return RobotsTxt(text: HTMLTextDecoder.decode(res.body, contentType: res.contentType).text)
+                    return RobotsTxt(text: HTMLTextDecoder.decode(res.body, contentType: res.contentType, truncated: res.truncated).text)
                 }
                 // 429, 5xx и обрыв не значат, что правил нет: действуют сохранённые. 404 и другие 4xx – значат.
                 if let saved, res.error != nil || res.statusCode == 429 || res.statusCode >= 500 {
@@ -566,7 +577,7 @@ public actor Crawler {
         guard (200..<300).contains(res.statusCode) else { return .failed("Сейчас страница отвечает кодом \(res.statusCode)") }
         guard Self.wantsBody(res.contentType) else { return .failed("Это не HTML-страница: Content-Type – \(res.contentType)") }
         guard !res.body.isEmpty else { return .failed("Ответ пришёл без содержимого") }
-        let text = HTMLTextDecoder.decode(res.body, contentType: res.contentType).text
+        let text = HTMLTextDecoder.decode(res.body, contentType: res.contentType, truncated: res.truncated).text
         return .loaded(text: text, at: Date(), truncatedAt: res.truncated ? await config.maxBodyBytes : nil)
     }
 
@@ -659,7 +670,7 @@ public actor Crawler {
         if ok, untypedHTML || plainHTML { rec.sniffedHTML = true }
         let looksHTML = ct.contains("html") || untypedHTML
         if ok, looksHTML, !res.body.isEmpty {
-            let (text, charset) = HTMLTextDecoder.decode(res.body, contentType: res.contentType)
+            let (text, charset) = HTMLTextDecoder.decode(res.body, contentType: res.contentType, truncated: res.truncated)
             rec.charset = charset
             if ct.isEmpty { rec.contentType = "text/html" }
             let parsed = HTMLAnalyzer.parse(text, zoneRules: zoneRules)

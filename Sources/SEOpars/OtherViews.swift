@@ -459,9 +459,9 @@ struct SeverityIcon: View {
     let severity: IssueSeverity
     var body: some View {
         switch severity {
-        case .error: Image(systemName: "xmark.octagon.fill").foregroundStyle(.red)
-        case .warning: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-        case .notice: Image(systemName: "info.circle.fill").foregroundStyle(.blue)
+        case .error: Image(systemName: "xmark.octagon.fill").foregroundStyle(StatusColor.errorIcon)
+        case .warning: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(StatusColor.warningIcon)
+        case .notice: Image(systemName: "info.circle.fill").foregroundStyle(StatusColor.noticeIcon)
         }
     }
 }

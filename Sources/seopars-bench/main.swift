@@ -14,9 +14,14 @@ seopars-bench live <адрес> [--threads N] [--delay MS] [--dir папка]
                                         обход через CrawlSession, как в приложении (анализ раз в 0,5 с)
 """
 
-let args = Array(CommandLine.arguments.dropFirst())
+var args = Array(CommandLine.arguments.dropFirst())
 guard let command = args.first, args.count >= 2 else {
     print(usage)
+    exit(1)
+}
+
+func fail(_ msg: String) -> Never {
+    FileHandle.standardError.write(Data((msg + "\n").utf8))
     exit(1)
 }
 
@@ -114,15 +119,28 @@ case "open":
     print("анализ и строки готовы: \(secs(clock.now - t0)) с от начала, \(mb(footprint().now)) МБ, пик \(mb(footprint().peak)) МБ")
 
 case "live":
+    // Неверный ключ – ошибка, как в seopars-cli (P-747-2): иначе замер молча идёт с настройками по умолчанию.
     func option(_ name: String) -> String? {
-        args.firstIndex(of: name).flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil }
+        guard let i = args.firstIndex(of: name) else { return nil }
+        guard i + 1 < args.count, !args[i + 1].hasPrefix("--") else { fail("У ключа \(name) нет значения.") }
+        let v = args[i + 1]
+        args.removeSubrange(i...(i + 1))
+        return v
+    }
+    func intOption(_ name: String, min: Int) -> Int? {
+        guard let v = option(name) else { return nil }
+        guard let n = Int(v), n >= min else { fail("Неверное значение \(name): \(v). Нужно целое число не меньше \(min).") }
+        return n
     }
     var cfg = CrawlConfig()
-    cfg.startURL = args[1]
     cfg.useSitemap = false
-    if let v = option("--threads").flatMap(Int.init) { cfg.concurrency = v }
-    if let v = option("--delay").flatMap(Int.init) { cfg.delayMs = v }
+    if let v = intOption("--threads", min: 1) { cfg.concurrency = v }
+    if let v = intOption("--delay", min: 0) { cfg.delayMs = v }
     let dir = URL(fileURLWithPath: option("--dir") ?? NSTemporaryDirectory(), isDirectory: true)
+    if let key = args.first(where: { $0.hasPrefix("-") }) { fail("Неизвестный ключ: \(key).") }
+    guard args.count == 2 else { fail(args.count < 2 ? "Не указан адрес." : "Лишний аргумент: \(args[2]).") }
+    cfg.startURL = args[1]
+    if let problem = Crawler.startProblem(cfg) { fail(problem) }
     let session = CrawlSession(config: cfg)
     let t0 = clock.now
     try session.start(in: dir)

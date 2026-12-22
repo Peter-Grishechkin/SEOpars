@@ -4,21 +4,22 @@ import Testing
 /// seopars-cli запускается как есть, в пустой временной папке: справка и ошибки в аргументах
 /// не должны создавать файл обхода и ходить в сеть (P-8). Бинарник собирает `swift test`.
 @Suite struct CLIArgumentsTests {
-    static let binary = URL(fileURLWithPath: #filePath)
+    static let products = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        .appendingPathComponent(".build/debug/seopars-cli")
+        .appendingPathComponent(".build/debug")
 
     struct Result { var code: Int32; var out: String; var err: String; var files: [String] }
 
     /// `list` – содержимое файла list.txt в папке запуска.
-    func run(_ arguments: [String], list: String? = nil) throws -> Result {
-        try #require(FileManager.default.isExecutableFile(atPath: Self.binary.path), "Нет \(Self.binary.path)")
+    func run(_ arguments: [String], list: String? = nil, program: String = "seopars-cli") throws -> Result {
+        let binary = Self.products.appendingPathComponent(program)
+        try #require(FileManager.default.isExecutableFile(atPath: binary.path), "Нет \(binary.path)")
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-cli-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         try list?.write(to: dir.appendingPathComponent("list.txt"), atomically: true, encoding: .utf8)
         let p = Process()
-        p.executableURL = Self.binary
+        p.executableURL = binary
         p.arguments = arguments
         p.currentDirectoryURL = dir
         let out = Pipe(), err = Pipe()
