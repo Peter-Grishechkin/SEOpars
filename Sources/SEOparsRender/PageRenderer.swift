@@ -17,7 +17,8 @@ public enum RenderResult: Sendable, Equatable {
 /// время меняют карусели и анимации. Через `limit` снимается то, что есть.
 ///
 /// Не видит: содержимое iframe и shadow DOM, блоки, которые появляются только при прокрутке или щелчке.
-/// Куки и кэш живут одну отрисовку, на диск ничего не пишется.
+/// Куки и кэш живут одну отрисовку, на диск ничего не пишется. Со своими заголовками обхода (P-23) уходит запрос самой
+/// страницы: у картинок, скриптов и fetch их нет, WebKit не даёт добавить. Cookie обхода есть у всех запросов страницы.
 @MainActor
 public final class PageRenderer: NSObject {
     /// Сколько ждать страницу, прежде чем снять её как есть.
@@ -36,15 +37,22 @@ public final class PageRenderer: NSObject {
     private var committed = false
 
     /// Загружает страницу с User-Agent обхода и отдаёт её HTML после JavaScript. Отмена задачи прерывает отрисовку.
-    public static func render(_ address: String, userAgent: String, limit: Duration = PageRenderer.limit) async -> RenderResult {
+    /// `fetcher` – загрузчик обхода: от него свои заголовки и cookie, без него запрос обычный.
+    public static func render(_ address: String, userAgent: String, fetcher: Fetcher? = nil, limit: Duration = PageRenderer.limit) async -> RenderResult {
         guard let url = URL(string: address) else { return .failed("Некорректный URL") }
-        current?.finish(.failed("Отменено"))
         let renderer = PageRenderer(userAgent: userAgent)
+        var request = fetcher?.request(url, userAgent: userAgent) ?? Fetcher.request(url, userAgent: userAgent)
+        // У отрисовки свои куки, как и раньше: настройка обхода действует только на запросы обходчика.
+        request.httpShouldHandleCookies = true
+        for cookie in fetcher?.cookies(for: url) ?? [] { await renderer.web.configuration.websiteDataStore.httpCookieStore.setCookie(cookie) }
+        // Пока ставились cookie, эту отрисовку могли отменить: новую она прервать не должна. Дальше до `continuation` ждать нельзя.
+        if Task.isCancelled { return .failed("Отменено") }
+        current?.finish(.failed("Отменено"))
         current = renderer
         return await withTaskCancellationHandler {
             await withCheckedContinuation { c in
                 renderer.continuation = c
-                if Task.isCancelled { renderer.finish(.failed("Отменено")) } else { renderer.start(url, userAgent, limit) }
+                if Task.isCancelled { renderer.finish(.failed("Отменено")) } else { renderer.start(request, limit) }
             }
         } onCancel: {
             Task { @MainActor in renderer.finish(.failed("Отменено")) }
@@ -68,8 +76,8 @@ public final class PageRenderer: NSObject {
         web.uiDelegate = self
     }
 
-    private func start(_ url: URL, _ userAgent: String, _ limit: Duration) {
-        web.load(Fetcher.request(url, userAgent: userAgent))
+    private func start(_ request: URLRequest, _ limit: Duration) {
+        web.load(request)
         tasks.append(Task { [weak self] in
             guard (try? await Task.sleep(for: limit)) != nil, let self else { return }
             guard committed else { return finish(.failed("Страница не загрузилась за \(limit.components.seconds) с")) }

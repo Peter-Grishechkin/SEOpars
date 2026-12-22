@@ -3,11 +3,13 @@
 windows-1251, utm, дубли по слэшу и регистру, сирота, глубокие страницы, петля, meta refresh,
 большой sitemap (/sitemap-big.xml: 200 000 адресов в четырёх файлах, один из них .gz), ответы 429,
 HTML с неверным Content-Type, ошибки разметки head и body, содержимое, которое рисует JavaScript,
-ошибки исходящих ссылок и анкоров, адреса с ошибками, область контента, почти дубли текста, битые якоря.
+ошибки исходящих ссылок и анкоров, адреса с ошибками, область контента, почти дубли текста, битые якоря, текст сразу после закрытого блока.
+С главной не связаны, начинать обход с них: /rewrite/ – адреса с лишним параметром, /guard/ – доступ по заголовку или cookie,
+/bots/ – 403 поисковым роботам, /members/ – открытая страница со ссылками на закрытый раздел.
 Запуск: python3 -I fixture_server.py [порт] [страниц в /gen/, по умолчанию 5000]"""
 import gzip, random, sys, threading, time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 18990
 BASE = f"http://127.0.0.1:{PORT}"
@@ -81,7 +83,7 @@ ROUTES = {
         <a href="/all-in-header">Всё в header</a> <a href="/header-in-main">Шапка статьи</a>
         <a href="/near-a">Почти дубль А</a> <a href="/near-b">Почти дубль Б</a> <a href="/near-clean">Свой текст</a>
         <a href="/anchors-broken">Битые якоря</a> <a href="/anchors-clean">Якоря без ошибок</a>
-        <a href="/moved-to-canonical">Редирект на страницу с canonical</a>
+        <a href="/moved-to-canonical">Редирект на страницу с canonical</a> <a href="/glued">Текст после блока</a>
         """.replace("{LONG_PATH}", LONG_PATH)), "text/html; charset=utf-8"),
     # P-747-9: якорь #est – цель ссылок со страниц /anchors-…
     "/about/": (200, page("О компании — тестовый сайт SEOpars для парсера", "О компании", '<span id="est"></span>' + LOREM), "text/html; charset=utf-8"),
@@ -215,6 +217,11 @@ ROUTES["/anchors-clean"] = (200, page("Якоря без ошибок – тес
 ROUTES["/anchors-broken"] = (200, page("Битые якоря – тестовый сайт SEOpars", "Битые якоря", LOREM + ANCHORS_OK.replace(">Раздел</h2>", ">Раздел с битым оглавлением</h2>")
     + '<a href="/about/#net-takogo">Якоря нет</a> <a href="#staryj-razdel">Пункт оглавления</a>', h2=False), "text/html; charset=utf-8")
 
+# P-747-20: текст сразу после закрытого блока. Слов в области контента – 13: H1 – 3, «один … восемь» – 8,
+# «100900» – 1 (зачёркнутое в браузере строчное, пробела после него нет), H2 – 1. Раньше «дватри», «пятьшесть» и «семьвосемь» были одним словом.
+ROUTES["/glued"] = custom("Текст после закрытого блока", "<main><h1>Текст после блока</h1><p>один два</p>три четыре<ul><li>пять</li></ul>шесть "
+    "<div>семь</div><span>восемь</span> <s>100</s>900 <h2>Раздел</h2></main>")
+
 # № 112: без <head> и <body> — HTML это разрешает, проверка отмечает.
 ROUTES["/no-head-body"] = (200, f"""<!doctype html><html lang="ru"><meta charset="utf-8">
 <title>Страница без head и body на тестовом сайте SEOpars</title>
@@ -318,6 +325,31 @@ def gen_page(path):
 <p>{" ".join(["текст"] * 150)} {n}</p>{kids}</main>
 <footer><a href="/gen/1">Доставка</a> <a href="/gen/2">Контакты</a> <a href="https://external.example.org/">Партнёр</a></footer></body></html>"""
 
+# Разделы ниже – отдельные маленькие сайты без общего меню: с них нет ссылок на остальную фикстуру.
+# P-6: /rewrite/ – список, где первая страница открывается и с лишним ?PAGEN_1=1, раздел в разном регистре и редирект на адрес
+# с большой буквы. Без правил страниц 7, с «[?&]PAGEN_1=1$=>» и нижним
+# регистром – 6: лишнего параметра нет, а /rewrite/Sale/ остаётся рядом с /rewrite/sale/, потому что цель редиректа не переписывается.
+REWRITE = {
+    "/rewrite/": '<a href="/rewrite/list">Список</a> <a href="/rewrite/list?PAGEN_1=1">Первая страница</a> <a href="/rewrite/list?PAGEN_1=2">Вторая страница</a> '
+        '<a href="/rewrite/Sale/">Скидки</a> <a href="/rewrite/sale/">Скидки</a> <a href="/rewrite/old">Старый адрес</a>',
+    "/rewrite/list": '<a href="/rewrite/">Назад</a> <a href="?PAGEN_1=1">1</a> <a href="?PAGEN_1=2">2</a>',
+    "/rewrite/sale/": '<a href="/rewrite/list?PAGEN_1=1">Список</a>',
+}
+
+# P-23 и P-765: доступ по белому списку. Каждый адрес /guard/… без заголовка X-Seopars-Access: fixture-token и без cookie rr=ok
+# отвечает 307 на себя же с ?__rr=N и ставит cookie – так ведёт себя защита от роботов на реальном сайте. /guard/leak уводит
+# на другой хост (localhost). /bots/… отвечает 403 на User-Agent поискового робота и подписывается заголовком Cloudflare.
+ACCESS_TOKEN = "fixture-token"
+GUARD_SITEMAP = f"""<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>{BASE}/guard/orphan</loc></url></urlset>"""
+
+def small_site(root, path, names):
+    """Маленький сайт под своим префиксом: главная ссылается на страницы, страницы – на главную."""
+    name = path[len(root):]
+    if name and name not in names: return None
+    links = "".join(f'<a href="{root}{n}">Страница {n}</a> ' for n in names if n != "orphan") if not name else f'<a href="{root}">Назад</a>'
+    return page(f"Страница {name or 'главная'} раздела {root} – тестовый сайт SEOpars", f"Страница {name or 'главная'}", LOREM + links, bare=True)
+
 RATE_LOCK, RATE_SEEN = threading.Lock(), set()
 
 class H(BaseHTTPRequestHandler):
@@ -353,6 +385,27 @@ class H(BaseHTTPRequestHandler):
                 RATE_SEEN.add(path)
             if first: return self.send(429, "<h1>429</h1>", "text/html", {"Retry-After": "0"})
             return self.send(200, with_canonical(path, page("Страница после ответа 429 на тестовом сайте SEOpars", "После 429", LOREM)), "text/html; charset=utf-8")
+        if path in REWRITE or path.lower() == "/rewrite/sale/":
+            body = page(f"Раздел {path} – тестовый сайт SEOpars", f"Раздел {path.lower()}", LOREM + REWRITE[path.lower()], bare=True)
+            return self.send(200, body, "text/html; charset=utf-8")
+        if path == "/rewrite/old": return self.send(301, "", "text/html", {"Location": "/rewrite/Sale/"})
+        if path.startswith("/guard/"):
+            if self.headers.get("X-Seopars-Access") != ACCESS_TOKEN and "rr=ok" not in (self.headers.get("Cookie") or ""):
+                n = parse_qs(urlsplit(self.path).query).get("__rr", ["0"])[0]
+                return self.send(307, "", "text/html", {"Location": f"{path}?__rr={int(n) % 9 + 1 if n.isdigit() else 1}", "Set-Cookie": "rr=ok; Path=/guard/"})
+            if path == "/guard/sitemap.xml": return self.send(200, GUARD_SITEMAP, "application/xml")
+            if path == "/guard/leak": return self.send(302, "", "text/html", {"Location": f"http://localhost:{PORT}/guard/leak"})
+            body = small_site("/guard/", path, ["a", "b", "leak", "orphan"])
+            if body: return self.send(200, body, "text/html; charset=utf-8")
+        if path.startswith("/bots/"):
+            if any(bot in (self.headers.get("User-Agent") or "").lower() for bot in ("googlebot", "yandexbot", "bingbot")):
+                return self.send(403, "<h1>403</h1>", "text/html", {"CF-RAY": "0000000000000000-DME"})
+            body = small_site("/bots/", path, ["a", "b"])
+            if body: return self.send(200, body, "text/html; charset=utf-8")
+        if path.startswith("/members/"):
+            if path != "/members/": return self.send(403, "<h1>403</h1>", "text/html")
+            return self.send(200, page("Открытая страница с закрытым разделом – тестовый сайт SEOpars", "Закрытый раздел",
+                                       LOREM + "".join(f'<a href="/members/{i}">Документ {i}</a> ' for i in range(1, 101)), bare=True), "text/html; charset=utf-8")
         if path.startswith("/gen/"):
             return self.send(200, gen_page(path), "text/html; charset=utf-8")
         if path == "/win1251": return self.send(200, with_canonical(path, WIN1251).encode("cp1251"), "text/html")

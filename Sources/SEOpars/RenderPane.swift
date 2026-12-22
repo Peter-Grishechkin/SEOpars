@@ -65,7 +65,7 @@ struct RenderPane: View {
         }
         guard !Task.isCancelled else { return .idle }
         content = .loading("Отрисовка страницы…")
-        switch await PageRenderer.render(page.url, userAgent: session.data.config.userAgent) {
+        switch await PageRenderer.render(page.url, userAgent: session.data.config.userAgent, fetcher: session.fetcher) {
         case .failed(let message):
             return .failed("Не удалось отрисовать страницу. \(message)")
         case .rendered(let html, let settled, let stoppedAt):

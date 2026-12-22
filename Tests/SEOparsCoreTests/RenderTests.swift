@@ -40,6 +40,12 @@ import Testing
         #expect(c.rows[2].note == "−2" && c.rows[3].note == "исчезло 1")
     }
 
+    /// Слова считаются как при обходе: текст сразу после закрытого блока – отдельное слово (P-747-20).
+    @Test func wordsAfterClosedBlockAreNotGlued() async throws {
+        #expect(try await Self.compare("<div>один</div>два", "<nav>меню</nav>один<div>два</div>три").rows[2].note == "+2")
+        #expect(try await Self.compare("<div>один</div>два", "").server.words == 2)
+    }
+
     @Test func relativeLinksFollowBaseHref() async throws {
         let c = try await Self.compare("<base href=/shop/><a href=tea>T</a>", "<base href=/shop/><a href=tea>T</a><a href=cup>C</a>")
         #expect(c.server.internalLinks == ["https://e.com/shop/tea"])
@@ -163,6 +169,57 @@ import Testing
         #expect(ContinuousClock.now - started < .seconds(5))
     }
 
+    /// P-23: страница за белым списком отрисовывается с заголовком и cookie обхода; скрипты страницы получают cookie, но не заголовок.
+    @Test func whitelistedPageGetsHeadersAndCookies() async throws {
+        let server = try await MiniServer { r in
+            if r.path == "/api" { return .init("<p>\(r.headers["cookie"] ?? "нет")</p>") }
+            guard r.headers["x-token"] == "s3cret", r.headers["cookie"]?.contains("rr=ok") == true else {
+                return .init("", status: "307 Temporary Redirect", location: r.path + "?__rr=1", cookie: "rr=ok; Path=/")
+            }
+            return .init("<body><h1>Пустили</h1><div id=a></div><script>fetch('/api').then(r => r.text()).then(t => { document.getElementById('a').innerHTML = t; });</script></body>")
+        }
+        var cfg = CrawlConfig()
+        cfg.startURL = server.url("/")
+        cfg.customHeaders = [CustomHeader(name: "X-Token"), CustomHeader(name: "Cookie")]
+        cfg.acceptCookies = true
+        let crawler = Crawler(config: cfg, store: nil, headerVault: MemoryVault(["X-Token": "s3cret", "Cookie": "own=1"]))
+        guard case .loaded = await crawler.loadSource(server.url("/")) else {
+            Issue.record("исходный код не загрузился")
+            return
+        }
+        let result = await PageRenderer.render(server.url("/"), userAgent: Self.agent, fetcher: crawler.fetcher)
+        guard case .rendered(let html, true, nil) = result else {
+            Issue.record("не отрисовалась: \(result)")
+            return
+        }
+        #expect(html.contains("<h1>Пустили</h1>"))
+        let api = try #require(server.requests.last { $0.path == "/api" })
+        #expect(Set((api.headers["cookie"] ?? "").components(separatedBy: "; ")) == ["own=1", "rr=ok"] && api.headers["x-token"] == nil)
+        // Без доступа обхода – та же страница, что видит посторонний.
+        guard case .failed = await PageRenderer.render(server.url("/"), userAgent: Self.agent) else {
+            Issue.record("страница открылась без доступа")
+            return
+        }
+    }
+
+    /// P-23: редирект при отрисовке останавливается до запроса – на чужой хост не уходит ни заголовок, ни сам запрос.
+    @Test func redirectToForeignHostGetsNothing() async throws {
+        let target = Mutex2("")
+        let server = try await MiniServer { r in
+            r.path == "/" ? .init("", status: "302 Found", location: target.value) : .init("<h1>Чужой</h1>")
+        }
+        target.value = server.url("/x").replacingOccurrences(of: "127.0.0.1", with: "localhost")
+        var cfg = CrawlConfig()
+        cfg.startURL = server.url("/")
+        cfg.customHeaders = [CustomHeader(name: "X-Token"), CustomHeader(name: "Cookie")]
+        let crawler = Crawler(config: cfg, store: nil, headerVault: MemoryVault(["X-Token": "s3cret", "Cookie": "own=1"]))
+        _ = await crawler.loadSource(server.url("/"))
+        let result = await PageRenderer.render(server.url("/"), userAgent: Self.agent, fetcher: crawler.fetcher)
+        #expect(result == .failed("При отрисовке страница перенаправила на \(target.value)"))
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(server.requests.count == 2 && server.requests.allSatisfy { $0.path == "/" && $0.headers["x-token"] == "s3cret" && $0.headers["cookie"] == "own=1" }, "\(server.requests)")
+    }
+
     /// Условие карточки на фикстуре: H1 каталога есть только после JavaScript, а у обычной страницы разницы нет совсем –
     /// значит, числа ответа сервера и отрисованной страницы сравнимы.
     @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: "/usr/bin/python3"))) func fixtureCatalogAndPlainPage() async throws {
@@ -204,18 +261,24 @@ import Testing
 /// Сервер на свободном порту: ответы с задержкой, кодом и Location, чего не умеет URLProtocol – WebKit ходит в сеть сам.
 final class MiniServer: @unchecked Sendable {
     struct Reply: Sendable {
-        var body: String, type: String, status: String, location: String?, delay: Double, bodyDelay: Double
+        var body: String, type: String, status: String, location: String?, cookie: String?, delay: Double, bodyDelay: Double
         init(_ body: String, type: String = "text/html; charset=utf-8", status: String = "200 OK", location: String? = nil,
-             delay: Double = 0, bodyDelay: Double = 0) {
-            (self.body, self.type, self.status, self.location, self.delay, self.bodyDelay) = (body, type, status, location, delay, bodyDelay)
+             cookie: String? = nil, delay: Double = 0, bodyDelay: Double = 0) {
+            (self.body, self.type, self.status, self.location, self.cookie, self.delay, self.bodyDelay) = (body, type, status, location, cookie, delay, bodyDelay)
         }
     }
 
     private let listener: NWListener
     private let queue = DispatchQueue(label: "mini-server")
-    private var log: [(path: String, agent: String)] = []
+    /// Запрос, как он пришёл: путь с параметрами и заголовки с именами в нижнем регистре.
+    struct Request: Sendable { var path: String, headers: [String: String] }
+    private var log: [Request] = []
 
-    init(_ routes: [String: Reply]) async throws {
+    convenience init(_ routes: [String: Reply]) async throws {
+        try await self.init { routes[$0.path] }
+    }
+
+    init(_ reply: @escaping @Sendable (Request) -> Reply?) async throws {
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         listener = try NWListener(using: parameters)
@@ -225,10 +288,15 @@ final class MiniServer: @unchecked Sendable {
             c.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, _, _ in
                 let lines = String(decoding: data ?? Data(), as: UTF8.self).components(separatedBy: "\r\n")
                 guard let path = lines[0].split(separator: " ").dropFirst().first.map(String.init) else { return c.cancel() }
-                self.log.append((path, lines.first { $0.hasPrefix("User-Agent: ") }.map { String($0.dropFirst(12)) } ?? ""))
-                let r = routes[path] ?? Reply("", status: "404 Not Found")
+                var request = Request(path: path, headers: [:])
+                for line in lines.dropFirst() {
+                    guard let colon = line.range(of: ": ") else { continue }
+                    request.headers[line[..<colon.lowerBound].lowercased()] = String(line[colon.upperBound...])
+                }
+                self.log.append(request)
+                let r = reply(request) ?? Reply("", status: "404 Not Found")
                 let head = "HTTP/1.1 \(r.status)\r\nContent-Type: \(r.type)\r\nContent-Length: \(r.body.utf8.count)\r\nConnection: close\r\n"
-                    + (r.location.map { "Location: \($0)\r\n" } ?? "")
+                    + (r.location.map { "Location: \($0)\r\n" } ?? "") + (r.cookie.map { "Set-Cookie: \($0)\r\n" } ?? "")
                 self.queue.asyncAfter(deadline: .now() + r.delay) {
                     c.send(content: Data((head + "\r\n").utf8), completion: .contentProcessed { _ in })
                     self.queue.asyncAfter(deadline: .now() + r.bodyDelay) {
@@ -247,5 +315,6 @@ final class MiniServer: @unchecked Sendable {
 
     func url(_ path: String) -> String { "http://127.0.0.1:\(listener.port!.rawValue)\(path)" }
     var paths: [String] { queue.sync { log.map(\.path) } }
-    var agents: Set<String> { queue.sync { Set(log.map(\.agent)) } }
+    var agents: Set<String> { queue.sync { Set(log.map { $0.headers["user-agent"] ?? "" }) } }
+    var requests: [Request] { queue.sync { log } }
 }

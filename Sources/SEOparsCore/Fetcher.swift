@@ -21,22 +21,27 @@ final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
 
 public final class Fetcher: Sendable {
     let session: URLSession
+    /// Свои заголовки и cookie (P-23). Проверяются на каждом запросе: чужому хосту не достаётся ни то, ни другое.
+    let access: SiteAccess
 
-    public init(timeout: TimeInterval, maxConnections: Int, protocolClasses: [AnyClass]? = nil) {
+    init(timeout: TimeInterval, maxConnections: Int, access: SiteAccess, protocolClasses: [AnyClass]? = nil) {
+        self.access = access
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = timeout
         cfg.timeoutIntervalForResource = timeout * 3
         cfg.httpMaximumConnectionsPerHost = max(1, maxConnections)
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.urlCache = nil
-        cfg.httpShouldSetCookies = false
-        cfg.httpCookieAcceptPolicy = .never
+        // Хранилище у ephemeral своё, в памяти: cookie не доходят ни до другого обхода, ни до диска.
+        cfg.httpShouldSetCookies = access.cookies
+        cfg.httpCookieAcceptPolicy = access.cookies ? .always : .never
         if let protocolClasses { cfg.protocolClasses = protocolClasses + (cfg.protocolClasses ?? []) }
         session = URLSession(configuration: cfg, delegate: NoRedirectDelegate(), delegateQueue: nil)
     }
 
-    /// Те же настройки, другой предел соединений: у готовой URLSession его не сменить (P-661).
-    init(_ other: Fetcher, maxConnections: Int) {
+    /// Те же настройки и те же cookie, другой предел соединений (у готовой URLSession его не сменить, P-661) или другие заголовки.
+    init(_ other: Fetcher, maxConnections: Int, access: SiteAccess) {
+        self.access = access
         let cfg = other.session.configuration
         cfg.httpMaximumConnectionsPerHost = max(1, maxConnections)
         session = URLSession(configuration: cfg, delegate: NoRedirectDelegate(), delegateQueue: nil)
@@ -53,9 +58,37 @@ public final class Fetcher: Sendable {
         return req
     }
 
+    /// То же со своими заголовками и cookie обхода, если адрес в его границах.
+    public func request(_ url: URL, userAgent: String) -> URLRequest {
+        var req = Self.request(url, userAgent: userAgent)
+        req.httpShouldHandleCookies = access.acceptsCookies(from: url)
+        for (name, value) in access.headers(for: url) { req.setValue(value.secret, forHTTPHeaderField: name) }
+        // Со своим заголовком Cookie URLSession принятые cookie не добавляет.
+        if let own = req.value(forHTTPHeaderField: "Cookie") {
+            req.setValue(([own] + accepted(for: url).map { "\($0.name)=\($0.value)" }).joined(separator: "; "), forHTTPHeaderField: "Cookie")
+        }
+        return req
+    }
+
+    private func accepted(for url: URL) -> [HTTPCookie] {
+        access.acceptsCookies(from: url) ? session.configuration.httpCookieStorage?.cookies(for: url) ?? [] : []
+    }
+
+    /// Cookie для отрисовки (P-30): принятые обходом и из своего заголовка Cookie – его WebKit из запроса не берёт.
+    public func cookies(for url: URL) -> [HTTPCookie] {
+        let own = access.headers(for: url).first { $0.key.lowercased() == "cookie" }?.value.secret ?? ""
+        return accepted(for: url) + own.split(separator: ";").compactMap { pair in
+            let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.count == 2, let host = url.host() else { return nil }
+            // На https-странице – Secure: по http такая cookie не уйдёт, как и остальные заголовки (`SiteAccess`).
+            let secure: [HTTPCookiePropertyKey: Any] = url.scheme?.lowercased() == "https" ? [.secure: "TRUE"] : [:]
+            return HTTPCookie(properties: secure.merging([.name: parts[0], .value: parts[1], .domain: host, .path: "/"]) { $1 })
+        }
+    }
+
     /// Загружает адрес. Тело читается только если `wantBody` вернул true для Content-Type.
     public func fetch(_ url: URL, userAgent: String, maxBytes: Int, wantBody: @Sendable (String) -> Bool) async -> FetchResult {
-        let req = Self.request(url, userAgent: userAgent)
+        let req = request(url, userAgent: userAgent)
         var result = FetchResult()
         let start = ContinuousClock.now
         do {

@@ -10,7 +10,8 @@ public struct PageContent: Sendable, Equatable {
 
     /// Разбор тот же, что при обходе: поэтому числа ответа сервера и отрисованной страницы сравнимы.
     init(html: String, url: URL, normalizer: URLNormalizer, scope: CrawlScope) {
-        let parsed = HTMLAnalyzer.parse(html)
+        // Пустой список исключений – весь текст, со счётом слов как в новых обходах (P-747-20).
+        let parsed = HTMLAnalyzer.parse(html, exclusion: ContentExclusion(list: ""))
         let base = parsed.baseHref.flatMap { URL(string: $0, relativeTo: url)?.absoluteURL } ?? url
         var seen: Set<String> = []
         h1s = parsed.info.h1s

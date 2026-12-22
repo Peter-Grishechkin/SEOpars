@@ -78,7 +78,7 @@ public enum WeightReport {
         var idOfURL: [String: Int32] = [:]
         idOfURL.reserveCapacity(data.urls.count)
         for (i, u) in data.urls.enumerated() where !u.isEmpty { idOfURL[u] = Int32(i) }
-        let normalizer = URLNormalizer(ignoredParams: data.config.ignoredParams)
+        let normalizer = URLNormalizer(data.config)
         // Адрес без схемы дополняется схемой сайта: «site.ru/a» на http-сайте – http://site.ru/a.
         let site = data.startId.map { data.url($0) } ?? data.config.startURL
         let scheme = site.lowercased().hasPrefix("http://") ? "http://" : "https://"

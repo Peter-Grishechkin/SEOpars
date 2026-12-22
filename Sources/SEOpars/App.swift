@@ -60,7 +60,7 @@ struct SEOparsApp: App {
                 let s = delegate.app.session
                 Button("Пауза") { s?.pause() }
                     .disabled(!(s?.isRunning ?? false) || s?.state == .pausing)
-                Button("Продолжить") { s?.resume() }
+                Button("Продолжить") { delegate.app.resume() }
                     .disabled(!(s?.canResume ?? false) || (s?.isRunning ?? false))
                 Button("Остановить") { s?.stop() }
                     .keyboardShortcut(".")
@@ -128,6 +128,9 @@ final class AppModel {
     var draft: CrawlConfig {
         didSet { saveDraft() }
     }
+    /// Значения заголовков, введённые в настройках нового обхода: id заголовка → значение. Только в памяти и только до «Старта»,
+    /// тогда они ложатся в Связку ключей (P-23). В `draft`, который пишется в настройки приложения, – одни имена.
+    var headerValues: [UUID: String] = [:]
     var errorMessage: String?
 
     // Навигация по окну обхода (P-730): её меняют «Обзор», меню и горячие клавиши.
@@ -215,12 +218,24 @@ final class AppModel {
         }
         let s = CrawlSession(config: cfg)
         do {
+            try cfg.saveHeaderValues(headerValues, to: s.headerVault)
             try s.start(in: CrawlLibrary.defaultDirectory)
+            headerValues = [:]
             session = s
             selectedFile = s.fileURL
             refreshLibrary()
         } catch {
             errorMessage = "\(error)"
+        }
+    }
+
+    /// Без значений своих заголовков обход не продолжается: сайт ответил бы как чужому роботу (P-23).
+    func resume() {
+        guard let s = session else { return }
+        if let problem = Crawler.accessProblem(s.data.config, vault: s.headerVault) {
+            errorMessage = problem
+        } else {
+            s.resume()
         }
     }
 

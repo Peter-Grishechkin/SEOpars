@@ -208,14 +208,14 @@ public enum HTMLAnalyzer {
 
         // Видимый текст: убираем то, что не показывается.
         _ = try? doc.select("script, style, noscript, template, svg, iframe").remove()
+        // Без области контента (обход начат до 2026-12-21) текст читается по-старому, склеенные слова тоже: иначе у страниц
+        // одного обхода разошлись бы хеши одинакового текста.
         func words(_ el: Element?) -> [Substring] {
-            ((try? el?.text()) ?? "").split(whereSeparator: { $0.isWhitespace }).filter { $0.contains(where: { $0.isLetter || $0.isNumber }) }
+            guard let el else { return [] }
+            return (exclusion == nil ? (try? el.text()) ?? "" : text(el, skipping: excludedIds))
+                .split(whereSeparator: { $0.isWhitespace }).filter { $0.contains(where: { $0.isLetter || $0.isNumber }) }
         }
-        var excludedWords: [Substring] = []
-        for block in excludedBlocks {
-            excludedWords += words(block)
-            try? block.remove()
-        }
+        let excludedWords = excludedBlocks.flatMap { words($0) }
         var words = words(doc.body())
         var hasContentText = exclusion != nil
         if exclusion != nil {
@@ -241,6 +241,33 @@ public enum HTMLAnalyzer {
         if hasContentText { info.textSketch = TextSketch.make(normalized) }
 
         return Result(info: info, links: links, baseHref: baseHref, scriptURLs: scriptURLs, insecureResources: insecureResources)
+    }
+
+    /// Текст элемента, где слова не склеиваются ни перед блоком, ни после него (P-747-20): `text()` в SwiftSoup ставит пробел
+    /// только перед открытием блока, и `</p>Текст` читался одним словом. Блоки из `skipping` внутри элемента пропускаются.
+    static func text(_ root: Element, skipping: Set<ObjectIdentifier> = []) -> String {
+        let space = UInt8(ascii: " ")
+        var out: [UInt8] = []
+        var stack: [Node?] = [root]  // nil – конец блока
+        while let next = stack.popLast() {
+            guard let node = next else {
+                out.append(space)
+                continue
+            }
+            if let text = node as? TextNode {
+                out += text.getWholeTextUTF8()
+                continue
+            }
+            if let el = node as? Element {
+                let isBlock = el.isBlock(), isSkipped = el !== root && skipping.contains(ObjectIdentifier(el))
+                if isBlock || isSkipped || el.tagNameNormal() == "br" { out.append(space) }
+                if isSkipped { continue }
+                // Эти три SwiftSoup считает блоками, а в браузере они строчные: `<del>1</del>00` – одно слово.
+                if isBlock, !["s", "ins", "del"].contains(el.tagNameNormal()) { stack.append(nil) }
+            }
+            stack += node.getChildNodes().reversed()
+        }
+        return String(decoding: out, as: UTF8.self)
     }
 
     /// `scheme` – с двоеточием, в нижнем регистре.

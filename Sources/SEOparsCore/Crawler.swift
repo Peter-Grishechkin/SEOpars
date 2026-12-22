@@ -20,7 +20,7 @@ struct FIFO<T> {
 }
 
 /// Границы обхода.
-public struct CrawlScope: Sendable {
+public struct CrawlScope: Sendable, Equatable {
     public var kind: CrawlScopeKind
     /// Хосты без `www.`.
     public var hosts: Set<String>
@@ -99,6 +99,7 @@ public actor Crawler {
     private(set) var fetcher: Fetcher
     nonisolated let token: String
     let store: CrawlStore?
+    private let headerVault: any HeaderVault
     private let continuation: AsyncStream<CrawlBatch>.Continuation
 
     private var scope: CrawlScope
@@ -152,14 +153,19 @@ public actor Crawler {
     private var rateLimitRetries: [Int32: Int] = [:]
     private var recentRateLimited: [Bool] = []
     private var rateLimitAdvised = false
+    /// Подсказка про защиту от роботов – одна запись в журнале за прогон (P-23-4); после «Продолжить» – ещё раз, если отказов всё так же много.
+    private var accessAdvised = false
 
-    public init(config: CrawlConfig, store: CrawlStore?, restored: StoredCrawl? = nil, protocolClasses: [AnyClass]? = nil) {
+    public init(config: CrawlConfig, store: CrawlStore?, restored: StoredCrawl? = nil, headerVault: any HeaderVault = KeychainVault(),
+                protocolClasses: [AnyClass]? = nil) {
         self.config = config
         self.store = store
-        fetcher = Fetcher(timeout: TimeInterval(config.timeoutSeconds), maxConnections: config.concurrency, protocolClasses: protocolClasses)
+        self.headerVault = headerVault
+        fetcher = Fetcher(timeout: TimeInterval(config.timeoutSeconds), maxConnections: config.concurrency, access: SiteAccess(config),
+                          protocolClasses: protocolClasses)
         token = config.userAgentPreset.robotsToken
         (events, continuation) = AsyncStream.makeStream(of: CrawlBatch.self, bufferingPolicy: .unbounded)
-        normalizer = URLNormalizer(ignoredParams: config.ignoredParams)
+        normalizer = URLNormalizer(config)
         delay = .milliseconds(max(0, config.delayMs))
         includeRes = config.includePatterns.compactMap { $0.isEmpty ? nil : try? NSRegularExpression(pattern: $0) }
         excludeRes = config.excludePatterns.compactMap { $0.isEmpty ? nil : try? NSRegularExpression(pattern: $0) }
@@ -198,18 +204,47 @@ public actor Crawler {
         return "https://" + t
     }
 
-    /// Стартовые адреса после нормализации.
-    static func startURLs(_ config: CrawlConfig) -> [String] {
-        let normalizer = URLNormalizer(ignoredParams: config.ignoredParams)
-        return (config.mode == .list ? config.listURLs : [config.startURL]).compactMap { normalizer.normalize(withScheme($0)) }
+    /// Стартовые адреса, как их ввели, со схемой.
+    static func startAddresses(_ config: CrawlConfig) -> [String] {
+        (config.mode == .list ? config.listURLs : [config.startURL]).map(withScheme)
     }
 
-    /// Почему обход нельзя начать: стартового адреса нет или в нём нет домена. Проверять до создания файла обхода,
-    /// иначе от `http://` остаётся пустой .seocrawl (P-747-1). nil – начать можно.
+    /// Стартовые адреса после нормализации.
+    static func startURLs(_ config: CrawlConfig, normalizer: URLNormalizer? = nil) -> [String] {
+        let normalizer = normalizer ?? URLNormalizer(config)
+        return startAddresses(config).compactMap { normalizer.normalize($0) }
+    }
+
+    /// Почему обход нельзя начать: стартового адреса нет, в нём нет домена или в правилах ошибка. Проверять до создания файла
+    /// обхода, иначе от `http://` остаётся пустой .seocrawl (P-747-1). nil – начать можно.
     public static func startProblem(_ config: CrawlConfig) -> String? {
+        if let bad = config.rewriteRules.first(where: \.isInvalid) {
+            return "Ошибка в регулярном выражении правила переписывания: \(bad.pattern)"
+        }
+        for (i, h) in config.customHeaders.enumerated() {
+            if let problem = CustomHeader.nameProblem(h.name) { return problem }
+            if config.customHeaders[..<i].contains(where: { $0.name.lowercased() == h.name.lowercased() }) { return "Заголовок \(h.name) задан дважды" }
+        }
         guard startURLs(config).isEmpty else { return nil }
         return config.mode == .list ? "В списке нет ни одного корректного адреса."
             : "Некорректный адрес: «\(config.startURL)». Нужен адрес сайта, например https://example.ru/."
+    }
+
+    /// Почему нельзя отправить свои заголовки: нет значения или Связка ключей не отвечает (P-23). nil – можно.
+    /// Проверять до начала и до продолжения: молча обходить без заголовка нельзя, сайт ответил бы как чужому роботу.
+    public static func accessProblem(_ config: CrawlConfig, vault: any HeaderVault) -> String? {
+        do { _ = try config.headerValues(from: vault) } catch { return "\(error)" }
+        return nil
+    }
+
+    /// Значения читаются перед запросами, а не при открытии файла: Связка может спросить разрешение. Сменилось значение –
+    /// robots.txt загружается заново: без доступа вместо него мог прийти отказ.
+    private func loadHeaders() throws {
+        var access = fetcher.access
+        access.headers = try config.headerValues(from: headerVault)
+        guard access != fetcher.access else { return }
+        fetcher = Fetcher(fetcher, maxConnections: config.concurrency, access: access)
+        (robotsCache, robotsTasks) = ([:], [:])
     }
 
     public var hasPendingWork: Bool { !queueMain.isEmpty || !queueSecondary.isEmpty }
@@ -226,16 +261,22 @@ public actor Crawler {
             flush()
             return
         }
+        do { try loadHeaders() } catch {
+            pendingBatch.messages.append("Обход не запущен. \(error)")
+            setState(.paused)
+            return
+        }
         setSpeed(concurrency: concurrency ?? config.concurrency, delayMs: delayMs ?? config.delayMs)
         pauseRequested = false
         stopRequested = false
         writeFailed = false
+        accessAdvised = false
         runTask = Task { await self.run() }
     }
 
     private func setSpeed(concurrency: Int, delayMs: Int) {
         guard concurrency != config.concurrency || delayMs != config.delayMs else { return }
-        if concurrency != config.concurrency { fetcher = Fetcher(fetcher, maxConnections: concurrency) }
+        if concurrency != config.concurrency { fetcher = Fetcher(fetcher, maxConnections: concurrency, access: fetcher.access) }
         config.concurrency = concurrency
         config.delayMs = delayMs
         // Crawl-delay больше новой паузы вернёт `refreshRobotsOnResume`.
@@ -286,6 +327,7 @@ public actor Crawler {
         }
         ticker.cancel()
         save()
+        adviseAccess(final: true)
 
         // С незаписанными страницами обход не завершён: после «Продолжить» они допишутся.
         if writeFailed || (pauseRequested && !stopRequested) {
@@ -300,7 +342,7 @@ public actor Crawler {
     // MARK: - Подготовка
 
     private func prepare() async {
-        let normalized = Self.startURLs(config)
+        let normalized = Self.startURLs(config, normalizer: normalizer)
         guard let first = normalized.first else {
             pendingBatch.messages.append("Некорректный стартовый адрес")
             pauseRequested = true
@@ -559,7 +601,18 @@ public actor Crawler {
     /// Один запрос страницы – общий для обхода и для загрузки исходного кода в инспекторе.
     private nonisolated func fetchPage(_ url: URL) async -> FetchResult {
         let (fetcher, config) = await (self.fetcher, self.config)
-        return await fetcher.fetch(url, userAgent: config.userAgent, maxBytes: config.maxBodyBytes, wantBody: Self.wantsBody)
+        func fetch() async -> FetchResult {
+            await fetcher.fetch(url, userAgent: config.userAgent, maxBytes: config.maxBodyBytes, wantBody: Self.wantsBody)
+        }
+        var res = await fetch()
+        // Сайт поставил cookie и ведёт на этот же адрес проверить её: с cookie он отвечает уже самой страницей. Повторов два,
+        // дальше ответ пишется как есть.
+        for _ in 0..<2 where config.acceptCookies && res.isCookieCheck(url) {
+            let wait = await reserveSlot()
+            if wait > .zero { try? await Task.sleep(for: wait) }
+            res = await fetch()
+        }
+        return res
     }
 
     /// text/plain тоже скачивается: в нём бывает HTML с неверным Content-Type (№ 103).
@@ -572,6 +625,7 @@ public actor Crawler {
     /// что и при обходе (User-Agent, предел размера, без перехода по редиректу), и никуда не сохраняется.
     nonisolated func loadSource(_ address: String) async -> SourceLoad {
         guard let url = URL(string: address) else { return .failed("Некорректный URL") }
+        do { try await loadHeaders() } catch { return .failed("\(error)") }
         let res = await fetchPage(url)
         if let error = res.error { return .failed(error) }
         if (300..<400).contains(res.statusCode), let loc = res.location {
@@ -652,6 +706,8 @@ public actor Crawler {
         rec.statusCode = res.statusCode
         rec.error = res.error
         rec.headers = res.headers
+        // Значение cookie – ключ к сессии, в файле обхода ему не место (P-23): остаются имена.
+        if let cookies = res.headers["set-cookie"] { rec.headers["set-cookie"] = Self.cookieNames(cookies, url) }
         rec.contentType = res.contentType
         rec.responseTimeMs = res.responseTimeMs
         rec.truncated = res.truncated
@@ -661,7 +717,9 @@ public actor Crawler {
         var links: [ResolvedLink] = []
 
         if (300..<400).contains(res.statusCode), let loc = res.location {
-            if let target = job.normalizer.normalize(loc, base: url) {
+            // Без правил переписывания (P-6): сервер ведёт на этот адрес, а не на переписанный. Сайт, который сам приводит адреса
+            // к слэшу, регистру или https, с правилом «наоборот» дал бы ложную петлю или запрос по адресу, которого нет.
+            if let target = job.normalizer.resolve(loc, base: url) {
                 rec.redirectURL = target
                 links.append(ResolvedLink(url: target, anchor: "", rel: [], kind: .redirect, zone: .other))
             } else {
@@ -684,10 +742,10 @@ public actor Crawler {
             rec.html = parsed.info
             let base = parsed.baseHref.flatMap { URL(string: $0, relativeTo: url)?.absoluteURL } ?? url
             if let raw = parsed.info.metaRefresh, let target = HTMLAnalyzer.parseMetaRefresh(raw)?.url {
-                rec.html?.metaRefreshURL = job.normalizer.normalize(target, base: base) ?? target
+                rec.html?.metaRefreshURL = job.normalizer.resolve(target, base: base) ?? target
             }
             for l in parsed.links {
-                let n = job.normalizer.normalize(l.href, base: base)
+                let n = job.normalizer.normalize(l.href, base: base, page: job.url)
                 var fragment = PageAnchors.fragment(of: l.href)
                 // Якорь этой же страницы проверяется сразу, в файл идут только те, которых на ней нет. «#x» – всегда эта страница,
                 // даже при <base href="/">: по такой ссылке обычно работает скрипт вкладок, а не переход.
@@ -706,7 +764,7 @@ public actor Crawler {
             var scriptOnly: [String] = []
             var seenScript: Set<String> = []
             for raw in parsed.scriptURLs {
-                guard let n = job.normalizer.normalize(raw, base: base), sameSite(n), !anchorTargets.contains(n),
+                guard let n = job.normalizer.normalize(raw, base: base, page: job.url), sameSite(n), !anchorTargets.contains(n),
                       seenScript.insert(n).inserted else { continue }
                 scriptOnly.append(n)
             }
@@ -720,17 +778,23 @@ public actor Crawler {
             var canonicals = parsed.info.canonicals
             if let header = res.headers["link"], let c = Self.canonicalFromLinkHeader(header) { canonicals.append(c) }
             for c in canonicals {
-                if let n = job.normalizer.normalize(c, base: base) {
+                if let n = job.normalizer.normalize(c, base: base, page: job.url) {
                     links.append(ResolvedLink(url: n, anchor: "", rel: [], kind: .canonical, zone: .other))
                 }
             }
             for h in parsed.info.hreflang {
-                if let n = job.normalizer.normalize(h.href, base: base) {
+                if let n = job.normalizer.normalize(h.href, base: base, page: job.url) {
                     links.append(ResolvedLink(url: n, anchor: h.lang, rel: [], kind: .hreflang, zone: .other))
                 }
             }
         }
         return (rec, links)
+    }
+
+    /// «sid, lang – значения не записаны» из заголовка Set-Cookie; несколько таких заголовков URLSession склеивает в один.
+    static func cookieNames(_ header: String, _ url: URL) -> String {
+        let names = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": header], for: url).map(\.name)
+        return names.isEmpty ? "(значение не записано)" : names.joined(separator: ", ") + " (значения не записаны)"
     }
 
     static func sniffHTML(_ data: Data) -> Bool {
@@ -798,6 +862,12 @@ public actor Crawler {
         pendingWrite.queueRemove.append(id)
     }
 
+    private func adviseAccess(final: Bool) {
+        guard !accessAdvised, let notice = stats.accessNotice(userAgent: config.userAgent, final: final) else { return }
+        accessAdvised = true
+        pendingBatch.messages.append(notice)
+    }
+
     // MARK: - Сброс изменений
 
     private func setState(_ s: CrawlState) {
@@ -817,6 +887,7 @@ public actor Crawler {
             }
             pendingWrite = StoreWrite()
             writeFailed = false
+            adviseAccess(final: false)
         } catch {
             // Место на диске кончилось или файл недоступен: незаписанное остаётся в памяти и пробуется снова,
             // а обход встаёт, чтобы оно не копилось и сайт не обходился впустую.
@@ -832,6 +903,7 @@ public actor Crawler {
 
     /// Сообщает окну о новом – только после записи: к этому моменту всё новое уже можно прочитать из файла.
     func flush() {
+        if let rewriter = normalizer.rewriter { pendingBatch.messages += rewriter.takeProblems() }
         save()
 
         let now = ContinuousClock.now
@@ -854,8 +926,9 @@ public actor Crawler {
 }
 
 extension CrawlStats {
-    mutating func add(_ p: PageRecord) {
+    public mutating func add(_ p: PageRecord) {
         crawled += 1
+        if p.state == .fetched { refusals.add(p) }
         switch ResponseClass.of(state: p.state, status: p.statusCode) {
         case .blockedByRobots: blocked += 1
         case .noResponse: errors += 1

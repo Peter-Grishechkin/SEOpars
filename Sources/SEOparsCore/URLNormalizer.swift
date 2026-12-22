@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Правило Clean-param из robots.txt (директива Яндекса).
 public struct CleanParamRule: Sendable, Equatable {
@@ -18,21 +19,40 @@ public struct CleanParamRule: Sendable, Equatable {
 /// - схема и хост в нижнем регистре, кириллический домен — в punycode, порт по умолчанию убирается;
 /// - кириллица в пути и `%d0%ba`/`%D0%BA` сводятся к одному виду (верхний регистр hex);
 /// - `.` и `..` в пути раскрываются, `#фрагмент` отбрасывается;
-/// - параметры из списка «игнорировать» и Clean-param удаляются.
+/// - параметры из списка «игнорировать» и Clean-param удаляются;
+/// - последними – свои правила переписывания (P-6), если заданы: `URLRewriter`.
 ///
 /// Чего не делает намеренно: не склеивает слэш на конце и регистр пути — это разные URL,
 /// их дубли показываются как проблема.
 public struct URLNormalizer: Sendable {
     public var ignoredParams: [String]
     public var cleanParams: [CleanParamRule]
+    var rewriter: URLRewriter?
 
     public init(ignoredParams: [String] = [], cleanParams: [CleanParamRule] = []) {
         self.ignoredParams = ignoredParams.map { $0.lowercased() }
         self.cleanParams = cleanParams
     }
 
-    /// Нормализует ссылку относительно базового адреса. Возвращает nil для не-http ссылок.
-    public func normalize(_ raw: String, base: URL? = nil) -> String? {
+    /// Нормализация обхода: правила переписывания действуют только на адреса своего сайта, а он определяется
+    /// по стартовым адресам до правил – увести обход на чужой хост правило не может.
+    public init(_ config: CrawlConfig) {
+        self.init(ignoredParams: config.ignoredParams)
+        let start = Crawler.startAddresses(config).compactMap { resolve($0) }
+        rewriter = URLRewriter(rules: config.rewriteRules, lowercase: config.lowercaseURLs, scope: CrawlScope(kind: config.scope, startURLs: start))
+    }
+
+    /// Нормализует ссылку и применяет правила переписывания. Возвращает nil для не-http ссылок.
+    /// `page` – адрес страницы, на которой стоит ссылка: ссылка на саму себя не переписывается. Иначе страница, на которую
+    /// привёл редирект (его цель правила не меняют), получила бы canonical «на другой адрес» вместо себя.
+    public func normalize(_ raw: String, base: URL? = nil, page: String? = nil) -> String? {
+        guard let url = resolve(raw, base: base) else { return nil }
+        guard let rewriter, url != page else { return url }
+        return rewriter.rewrite(url)
+    }
+
+    /// То же без правил переписывания: настоящий адрес, как его запросит браузер, – для цели редиректа.
+    func resolve(_ raw: String, base: URL? = nil) -> String? {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         // Браузеры вырезают переводы строк и табы внутри адреса.
         s.removeAll { $0 == "\n" || $0 == "\r" || $0 == "\t" }
@@ -153,7 +173,7 @@ public struct URLNormalizer: Sendable {
         return String(decoding: out, as: UTF8.self)
     }
 
-    private static func hexValue(_ c: UInt8) -> UInt8? {
+    fileprivate static func hexValue(_ c: UInt8) -> UInt8? {
         switch c {
         case UInt8(ascii: "0")...UInt8(ascii: "9"): c - UInt8(ascii: "0")
         case UInt8(ascii: "a")...UInt8(ascii: "f"): c - UInt8(ascii: "a") + 10
@@ -162,7 +182,7 @@ public struct URLNormalizer: Sendable {
         }
     }
 
-    private static func hexDigit(_ v: UInt8) -> UInt8 {
+    fileprivate static func hexDigit(_ v: UInt8) -> UInt8 {
         v < 10 ? UInt8(ascii: "0") + v : UInt8(ascii: "A") + v - 10
     }
 
@@ -242,6 +262,168 @@ public struct URLNormalizer: Sendable {
         }
         flush()
         return result
+    }
+}
+
+// MARK: - Переписывание (P-6)
+
+/// Правило «регулярка → замена». В замене `$1` – группа из регулярки, пустая замена удаляет найденное.
+public struct URLRewriteRule: Codable, Sendable, Hashable, Identifiable {
+    public var id = UUID()
+    public var pattern: String
+    public var replacement: String
+
+    public init(pattern: String, replacement: String) {
+        self.pattern = pattern
+        self.replacement = replacement
+    }
+
+    /// Регулярка с ошибкой. Пустая строка – не ошибка: такое правило ничего не делает.
+    public var isInvalid: Bool { !pattern.isEmpty && (try? NSRegularExpression(pattern: pattern)) == nil }
+    public var summary: String { "\(pattern) → \(replacement.isEmpty ? "(пусто)" : replacement)" }
+}
+
+/// Переписывает нормализованный адрес: правила по порядку, каждое – все совпадения, затем, если включено, нижний регистр.
+/// Регулярка видит адрес таким, каким он лежит в файле обхода: кириллица – в виде `%D0%…`, домен .рф – в punycode.
+///
+/// `scope` – граница обхода: чужие адреса не меняются, а адрес, который правило увело на чужой хост, превратило в не-адрес
+/// или меняет ещё раз при повторном применении (относительные ссылки росли бы без конца), остаётся прежним. О каждом
+/// таком случае – одна запись, `takeProblems`. Без `scope` правило может сменить и домен: так адреса «до» сопоставляются
+/// с адресами «после» при сравнении обходов (SPEC, «Сравнение двух обходов»).
+///
+/// Класс, а не структура: копии `URLNormalizer` в потоках обходчика делят список отключённых правил.
+public final class URLRewriter: Sendable {
+    private enum Problem: Error { case tooSlow(Int), notAddress(String), foreignHost(String), unstable(String) }
+    private struct State { var disabled: Set<Int> = [], seen: Set<String> = [], new: [String] = [] }
+
+    private let rules: [(rule: URLRewriteRule, regex: NSRegularExpression)]
+    private let lowercase: Bool
+    private let scope: CrawlScope?
+    private let state = Mutex(State())
+
+    /// nil – переписывать нечего: правил нет и регистр не меняется.
+    public init?(rules: [URLRewriteRule], lowercase: Bool, scope: CrawlScope?) {
+        self.rules = rules.compactMap { rule in
+            rule.pattern.isEmpty ? nil : (try? NSRegularExpression(pattern: rule.pattern)).map { (rule, $0) }
+        }
+        self.lowercase = lowercase
+        self.scope = scope
+        if self.rules.isEmpty, !lowercase { return nil }
+    }
+
+    /// Адрес после правил или тот же, если его не удалось переписать.
+    public func rewrite(_ url: String) -> String {
+        if let scope, !scope.isInternal(url) { return url }
+        do {
+            let new = try apply(url)
+            if new != url, scope != nil, try apply(new) != new { throw Problem.unstable(new) }
+            return new
+        } catch {
+            if let problem = error as? Problem { report(problem, url) }
+            return url
+        }
+    }
+
+    /// Новые записи о правилах, которые не сработали: по одной на правило и на вид причины.
+    func takeProblems() -> [String] {
+        state.withLock { s in
+            defer { s.new = [] }
+            return s.new
+        }
+    }
+
+    private func apply(_ url: String) throws -> String {
+        let disabled = state.withLock { $0.disabled }
+        var s = url
+        for (i, r) in rules.enumerated() where !disabled.contains(i) {
+            guard let replaced = Self.replace(r.regex, in: s, with: r.rule.replacement) else { throw Problem.tooSlow(i) }
+            s = replaced
+        }
+        var new = url
+        if s != url {
+            guard let clean = URLNormalizer().resolve(s) else { throw Problem.notAddress(s) }
+            new = clean
+        }
+        if lowercase { new = Self.lowercased(new) }
+        if new == url { return url }
+        if let scope, !scope.isInternal(new) { throw Problem.foreignHost(new) }
+        return new
+    }
+
+    /// Все совпадения с заменой. nil – перебор слишком большой: `(a+)+$` на длинном адресе не закончил бы работу никогда.
+    /// ICU сообщает о ходе поиска на каждой новой позиции строки и каждые 10 000 шагов перебора; предел – 200 таких сообщений
+    /// сверх двух длин адреса (для `(a+)+$` и 75 символов – 0,05 с), а не время, чтобы на любом Mac правило вело себя одинаково.
+    private static func replace(_ regex: NSRegularExpression, in s: String, with template: String) -> String? {
+        let ns = s as NSString
+        var matches: [NSTextCheckingResult] = []
+        var steps = 0, failed = false
+        regex.enumerateMatches(in: s, options: .reportProgress, range: NSRange(location: 0, length: ns.length)) { match, flags, stop in
+            if let match { matches.append(match) } else { steps += 1 }
+            if flags.contains(.internalError) || steps > 2 * ns.length + 200 {
+                failed = true
+                stop.pointee = true
+            }
+        }
+        if failed { return nil }
+        if matches.isEmpty { return s }
+        var out = "", from = 0
+        for m in matches {
+            out += ns.substring(with: NSRange(location: from, length: m.range.location - from))
+            out += regex.replacementString(for: m, in: s, offset: 0, template: template)
+            from = m.range.upperBound
+        }
+        return out + ns.substring(from: from)
+    }
+
+    /// Нижний регистр и для кириллицы: `%D0%9A` («К») → `%D0%BA` («к»). Закодированные `%2F` и подобные остаются закодированными.
+    static func lowercased(_ url: String) -> String {
+        let b = Array(url.utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(b.count)
+        var i = 0
+        while i < b.count {
+            var encoded: [UInt8] = []
+            while i + 2 < b.count, b[i] == UInt8(ascii: "%"), let h = URLNormalizer.hexValue(b[i + 1]), let l = URLNormalizer.hexValue(b[i + 2]) {
+                encoded.append(h << 4 | l)
+                i += 3
+            }
+            if !encoded.isEmpty {
+                for c in String(bytes: encoded, encoding: .utf8).map({ Array($0.lowercased().utf8) }) ?? encoded {
+                    out += [UInt8(ascii: "%"), URLNormalizer.hexDigit(c >> 4), URLNormalizer.hexDigit(c & 0xF)]
+                }
+                continue
+            }
+            out.append((UInt8(ascii: "A")...UInt8(ascii: "Z")).contains(b[i]) ? b[i] + 32 : b[i])
+            i += 1
+        }
+        return String(decoding: out, as: UTF8.self)
+    }
+
+    private func report(_ problem: Problem, _ url: String) {
+        let from = "адрес \(URLNormalizer.display(url))"
+        let (key, text) = switch problem {
+        case .tooSlow(let i):
+            ("slow \(i)", "Правило переписывания «\(rules[i].rule.pattern)» перебирает слишком много вариантов и отключено, адреса после него могут повторяться: упростите регулярку и начните обход заново")
+        case .notAddress(let new):
+            ("address", "Правила переписывания превратили \(from) в «\(new)», это не адрес страницы. Такие адреса обходятся без правил")
+        case .foreignHost(let new):
+            ("host", "Правила переписывания уводят \(from) на чужой хост: \(URLNormalizer.display(new)). Такие адреса обходятся без правил")
+        case .unstable(let new):
+            ("unstable", "Правила переписывания меняют свой же результат: \(from) → \(URLNormalizer.display(new)) и при повторе снова другой. Такие адреса обходятся без правил")
+        }
+        state.withLock { s in
+            if case .tooSlow(let i) = problem { s.disabled.insert(i) }
+            if s.seen.insert(key).inserted { s.new.append(text) }
+        }
+    }
+
+    /// Поле проверки «адрес до / после»: той же функцией, что в обходе. nil – введён не адрес.
+    public static func preview(_ address: String, config: CrawlConfig) -> (before: String, after: String, problem: String?)? {
+        guard let before = URLNormalizer(ignoredParams: config.ignoredParams).resolve(Crawler.withScheme(address)) else { return nil }
+        let scope = CrawlScope(kind: config.scope, startURLs: [before])
+        guard let rewriter = URLRewriter(rules: config.rewriteRules, lowercase: config.lowercaseURLs, scope: scope) else { return (before, before, nil) }
+        let after = rewriter.rewrite(before)
+        return (before, after, rewriter.takeProblems().first)
     }
 }
 

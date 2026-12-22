@@ -5,6 +5,7 @@ import SwiftUI
 /// Настройки нового обхода.
 struct SettingsView: View {
     @Binding var config: CrawlConfig
+    @Binding var headerValues: [UUID: String]
     let editable: Bool
     @Environment(\.dismiss) private var dismiss
 
@@ -34,6 +35,7 @@ struct SettingsView: View {
                     Text("Для YandexBot применяется Clean-param из robots.txt. Группа правил выбирается по роботу: YandexBot → Yandex → *, Googlebot → *.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                AccessSection(config: $config, values: $headerValues)
                 Section("Sitemap") {
                     Toggle("Загружать sitemap.xml", isOn: $config.useSitemap)
                     TextField("Адрес sitemap (пусто — из robots.txt или /sitemap.xml)", text: $config.sitemapURL)
@@ -48,6 +50,7 @@ struct SettingsView: View {
                     LinesEditor(title: "Обходить только", lines: $config.includePatterns, placeholder: "/blog/")
                     LinesEditor(title: "Игнорировать параметры (* в конце — по префиксу)", lines: $config.ignoredParams, placeholder: "utm_*", isRegex: false)
                 }
+                RewriteSection(config: $config)
                 ContentAreaSection(exclusion: $config.contentExclusion)
                 ZoneRulesSection(rules: $config.zoneRules)
                 ThresholdsSection(thresholds: $config.thresholds)
@@ -55,7 +58,10 @@ struct SettingsView: View {
             .formStyle(.grouped)
             .disabled(!editable)
             HStack {
-                Button("Сбросить настройки") { config = CrawlConfig(startURL: config.startURL, mode: config.mode, listURLs: config.listURLs) }
+                Button("Сбросить настройки") {
+                    config = CrawlConfig(startURL: config.startURL, mode: config.mode, listURLs: config.listURLs)
+                    headerValues = [:]
+                }
                     .disabled(!editable)
                 Spacer()
                 Button("Готово") { dismiss() }.keyboardShortcut(.defaultAction)
@@ -83,6 +89,121 @@ extension CrawlConfig {
         self.startURL = startURL
         self.mode = mode
         self.listURLs = listURLs
+    }
+}
+
+extension CrawlConfig {
+    /// «заголовки: X-Token; cookie принимаются» – для строк настроек. nil – доступ обычный.
+    var accessSummary: String? {
+        let parts = (customHeaders.isEmpty ? [] : ["заголовки: \(customHeaders.map(\.name).joined(separator: ", "))"])
+            + (acceptCookies ? ["cookie принимаются"] : [])
+        return parts.isEmpty ? nil : parts.joined(separator: "; ")
+    }
+
+    var rewriteSummary: String? {
+        let parts = rewriteRules.map(\.summary) + (lowercaseURLs ? ["нижний регистр"] : [])
+        return parts.isEmpty ? nil : parts.joined(separator: "; ")
+    }
+}
+
+extension Binding {
+    /// Привязка к элементу списка по id, а не по индексу, как у `ForEach($rules)`. Поле ввода удалённой строки,
+    /// если в нём был фокус, ещё раз читает свою привязку, а индекс уже за концом массива: приложение
+    /// падало на `Array._checkSubscript` (2026-11-12). Здесь такое поле читает прежнюю строку, запись теряется.
+    @MainActor func element<E: Identifiable & Sendable>(_ element: E) -> Binding<E> where Value == [E], E.ID: Sendable {
+        Binding<E>(
+            get: { wrappedValue.first { $0.id == element.id } ?? element },
+            set: { new in
+                guard let i = wrappedValue.firstIndex(where: { $0.id == element.id }) else { return }
+                wrappedValue[i] = new
+            }
+        )
+    }
+}
+
+/// Доступ по белому списку владельца сайта (P-23): свои заголовки и cookie.
+struct AccessSection: View {
+    @Binding var config: CrawlConfig
+    @Binding var values: [UUID: String]
+
+    var body: some View {
+        Section("Доступ по белому списку владельца сайта") {
+            ForEach(config.customHeaders) { header in
+                HStack {
+                    TextField("Имя заголовка", text: $config.customHeaders.element(header).name, prompt: Text("X-Access-Token"))
+                        .labelsHidden()
+                        .font(.system(.callout, design: .monospaced))
+                    HeaderValueField(header: header, values: $values).labelsHidden()
+                    Button {
+                        config.customHeaders.removeAll { $0.id == header.id }
+                        values[header.id] = nil
+                    } label: { Image(systemName: "minus.circle") }
+                        .buttonStyle(.borderless)
+                        .help("Удалить заголовок")
+                        .accessibilityLabel("Удалить заголовок")
+                }
+                if !header.name.isEmpty, let problem = CustomHeader.nameProblem(header.name) {
+                    Text(problem).font(.caption).foregroundStyle(StatusColor.error)
+                }
+            }
+            Button("Добавить заголовок") { config.customHeaders.append(CustomHeader(name: "")) }
+            Text("Заголовки уходят только на сайт обхода, а если он начат по https – только по https. Значение хранится в Связке ключей отдельно для каждого сайта, в файле обхода – одно имя. Пустое значение – взять сохранённое для этого сайта.")
+                .font(.caption).foregroundStyle(.secondary)
+            Toggle("Принимать cookie", isOn: $config.acceptCookies)
+            Text("Нужно, если сайт пускает только с cookie. Они живут в памяти, пока открыт обход, и в файл не пишутся.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// Поле значения заголовка: скрыто точками, как пароль.
+struct HeaderValueField: View {
+    let header: CustomHeader
+    @Binding var values: [UUID: String]
+
+    var body: some View {
+        SecureField("Значение \(header.name)", text: Binding(get: { values[header.id] ?? "" }, set: { values[header.id] = $0 }), prompt: Text("значение"))
+        if let value = values[header.id], !value.isEmpty, let problem = CustomHeader.valueProblem(value, name: header.name) {
+            Text(problem).font(.caption).foregroundStyle(StatusColor.error)
+        }
+    }
+}
+
+/// Переписывание адресов до обхода (P-6) и проверка «адрес до / после».
+struct RewriteSection: View {
+    @Binding var config: CrawlConfig
+    @State private var sample = ""
+
+    var body: some View {
+        Section("Переписывание адресов до обхода") {
+            ForEach(config.rewriteRules) { rule in
+                let bound = $config.rewriteRules.element(rule)
+                HStack {
+                    TextField("Регулярное выражение", text: bound.pattern, prompt: Text("[?&]PAGEN_1=1$"))
+                    Text("→").foregroundStyle(.secondary).accessibilityHidden(true)
+                    TextField("Замена", text: bound.replacement, prompt: Text("пусто – удалить"))
+                    Button { config.rewriteRules.removeAll { $0.id == rule.id } } label: { Image(systemName: "minus.circle") }
+                        .buttonStyle(.borderless)
+                        .help("Удалить правило")
+                        .accessibilityLabel("Удалить правило")
+                }
+                .labelsHidden()
+                .font(.system(.callout, design: .monospaced))
+                if rule.isInvalid { Text("Ошибка в выражении: \(rule.pattern)").font(.caption).foregroundStyle(StatusColor.error) }
+            }
+            Button("Добавить правило") { config.rewriteRules.append(URLRewriteRule(pattern: "", replacement: "")) }
+            Toggle("Приводить адреса к нижнему регистру", isOn: $config.lowercaseURLs)
+            Text("Правила применяются по порядку к ссылкам, стартовому адресу, списку URL, sitemap и canonical – только к адресам своего сайта. $1 в замене – группа из выражения. Цель редиректа не переписывается: на неё ведёт сам сервер. Адреса с большими буквами – разные страницы, если сервер их различает: в нижнем регистре такие дубли в отчёт не попадут.")
+                .font(.caption).foregroundStyle(.secondary)
+            TextField("Адрес для проверки", text: $sample, prompt: Text("https://example.ru/catalog/?PAGEN_1=1"))
+            if let result = URLRewriter.preview(sample, config: config) {
+                LabeledContent("До", value: result.before)
+                LabeledContent("После", value: result.after)
+                if let problem = result.problem { Text(problem).font(.caption).foregroundStyle(StatusColor.error) }
+            } else if !sample.trimmingCharacters(in: .whitespaces).isEmpty {
+                Text("Это не адрес страницы").font(.caption).foregroundStyle(StatusColor.error)
+            }
+        }
     }
 }
 
@@ -132,7 +253,7 @@ struct ZoneRulesSection: View {
     var body: some View {
         Section("Зоны ссылок: свои правила раньше эвристики") {
             ForEach(rules) { rule in
-                let bound = binding(for: rule.id)
+                let bound = $rules.element(rule)
                 HStack {
                     Picker("Зона", selection: bound.zone) {
                         ForEach(ZoneRule.assignableZones, id: \.self) { Text($0.title).tag($0) }
@@ -184,19 +305,6 @@ struct ZoneRulesSection: View {
                     .accessibilityAction { showPreview.toggle() }
             }
         }
-    }
-
-    /// Привязка к правилу по id, а не по индексу, как у `ForEach($rules)`. Поле ввода удалённого правила,
-    /// если в нём был фокус, ещё раз читает свою привязку, а индекс уже за концом массива: приложение
-    /// падало на `Array._checkSubscript` (2026-11-12). Здесь такое поле читает пустое правило, запись теряется.
-    private func binding(for id: UUID) -> Binding<ZoneRule> {
-        Binding(
-            get: { rules.first { $0.id == id } ?? ZoneRule(zone: .header, selector: "") },
-            set: { new in
-                guard let i = rules.firstIndex(where: { $0.id == id }) else { return }
-                rules[i] = new
-            }
-        )
     }
 
     /// Ссылки из вставленного HTML: зона по правилам и зона по одной эвристике.
@@ -276,6 +384,8 @@ struct ThresholdsSheet: View {
     let session: CrawlSession
     @State private var thresholds: Thresholds
     @State private var config: CrawlConfig
+    @State private var headerValues: [UUID: String] = [:]
+    @State private var error: String?
     @Environment(\.dismiss) private var dismiss
 
     /// Значения – до первого показа: `LinesEditor` берёт текст при появлении и вписал бы список по умолчанию вместо сохранённого.
@@ -305,11 +415,18 @@ struct ThresholdsSheet: View {
                         }
                     }
                     LabeledContent("Робот", value: config.userAgentPreset.title)
+                    if let access = config.accessSummary { LabeledContent("Доступ", value: access) }
+                    if !config.customHeaders.isEmpty, !session.isRunning {
+                        ForEach(config.customHeaders) { HeaderValueField(header: $0, values: $headerValues) }
+                        Text("Значения заголовков – в Связке ключей. Введите новое, если владелец сайта его сменил или на этом Mac его ещё нет.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
                     LabeledContent("robots.txt", value: config.respectRobots ? "учитывается" : "игнорируется")
                     LabeledContent("Sitemap", value: config.useSitemap ? (config.sitemapURL.isEmpty ? "авто" : config.sitemapURL) : "не загружается")
                     if let whole = session.data.countsWholeText {
                         LabeledContent("Не считается текстом", value: whole ? "ничего: слова – по всей странице" : config.contentExclusion.summary)
                     }
+                    if let rewrite = config.rewriteSummary { LabeledContent("Переписывание адресов", value: rewrite) }
                     if !config.excludePatterns.isEmpty { LabeledContent("Исключить", value: config.excludePatterns.joined(separator: ", ")) }
                     if !config.includePatterns.isEmpty { LabeledContent("Только", value: config.includePatterns.joined(separator: ", ")) }
                     Text("Чтобы обойти сайт с другими границами, роботом или фильтрами, начните новый обход (⌘N): настройки этого подставятся.")
@@ -318,9 +435,14 @@ struct ThresholdsSheet: View {
             }
             .formStyle(.grouped)
             HStack {
+                if let error { Text(error).font(.caption).foregroundStyle(StatusColor.error) }
                 Spacer()
                 Button("Отмена") { dismiss() }
                 Button("Применить") {
+                    do { try config.saveHeaderValues(headerValues, to: session.headerVault) } catch {
+                        self.error = "\(error)"
+                        return
+                    }
                     session.updateSpeed(concurrency: config.concurrency, delayMs: config.delayMs)
                     session.updateThresholds(thresholds)
                     dismiss()

@@ -138,7 +138,7 @@ struct NewCrawlView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .sheet(isPresented: $showSettings) {
-            SettingsView(config: $app.draft, editable: true)
+            SettingsView(config: $app.draft, headerValues: $app.headerValues, editable: true)
         }
         .sheet(isPresented: $showList) {
             URLListSheet(urls: $app.draft.listURLs)
@@ -152,7 +152,7 @@ struct NewCrawlView: View {
             ("Потоков / пауза", "\(c.concurrency) / \(c.delayMs) мс"),
             ("Робот", c.userAgentPreset.title),
             ("robots.txt", c.respectRobots ? "учитывается" : "игнорируется"),
-        ]
+        ] + (c.accessSummary.map { [("Доступ", $0)] } ?? []) + (c.rewriteSummary.map { [("Переписывание", $0)] } ?? [])
     }
 }
 
@@ -226,6 +226,19 @@ struct CrawlView: View {
     var body: some View {
         @Bindable var app = app
         VStack(spacing: 0) {
+            // Сайт не пускает робота (P-23-4, P-765): над всеми вкладками, потому что без этого таблицы читаются как «сайт сломан».
+            if let notice = session.accessNotice {
+                Label {
+                    Text(notice).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "hand.raised.fill").foregroundStyle(StatusColor.warningIcon).accessibilityHidden(true)
+                }
+                .font(.callout)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                Divider()
+            }
             // На «Обзоре» плитки повторяют счётчики (P-730-9), строка там не нужна.
             if app.crawlTab != .overview {
                 StatsBar(session: session)
@@ -353,7 +366,7 @@ struct CrawlToolbar: ToolbarContent {
                     .help("Остановить обход (⌘.)")
                     .disabled(session.state == .pausing)
             } else if session.canResume {
-                Button { session.resume() } label: { Label("Продолжить", systemImage: "play.fill") }
+                Button { app.resume() } label: { Label("Продолжить", systemImage: "play.fill") }
                     .help("Продолжить обход")
             }
             Button { showSettings = true } label: { Label("Пороги и настройки", systemImage: "slider.horizontal.3") }

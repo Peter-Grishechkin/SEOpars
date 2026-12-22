@@ -30,18 +30,21 @@ public final class CrawlSession {
     @ObservationIgnored private var lastAnalysisAt = ContinuousClock.now - .seconds(10)
     @ObservationIgnored public var analysisInterval: Duration = .milliseconds(500)
     @ObservationIgnored private let protocolClasses: [AnyClass]?
+    /// Значения своих заголовков (P-23).
+    public nonisolated let headerVault: any HeaderVault
 
-    public init(config: CrawlConfig = CrawlConfig(), protocolClasses: [AnyClass]? = nil) {
+    public init(config: CrawlConfig = CrawlConfig(), headerVault: any HeaderVault = KeychainVault(), protocolClasses: [AnyClass]? = nil) {
         self.config = config
         data = CrawlData(config: config)
+        self.headerVault = headerVault
         self.protocolClasses = protocolClasses
     }
 
     /// Открывает сохранённый обход.
-    public static func open(_ url: URL, protocolClasses: [AnyClass]? = nil) throws -> CrawlSession {
+    public static func open(_ url: URL, headerVault: any HeaderVault = KeychainVault(), protocolClasses: [AnyClass]? = nil) throws -> CrawlSession {
         let store = try CrawlStore.open(at: url)
         let stored = try store.load()
-        let s = CrawlSession(config: stored.config, protocolClasses: protocolClasses)
+        let s = CrawlSession(config: stored.config, headerVault: headerVault, protocolClasses: protocolClasses)
         s.fileURL = url
         s.data = CrawlData(stored: stored)
         s.state = stored.state.isActive ? .interrupted : stored.state
@@ -50,7 +53,7 @@ public final class CrawlSession {
         st.queued = stored.queue.filter { s.data.pageIndex[$0.id] == nil }.count
         s.stats = st
         s.readStore = try? CrawlStore.open(at: url, readOnly: true)
-        let crawler = Crawler(config: stored.config, store: store, restored: stored, protocolClasses: protocolClasses)
+        let crawler = Crawler(config: stored.config, store: store, restored: stored, headerVault: headerVault, protocolClasses: protocolClasses)
         try s.listen(to: crawler, file: url)
         s.crawler = crawler
         s.scheduleAnalysis()
@@ -66,9 +69,9 @@ public final class CrawlSession {
     /// Новый обход: создаёт файл в `directory` и запускает.
     public func start(in directory: URL) throws {
         guard canStart else { return }
-        if let problem = Crawler.startProblem(config) { throw StoreError(description: problem) }
+        if let problem = Crawler.startProblem(config) ?? Crawler.accessProblem(config, vault: headerVault) { throw StoreError(description: problem) }
         let url = CrawlLibrary.newFileURL(for: config, in: directory)
-        let crawler = Crawler(config: config, store: try CrawlStore.create(at: url, config: config), protocolClasses: protocolClasses)
+        let crawler = Crawler(config: config, store: try CrawlStore.create(at: url, config: config), headerVault: headerVault, protocolClasses: protocolClasses)
         try listen(to: crawler, file: url)
         self.crawler = crawler
         fileURL = url
@@ -215,6 +218,12 @@ public final class CrawlSession {
         guard let crawler else { return .failed("Обход не открыт") }
         return await crawler.loadSource(url(id))
     }
+
+    /// Загрузчик обхода: отрисовка (P-30) просит страницу с теми же заголовками и cookie.
+    public var fetcher: Fetcher? { get async { await crawler?.fetcher } }
+
+    /// Подсказка, что сайт не пускает робота (P-23-4). nil – не похоже.
+    public var accessNotice: String? { stats.accessNotice(userAgent: data.config.userAgent, final: !state.isActive) }
 
     /// Сравнивает ответ сервера с HTML страницы после JavaScript (P-30). В файл ничего не пишет.
     public func compareRendered(for id: Int32, server: String, rendered: String) async -> RenderComparison? {

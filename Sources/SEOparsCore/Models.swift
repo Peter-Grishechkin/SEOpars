@@ -160,6 +160,10 @@ public struct CrawlConfig: Codable, Sendable, Equatable {
     public var timeoutSeconds = 20
     public var userAgentPreset: UserAgentPreset = .seopars
     public var customUserAgent = ""
+    /// Доступ по белому списку владельца сайта (P-23). Здесь только имена заголовков: значения – в Связке ключей, `HeaderVault`.
+    public var customHeaders: [CustomHeader] = []
+    /// Cookie живут в памяти, пока открыт обход, и в файл не пишутся.
+    public var acceptCookies = false
     public var respectRobots = true
     public var useSitemap = true
     /// Пусто — sitemap из robots.txt или /sitemap.xml.
@@ -168,6 +172,9 @@ public struct CrawlConfig: Codable, Sendable, Equatable {
     public var includePatterns: [String] = []
     public var excludePatterns: [String] = []
     public var ignoredParams: [String] = ["utm_*", "yclid", "gclid", "fbclid", "_openstat", "ysclid"]
+    /// Переписывание адресов до обхода (P-6), по порядку. Регистр пути сам не склеивается (SPEC, п. 1.2) – только этой настройкой.
+    public var rewriteRules: [URLRewriteRule] = []
+    public var lowercaseURLs = false
     /// Ссылки на такие файлы записываются, но не загружаются.
     public var skipExtensions: [String] = [
         "jpg", "jpeg", "png", "gif", "webp", "avif", "svg", "ico", "bmp", "tif", "tiff",
@@ -207,6 +214,8 @@ public struct CrawlConfig: Codable, Sendable, Equatable {
         timeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .timeoutSeconds) ?? d.timeoutSeconds
         userAgentPreset = try c.decodeIfPresent(UserAgentPreset.self, forKey: .userAgentPreset) ?? d.userAgentPreset
         customUserAgent = try c.decodeIfPresent(String.self, forKey: .customUserAgent) ?? d.customUserAgent
+        customHeaders = try c.decodeIfPresent([CustomHeader].self, forKey: .customHeaders) ?? d.customHeaders
+        acceptCookies = try c.decodeIfPresent(Bool.self, forKey: .acceptCookies) ?? d.acceptCookies
         respectRobots = try c.decodeIfPresent(Bool.self, forKey: .respectRobots) ?? d.respectRobots
         useSitemap = try c.decodeIfPresent(Bool.self, forKey: .useSitemap) ?? d.useSitemap
         sitemapURL = try c.decodeIfPresent(String.self, forKey: .sitemapURL) ?? d.sitemapURL
@@ -214,6 +223,8 @@ public struct CrawlConfig: Codable, Sendable, Equatable {
         includePatterns = try c.decodeIfPresent([String].self, forKey: .includePatterns) ?? d.includePatterns
         excludePatterns = try c.decodeIfPresent([String].self, forKey: .excludePatterns) ?? d.excludePatterns
         ignoredParams = try c.decodeIfPresent([String].self, forKey: .ignoredParams) ?? d.ignoredParams
+        rewriteRules = try c.decodeIfPresent([URLRewriteRule].self, forKey: .rewriteRules) ?? d.rewriteRules
+        lowercaseURLs = try c.decodeIfPresent(Bool.self, forKey: .lowercaseURLs) ?? d.lowercaseURLs
         skipExtensions = try c.decodeIfPresent([String].self, forKey: .skipExtensions) ?? d.skipExtensions
         maxBodyBytes = try c.decodeIfPresent(Int.self, forKey: .maxBodyBytes) ?? d.maxBodyBytes
         thresholds = try c.decodeIfPresent(Thresholds.self, forKey: .thresholds) ?? d.thresholds
@@ -658,6 +669,8 @@ public struct CrawlStats: Sendable, Equatable {
     public var rateLimited = 0
     public var status5xx = 0
     public var urlsPerSecond: Double = 0
+    /// Отказы роботу, `accessNotice` (P-23-4).
+    var refusals = RefusalTally()
     public init() {}
 }
 
