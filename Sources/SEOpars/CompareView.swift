@@ -24,6 +24,8 @@ final class CompareModel {
     /// Прошлый выбор: с ним же сравнение пересчитывается после новых порогов.
     private(set) var file: URL?
     private(set) var options = CrawlComparison.Options()
+    /// Список, проверка, поиск и сортировка на вкладке. Здесь, а не в `CompareView`: SwiftUI забывает состояние вкладки, когда с неё уходят.
+    var query = CompareQuery()
     /// Страница обхода «до» в инспекторе и строка таблицы, которая её показала.
     var beforePage: Int32? { didSet { if beforePage == nil { beforeRow = nil } } }
     private(set) var beforeRow: Int32?
@@ -95,10 +97,9 @@ struct CompareRequests: ViewModifier {
 struct CompareView: View {
     @Environment(AppModel.self) private var app
     let session: CrawlSession
-    let model: CompareModel
+    @Bindable var model: CompareModel
     @Binding var selection: Int32?
     @State private var list = RowList<CompareRow>()
-    @State private var query = CompareQuery()
     @State private var showNotes = false
     @FocusState private var searchFocused: Bool
 
@@ -136,22 +137,22 @@ struct CompareView: View {
             // Готовые списки (SPEC): с чего начинать смотреть.
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 6) {
                 ForEach(CompareList.ready) { list in
-                    ReadyList(list: list, count: c.summary.count(list), selected: query.list == list && query.issue == nil) { (query.list, query.issue) = (list, nil) }
+                    ReadyList(list: list, count: c.summary.count(list), selected: model.query.list == list && model.query.issue == nil) { (model.query.list, model.query.issue) = (list, nil) }
                 }
             }
             filters(c.summary)
             ReadError(list.error)
-            LazyTable(list: list, columns: CompareRow.columns(field: query.issue == nil ? query.list.field : nil, origin: session.displayOrigin, before: c.before.origin),
-                      selection: selectedRow, sort: $query.sort, saved: "columns.compare", open: { Export.copyURL($0) }) { row in
+            LazyTable(list: list, columns: CompareRow.columns(field: model.query.issue == nil ? model.query.list.field : nil, origin: session.displayOrigin, before: c.before.origin),
+                      selection: selectedRow, sort: $model.query.sort, saved: "columns.compare", open: { Export.copyURL($0) }) { row in
                 Button("Скопировать URL") { Export.copyURL(row) }
                 if let page = row.before, row.after != nil { Button("Показать в инспекторе страницу «до»") { model.showBefore(page.id, row: row.id) } }
             }
             .overlay { if list.ids.isEmpty, !list.isUpdating, list.version > 0 { Text(emptyText(c.summary)).foregroundStyle(.secondary) } }
         }
         .padding(.horizontal, 12)
-        .task(id: Reload(query: query, revision: model.revision)) {
+        .task(id: Reload(query: model.query, revision: model.revision)) {
             guard let c = model.result else { return }
-            let q = query
+            let q = model.query
             await list.show(for: q, order: { try await Self.order(c, q) }) { try c.rows($0) }
         }
     }
@@ -224,24 +225,24 @@ struct CompareView: View {
     private func filters(_ s: CrawlComparison.Summary) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Picker("Показать", selection: $query.list) {
+                Picker("Показать", selection: $model.query.list) {
                     ForEach([CompareList.different, .added, .missing, .changed, .merged, .all]) { Text("\($0.title) · \(s.count($0))").tag($0) }
                     Divider()
                     ForEach(CompareList.ready) { Text("\($0.title) · \(s.count($0))").tag($0) }
                 }
                 .frame(maxWidth: 330)
-                Picker("Проверка", selection: $query.issue) {
+                Picker("Проверка", selection: $model.query.issue) {
                     Text("Любая").tag(IssueID?.none)
                     ForEach(s.changedIssues, id: \.self) { Text("\($0.title(thresholds)) · \(Self.counts(s.diff($0)))").tag(IssueID?.some($0)) }
                 }
                 .frame(maxWidth: 380)
                 .help("Проверки, где список страниц изменился: появилась, новая, ушла, пропала")
-                .onChange(of: query.issue) { old, issue in
+                .onChange(of: model.query.issue) { old, issue in
                     // Страницы проверки – все, а не только те, где изменилось что-то ещё.
-                    if old == nil, issue != nil { query.list = .all } else if issue == nil, query.list == .all { query.list = .different }
-                    if let issue, s.diff(issue).count(query.issueStatus) == 0 { query.issueStatus = CompareIssueStatus.allCases.first { s.diff(issue).count($0) > 0 } ?? .appeared }
+                    if old == nil, issue != nil { model.query.list = .all } else if issue == nil, model.query.list == .all { model.query.list = .different }
+                    if let issue, s.diff(issue).count(model.query.issueStatus) == 0 { model.query.issueStatus = CompareIssueStatus.allCases.first { s.diff(issue).count($0) > 0 } ?? .appeared }
                 }
-                TextField("Поиск по URL", text: $query.search).textFieldStyle(.roundedBorder).frame(minWidth: 120, maxWidth: 260).focused($searchFocused)
+                TextField("Поиск по URL", text: $model.query.search).textFieldStyle(.roundedBorder).frame(minWidth: 120, maxWidth: 260).focused($searchFocused)
                 DelayedProgress(list.isUpdating)
                 Spacer(minLength: 8)
                 Text("\(list.ids.count) из \(s.count(.all))").foregroundStyle(.secondary).monospacedDigit().fixedSize()
@@ -249,22 +250,22 @@ struct CompareView: View {
                     .fixedSize()
                     .help("Выгрузить эту таблицу в CSV с текущим фильтром и сортировкой (⌘E)")
             }
-            if let issue = query.issue {
+            if let issue = model.query.issue {
                 let diff = s.diff(issue)
                 HStack(spacing: 8) {
                     SeverityIcon(severity: issue.severity).accessibilityLabel(issue.severity.title)
-                    Picker("Статус в проверке", selection: $query.issueStatus) {
+                    Picker("Статус в проверке", selection: $model.query.issueStatus) {
                         ForEach(CompareIssueStatus.allCases) { Text("\($0.shortTitle) · \(diff.count($0))").tag($0) }
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .fixedSize()
-                    Text(diff.isChanged ? diff.unknownText.map { "Часть страниц не сравнивается: \($0)" } ?? query.issueStatus.help : "").foregroundStyle(.secondary).lineLimit(1).help(query.issueStatus.help)
-                    if s.isUnfinished, issue.needsFullCrawl || query.issueStatus == .missing || query.issueStatus == .added { Label("предварительно", systemImage: "hourglass").foregroundStyle(.secondary) }
+                    Text(diff.isChanged ? diff.unknownText.map { "Часть страниц не сравнивается: \($0)" } ?? model.query.issueStatus.help : "").foregroundStyle(.secondary).lineLimit(1).help(model.query.issueStatus.help)
+                    if s.isUnfinished, issue.needsFullCrawl || model.query.issueStatus == .missing || model.query.issueStatus == .added { Label("предварительно", systemImage: "hourglass").foregroundStyle(.secondary) }
                 }
                 .font(.callout)
             } else {
-                Text(query.list.help + (s.isUnfinished && [.added, .missing, .missingIndexable, .different].contains(query.list) ? ". Предварительно: обход не закончен" : ""))
+                Text(model.query.list.help + (s.isUnfinished && [.added, .missing, .missingIndexable, .different].contains(model.query.list) ? ". Предварительно: обход не закончен" : ""))
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -279,15 +280,15 @@ struct CompareView: View {
     }
 
     private func emptyText(_ s: CrawlComparison.Summary) -> String {
-        if let issue = query.issue, let text = s.diff(issue).unknownText, !s.diff(issue).isChanged { return "Не сравнивается: \(text)" }
-        return s.count(.different) == 0 && query.search.isEmpty ? "Отличий нет" : "Таких страниц нет"
+        if let issue = model.query.issue, let text = s.diff(issue).unknownText, !s.diff(issue).isChanged { return "Не сравнивается: \(text)" }
+        return s.count(.different) == 0 && model.query.search.isEmpty ? "Отличий нет" : "Таких страниц нет"
     }
 
     // MARK: Выгрузка
 
     private func exportTable() {
         guard let c = model.result else { return }
-        let (q, delimiter) = (query, Export.delimiter)
+        let (q, delimiter) = (model.query, Export.delimiter)
         Export.save(session, name: CrawlComparison.pagesFile) { try c.writePages(q, to: $1, delimiter: delimiter) }
     }
 
