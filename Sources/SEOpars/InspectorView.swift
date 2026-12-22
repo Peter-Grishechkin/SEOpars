@@ -20,14 +20,10 @@ enum InspectorTab: String, CaseIterable, Identifiable {
 
 struct InspectorView: View {
     let session: CrawlSession
-    /// Обход «до», если показать страницу из него (P-1064); nil – открытый.
-    var other: CrawlReader?
     @Binding var pageId: Int32?
     @AppStorage("inspectorTab") private var tab: InspectorTab = .summary
     /// Выбранная страница. Пока читается следующая или та же по новым результатам, на экране прежняя.
     @State private var details: CrawlReader.PageDetails?
-    /// `other`, из которого прочитана `details`: номера страниц у обходов свои.
-    @State private var source: CrawlReader?
     /// С какими страницами совпали title, H1, текст (P-747-27). Приходит следом: в первый раз это проход по обходу.
     @State private var duplicates: [(name: String, text: String)] = []
     /// Почему выбранную страницу не показать.
@@ -41,15 +37,14 @@ struct InspectorView: View {
                 HStack {
                     // Текстовые кнопки, а не второй ряд сегментов (P-737): главный переключатель – вкладки обхода.
                     HStack(spacing: 8) {
-                        ForEach(tabs) { t in
-                            InspectorTabButton(title: title(t, details), selected: t == shownTab) { tab = t }
+                        ForEach(InspectorTab.allCases) { t in
+                            InspectorTabButton(title: title(t, details), selected: t == tab) { tab = t }
                         }
                     }
                     .fixedSize()
                     .accessibilityElement(children: .contain)
                     .accessibilityLabel("Вкладки инспектора")
                     .padding(.trailing, 12)  // иначе адрес читается как ещё одна вкладка
-                    if source != nil { Text("Обход «до»").foregroundStyle(StatusColor.warning).fixedSize() }
                     Text(shown)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -63,11 +58,11 @@ struct InspectorView: View {
                 }
                 .padding(8)
                 Group {
-                    switch shownTab {
-                    case .summary: SummaryPane(session: session, summary: source?.summary ?? session.summary, fields: (source?.config ?? session.config).customFields, details: details, duplicates: duplicates)
+                    switch tab {
+                    case .summary: SummaryPane(session: session, details: details, duplicates: duplicates)
                     case .headings: HeadingsPane(page: page)
-                    case .inlinks: LinksPane(session: session, other: source, page: page.id, incoming: true, pageId: $pageId).id(source.map(ObjectIdentifier.init))
-                    case .outlinks: LinksPane(session: session, other: source, page: page.id, incoming: false, pageId: $pageId).id(source.map(ObjectIdentifier.init))
+                    case .inlinks: LinksPane(session: session, page: page.id, incoming: true, pageId: $pageId)
+                    case .outlinks: LinksPane(session: session, page: page.id, incoming: false, pageId: $pageId)
                     case .http: HTTPPane(page: page)
                     case .source:
                         // Своё состояние на каждую страницу: загрузка прежней отменяется, а её поздний ответ не покажется.
@@ -85,21 +80,16 @@ struct InspectorView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .task(id: Reload(query: [other.map(ObjectIdentifier.init), pageId] as [AnyHashable?], revision: session.revision)) { await load() }
+        .task(id: Reload(query: pageId, revision: session.revision)) { await load() }
     }
 
-    /// Код и отрисовка берутся с сайта сейчас, а страница «до» – прошлое.
-    private var tabs: [InspectorTab] { source == nil ? InspectorTab.allCases : InspectorTab.allCases.filter { $0 != .source && $0 != .javascript } }
-    private var shownTab: InspectorTab { tabs.contains(tab) ? tab : .summary }
-
     private func load() async {
-        let other = other
-        guard let id = pageId, let reader = other ?? session.reader else { return }
+        guard let id = pageId, let reader = session.reader else { return }
         do {
             let found = try await reader.background { try $0.page(id) }
             guard !Task.isCancelled else { return }
-            if found?.page.id != details?.page.id || other !== source { duplicates = [] }
-            (details, source, problem) = (found, other, found == nil ? "Этот адрес не обойдён" : nil)
+            if found?.page.id != details?.page.id { duplicates = [] }
+            (details, problem) = (found, found == nil ? "Этот адрес не обойдён" : nil)
             // Не прочитались – остальное в «Сводке» верно и без них.
             guard let found, let notes = try? await reader.background({ try $0.duplicateNotes(found) }), !Task.isCancelled else { return }
             duplicates = notes
@@ -143,16 +133,12 @@ struct InspectorTabButton: View {
 struct SummaryPane: View {
     @AppStorage("weightScale") private var weightScale = WeightScale.average
     let session: CrawlSession
-    /// Итог анализа того обхода, из которого страница; nil – ещё считается.
-    let summary: AnalysisSummary?
-    /// Свои поля того же обхода (P-1066).
-    let fields: [CustomField]
     let details: CrawlReader.PageDetails
     let duplicates: [(name: String, text: String)]
 
     var body: some View {
         let m = details.metrics
-        let t = summary?.thresholds ?? session.config.thresholds
+        let t = session.summary?.thresholds ?? session.config.thresholds
         ScrollView {
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
                 ForEach(Array(lines(t).enumerated()), id: \.offset) { _, line in
@@ -191,7 +177,7 @@ struct SummaryPane: View {
     func lines(_ t: Thresholds) -> [(String, String, String)] {
         let page = details.page, m = details.metrics
         /// Входящие, глубину и вес даёт анализ, а он ещё идёт.
-        let waiting = summary == nil ? "считается…" : nil
+        let waiting = session.summary == nil ? "считается…" : nil
         var r: [(String, String, String)] = []
         func add(_ name: String, _ value: String, _ note: String = "") { r.append((name, value, note)) }
         add("URL", URLNormalizer.display(page.url))
@@ -219,7 +205,7 @@ struct SummaryPane: View {
             }
             if let values = h.customFields {
                 add("", "")
-                for (field, value) in zip(fields, values) { add(field.title, value.shown, value.matches > 1 ? "совпадений: \(value.matches), показано первое" : "") }
+                for (field, value) in zip(session.config.customFields, values) { add(field.title, value.shown, value.matches > 1 ? "совпадений: \(value.matches), показано первое" : "") }
             }
         }
 
@@ -233,7 +219,7 @@ struct SummaryPane: View {
         add("Размер", String(format: "%.1f КБ", Double(page.sizeBytes) / 1024).decimalComma + (page.truncated ? " (обрезано)" : ""))
         add("Глубина", waiting ?? m.depth.map(String.init) ?? "– (не найдена по ссылкам от стартовой)")
         add("Входящие ссылки", waiting ?? "\(m.inlinks), с уникальных страниц: \(m.uniqueInlinks)")
-        if let w = m.weight, let rank = m.weightRank, let total = summary?.graph?.pages {
+        if let w = m.weight, let rank = m.weightRank, let total = session.summary?.graph?.pages {
             add("Вес по ссылкам", "\(weightScale.text(w, pages: total)) (\(weightScale.title)), место \(rank) из \(total)")
         }
         add("Исходящие", waiting ?? "внутренних \(m.outInternal), внешних \(m.outExternal)")
@@ -346,8 +332,6 @@ struct HeadingsPane: View {
 /// `LinksView.displayLimit` по сортировке, а сколько их всего – на вкладке.
 struct LinksPane: View {
     let session: CrawlSession
-    /// Обход «до», если страница из него.
-    let other: CrawlReader?
     let page: Int32
     let incoming: Bool
     @Binding var pageId: Int32?
@@ -358,7 +342,6 @@ struct LinksPane: View {
     @State private var sort: [ColumnSort<LinkColumn>] = []
     @State private var selected: LinkRow.ID?
 
-    private var reader: CrawlReader? { other ?? session.reader }
     private var query: LinkQuery { LinkQuery(incoming ? .incoming(page) : .outgoing(page), sort: sort) }
 
     var body: some View {
@@ -373,24 +356,24 @@ struct LinksPane: View {
                     .padding(.bottom, 6)
             }
             ReadError(error)
-            LazyTable(list: list, columns: LinkRow.inspectorColumns(incoming: incoming, origin: reader?.origin ?? ""), selection: $selected, sort: $sort,
+            LazyTable(list: list, columns: LinkRow.inspectorColumns(incoming: incoming, origin: session.displayOrigin), selection: $selected, sort: $sort,
                       open: go) { l in
                 Button(incoming ? "Перейти к источнику" : "Перейти к цели") { go(l) }
                     .disabled(!incoming && !l.targetIsCrawled)
-                Button("Открыть в браузере") { if let reader { Export.openInBrowser(incoming ? l.sourceId : l.targetId, reader) } }
+                Button("Открыть в браузере") { Export.openInBrowser(incoming ? l.sourceId : l.targetId, session) }
                 Button("Скопировать URL") { Export.copy(incoming ? l.source : l.target) }
             }
         }
         .task(id: Reload(query: query, revision: session.revision)) { await load() }
         .task(id: Reload(query: page, revision: session.revision)) {
-            guard incoming, let reader else { return }
+            guard incoming, let reader = session.reader else { return }
             let page = page
             if let found = try? await reader.background({ try $0.anchors(to: page, top: 30) }), !Task.isCancelled { anchors = found }
         }
     }
 
     private func load() async {
-        guard let reader else { return }
+        guard let reader = session.reader else { return }
         let q = query
         do {
             let links = try await reader.background { try $0.links(q, limit: LinksView.displayLimit) }

@@ -10,16 +10,14 @@ import SwiftUI
 @MainActor
 enum WindowRender {
     static let usage = """
-    SEOpars --render-window <обход.seocrawl> <картинка.png> [обзор | страницы | мета | заголовки | ссылки | граф | редиректы | проблемы | сравнение]
+    SEOpars --render-window <обход.seocrawl> <картинка.png> [обзор | страницы | мета | заголовки | ссылки | граф | редиректы | проблемы]
                             [строка:<номер>] [инспектор:<вкладка>] [проверка:<id>] [по:<колонка>] [вниз] [цепочки]
                             [фильтр:<id>] [выбрать:<пункт списка>] [инспектор-ниже:<точек>] [тз] [sitemap]
                             [без-инспектора] [тёмная] [узкий] [замер] [без-проверок]
-                            [до:<обход.seocrawl>] [ещё:<пункт списка>]… [выбор] – для вкладки «сравнение»
 
     """
     static let tabs: [(name: String, tab: CrawlTab)] = [("обзор", .overview), ("страницы", .pages), ("мета", .meta), ("заголовки", .headings),
-                                                        ("ссылки", .links), ("граф", .graph), ("редиректы", .redirects), ("проблемы", .issues),
-                                                        ("сравнение", .compare)]
+                                                        ("ссылки", .links), ("граф", .graph), ("редиректы", .redirects), ("проблемы", .issues)]
 
     static func run(_ args: [String]) -> Int32 {
         guard args.count >= 2 else { return fail(usage) }
@@ -67,24 +65,6 @@ enum WindowRender {
             return png.map { (try? $0.write(to: URL(fileURLWithPath: args[1]))) == nil ? 1 : 0 } ?? 1
         }
         if let item = option("выбрать") { probe.choose(item) }
-
-        if let file = option("до") {
-            // Вкладка уже показана: на ней приглашение, а не таблица.
-            let start = ContinuousClock.now
-            _ = probe.takeLongest()
-            model.compare(.file(URL(fileURLWithPath: file)))
-            guard probe.wait("сравнение", { probe.main != nil && probe.isSettled() }) else { return fail("Обходы не сравнились\n") }
-            print(String(format: "сравнение на экране: %.2f с, окно не отвечало %.0f мс, %@", ms(ContinuousClock.now - start) / 1000, probe.takeLongest(), memory()))
-            probe.settle()
-            if args.contains("выбор") {
-                let compare = CompareModel()
-                compare.start(session, with: URL(fileURLWithPath: file), .init(rules: [URLRewriteRule(pattern: "^http://(.+)$", replacement: "https://$1")]))
-                probe.wait("сравнение") { compare.result != nil }
-                let png = Probe.png(of: CompareSheet(session: session, model: compare).environment(model))
-                return png.map { (try? $0.write(to: URL(fileURLWithPath: args[1]))) == nil ? 1 : 0 } ?? 1
-            }
-            for item in args.dropFirst(2) where item.hasPrefix("ещё:") { probe.choose(String(item.dropFirst(4))) }
-        }
 
         // До снимка: он сам занимает сотню мегабайт. На снимке тогда – то, чем кончился замер.
         if args.contains("замер") { if model.crawlTab == .graph { probe.measureGraph(session) } else { probe.measure(session) } }

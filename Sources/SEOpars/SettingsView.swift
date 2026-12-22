@@ -728,7 +728,13 @@ final class ExportJobs {
 
     func run(_ url: URL, done: (() -> Void)? = nil, _ write: @escaping @Sendable (URL) throws -> Void) {
         let part = URL(fileURLWithPath: url.path + ".part", isDirectory: url.hasDirectoryPath)
-        let job = Job(url: url, part: part, task: Task { try await Self.write(to: part, then: url, write) })
+        // Второе ТЗ в ту же папку, пока пишется первое, – после него: место у них одно.
+        let before = jobs.last { $0.url == url }?.task
+        let job = Job(url: url, part: part, task: Task {
+            _ = await before?.result
+            try Task.checkCancellation()
+            try await Self.write(to: part, then: url, write)
+        })
         jobs.append(job)
         Task {
             do {

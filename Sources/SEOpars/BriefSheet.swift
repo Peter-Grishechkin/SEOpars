@@ -1,6 +1,7 @@
 import AppKit
 import SEOparsCore
 import SwiftUI
+import Synchronization
 
 // «Подготовить ТЗ» (P-1063). Сам текст собирает ядро, `Brief.swift`.
 
@@ -13,14 +14,23 @@ extension Export {
         return true
     }
 
-    /// Пишет в новую папку сам текст и полные списки страниц. Папка всегда новая: готовое ТЗ правят руками, и второе за день не должно его стереть.
+    /// Пишет docx и полные списки страниц в папку «ТЗ-example.ru-2026-12-22». Папка у ТЗ этого сайта за день одна: следующее ложится рядом,
+    /// под своим именем, – готовое правят руками, и второе не должно его стереть.
     static func writeBrief(_ session: CrawlSession, _ issues: [IssueID], in dir: URL, done: @escaping (URL) -> Void) {
-        let name = datedName((["ТЗ", host(session)] + (issues.count == 1 ? [issues[0].rawValue] : [])).joined(separator: "-"))
-        let folder = newFolder(name, in: dir)
-        start(session, to: folder) { try $0.writeBrief(issues, to: $1.appendingPathComponent(name + ".md")) } done: { done(folder.appendingPathComponent(name + ".md")) }
+        let folderName = datedName("ТЗ-\(host(session))"), name = datedName((["ТЗ", host(session)] + (issues.count == 1 ? [issues[0].rawValue] : [])).joined(separator: "-"))
+        // Выбрали саму папку с ТЗ – ещё одна внутри неё не нужна.
+        let folder = dir.lastPathComponent == folderName ? dir : dir.appendingPathComponent(folderName, isDirectory: true)
+        let written = Mutex("")
+        start(session, to: URL(fileURLWithPath: folder.path, isDirectory: true)) {
+            let file = CrawlExport.freeName(name, "docx", in: [folder])
+            try $0.writeBrief(issues, to: $1.appendingPathComponent(file), joining: folder)
+            written.withLock { $0 = file }
+        } done: {
+            done(folder.appendingPathComponent(written.withLock { $0 }))
+        }
     }
 
-    /// Свободное имя: «ТЗ-example.ru-2026-12-22», потом «… 2», «… 3». Занято и то, что ещё пишется (`ExportJobs`).
+    /// Свободное имя папки: «sitemap-example.ru-2026-12-22», потом «… 2», «… 3». Занято и то, что ещё пишется (`ExportJobs`).
     static func newFolder(_ name: String, in dir: URL) -> URL {
         let names = (1...).lazy.map { $0 == 1 ? name : "\(name) \($0)" }
         let free = names.first { n in ![n, n + ".part"].contains { FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path) } }!
@@ -68,7 +78,7 @@ struct IssueBriefMenu: View {
             Label(copy.isDone ? "Скопировано" : "Подготовить ТЗ", systemImage: copy.isDone ? "checkmark" : "doc.text")
         }
         .fixedSize()
-        .help("Задание по этой проблеме: что не так, как исправить, адреса и критерий приёмки. Markdown – для трекера, документа или мессенджера")
+        .help("Задание по этой проблеме: что не так, как исправить, адреса и критерий приёмки. Сохраняется в Word (docx), копируется текстом с разметкой Markdown – для трекера или мессенджера")
         .disabled(session.summary == nil)
         .onDisappear { copy.task?.cancel() }
         .alert("ТЗ не скопировано", isPresented: .constant(copy.problem != nil)) { Button("OK") { copy = BriefCopy() } } message: { Text(copy.problem ?? "") }
@@ -90,7 +100,7 @@ struct BriefSheet: View {
         let issues = shown.filter(chosen.contains)
         VStack(alignment: .leading, spacing: 12) {
             Text("Подготовить ТЗ").font(.headline)
-            Text("Задание в Markdown: что не так, как исправить, адреса и критерий приёмки. В тексте – до 50 адресов на проблему, полные списки – в CSV рядом.")
+            Text("Задание в Word (docx): что не так, как исправить, адреса и критерий приёмки. В тексте – до 50 адресов на проблему, полные списки – в CSV рядом.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let queued = summary.map({ _ in session.stats.queued }), queued > 0 || session.isRunning {
                 Label("Обход не закончен, в очереди \(queued): в ТЗ будет предупреждение", systemImage: "hourglass").font(.callout).foregroundStyle(.secondary)

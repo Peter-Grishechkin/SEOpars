@@ -1,6 +1,6 @@
 import Foundation
 
-// ТЗ по найденным проблемам (P-1063): Markdown для тех, кто будет исправлять. Решения – SPEC-2026-11-09.md, «Кнопка «Подготовить ТЗ»».
+// ТЗ по найденным проблемам (P-1063) для тех, кто будет исправлять: Markdown, из него же – docx (`BriefDocument.swift`). Решения – SPEC-2026-11-09.md, «Кнопка «Подготовить ТЗ»».
 // Тексты проверок – IssueHelp.swift.
 
 /// Кому ТЗ.
@@ -44,15 +44,15 @@ extension CrawlExport {
     }
 
     /// ТЗ в файл `url`, а рядом – CSV с полным списком страниц у проблем, где их больше, чем помещается в текст. Возвращает имена этих CSV.
-    /// Чужое не перезаписывает: файл с таким именем уже есть – ошибка, и ничего не записано.
+    /// Имя с `.docx` – документ Word, другое – Markdown. Чужое не перезаписывает: такое ТЗ уже есть – ошибка, и ничего не записано,
+    /// а CSV получает номер. `joining` – папка с прежними ТЗ, куда файлы потом переедут: её имена тоже заняты.
     @discardableResult
-    public func writeBrief(_ issues: some Collection<IssueID>, to url: URL) throws -> [String] {
-        let folder = url.deletingLastPathComponent(), manager = FileManager.default
-        func file(_ issue: IssueID) -> URL { folder.appendingPathComponent("issue-\(issue.rawValue).csv") }
-        let long = issues.filter { reader.summary.count($0) > Self.briefAddresses }
-        if let taken = ([url] + long.map(file)).first(where: { manager.fileExists(atPath: $0.path) }) {
-            throw StoreError(description: "Файл уже есть: \(taken.path). Для ТЗ выберите новую папку")
+    public func writeBrief(_ issues: some Collection<IssueID>, to url: URL, joining existing: URL? = nil) throws -> [String] {
+        let folder = url.deletingLastPathComponent(), manager = FileManager.default, folders = [folder] + (existing.map { [$0] } ?? [])
+        if let taken = folders.map({ $0.appendingPathComponent(url.lastPathComponent) }).first(where: { manager.fileExists(atPath: $0.path) }) {
+            throw StoreError(description: "Файл уже есть: \(taken.path)")
         }
+        func file(_ issue: IssueID) -> URL { folder.appendingPathComponent(Self.freeName("issue-\(issue.rawValue)", "csv", in: folders)) }
         try manager.createDirectory(at: folder, withIntermediateDirectories: true)
         var written: [URL] = []
         do {
@@ -64,12 +64,18 @@ extension CrawlExport {
                 return (hidden > 0 ? "И ещё страниц: \(hidden). " : "") + "Полный список – в файле [\(name)](\(name))."
             }
             written.append(url)
-            try Data(text.utf8).write(to: url)
+            try (url.pathExtension.lowercased() == "docx" ? BriefDocument.docx(text) : Data(text.utf8)).write(to: url)
         } catch {
             for file in written { try? manager.removeItem(at: file) }
             throw error
         }
         return written.dropLast().map(\.lastPathComponent)
+    }
+
+    /// Имя, которого нет ни в одной из папок: «ТЗ-example.ru.docx», потом «ТЗ-example.ru-2.docx». Дефис, а не пробел: на CSV из ТЗ ведёт ссылка.
+    public static func freeName(_ name: String, _ ext: String, in folders: [URL]) -> String {
+        (1...).lazy.map { ($0 == 1 ? name : "\(name)-\($0)") + "." + ext }
+            .first { n in !folders.contains { FileManager.default.fileExists(atPath: $0.appendingPathComponent(n).path) } }!
     }
 
     /// `rest` – строка под адресами у проблемы, где страниц больше, чем помещается: `ids` – все, по убыванию входящих, `hidden` – сколько из них в тексте

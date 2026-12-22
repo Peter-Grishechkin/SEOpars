@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import SEOparsCore
@@ -268,13 +269,10 @@ import Testing
         try StoreAnalyzerTests.inTemporaryDirectory { dir in
             let export = CrawlExport(try Self.reader(Self.crawl(), in: dir)), folder = dir.appendingPathComponent("тз"), out = folder.appendingPathComponent("тз.md")
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            for name in ["тз.md", "issue-titleMissing.csv"] {
-                let taken = folder.appendingPathComponent(name)
-                try Data("чужое".utf8).write(to: taken)
-                #expect(throws: StoreError.self) { try export.writeBrief([.titleMissing], to: out) }
-                #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == [name] && Data(contentsOf: taken) == Data("чужое".utf8))
-                try FileManager.default.removeItem(at: taken)
-            }
+            try Data("чужое".utf8).write(to: out)
+            #expect(throws: StoreError.self) { try export.writeBrief([.titleMissing], to: out) }
+            #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["тз.md"] && Data(contentsOf: out) == Data("чужое".utf8))
+            try FileManager.default.removeItem(at: out)
             // Результаты в файле сменились: ошибка посреди работы.
             var t = Thresholds()
             t.titleMax = 1
@@ -282,6 +280,45 @@ import Testing
             #expect(throws: StoreError.self) { try export.writeBrief([.titleMissing], to: out) }
             #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == [])
         }
+    }
+
+    /// Второе ТЗ в ту же папку: прежние файлы целы, у нового CSV свой номер, и ссылка в тексте ведёт на него.
+    @Test func secondBriefJoinsTheSameFolder() throws {
+        try StoreAnalyzerTests.inTemporaryDirectory { dir in
+            let export = CrawlExport(try Self.reader(Self.crawl(), in: dir)), folder = dir.appendingPathComponent("тз"), part = dir.appendingPathComponent("тз.part")
+            let first = CrawlExport.freeName("ТЗ", "md", in: [folder])
+            #expect(try export.writeBrief([.titleMissing], to: folder.appendingPathComponent(first)) == ["issue-titleMissing.csv"])
+            let before = try Data(contentsOf: folder.appendingPathComponent(first)), second = CrawlExport.freeName("ТЗ", "md", in: [folder])
+            #expect(first == "ТЗ.md" && second == "ТЗ-2.md")
+            #expect(try export.writeBrief([.titleMissing], to: part.appendingPathComponent(second), joining: folder) == ["issue-titleMissing-2.csv"])
+            #expect(try String(contentsOf: part.appendingPathComponent(second), encoding: .utf8).contains("[issue-titleMissing-2.csv](issue-titleMissing-2.csv)"))
+            #expect(try Data(contentsOf: folder.appendingPathComponent(first)) == before)
+        }
+    }
+
+    // MARK: docx
+
+    /// Документ читает система: текст, ссылки и чужие знаки на месте, разметки Markdown в нём нет.
+    @Test func docx() throws {
+        try StoreAnalyzerTests.inTemporaryDirectory { dir in
+            let export = CrawlExport(try Self.reader(Self.crawl(), in: dir)), out = dir.appendingPathComponent("тз.docx")
+            let issues: [IssueID] = [.titleMissing, .titleTooShort, .brokenInternalLinks, .client4xx]
+            try export.writeBrief(issues, to: out)
+            let text = try NSAttributedString(url: out, options: [.documentType: NSAttributedString.DocumentType.officeOpenXML], documentAttributes: nil)
+            #expect(text.string.contains("ТЗ для сайта e.com") && text.string.contains("Без адресов по правилам: /a|b`c/") && text.string.contains("Готово, когда"))
+            #expect(!text.string.contains("**") && !text.string.contains("](") && !text.string.contains("## ") && !text.string.contains("\\"))
+            #expect(text.string.contains("\n1. /p59"))
+            // Ссылки в docx система не читает даже из своих документов, поэтому – прямо из файла.
+            let unzip = Process(), pipe = Pipe()
+            unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+            (unzip.arguments, unzip.standardOutput) = (["-p", out.path, "word/_rels/document.xml.rels"], pipe)
+            try unzip.run()
+            let links = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            #expect(links.contains("Target=\"https://e.com/p59\"") && links.contains("Target=\"issue-titleMissing.csv\""))
+        }
+        let odd = try BriefDocument.docx("# A\u{1}\\*\\<b\\> & \"q\"\n\n1. ``x`y`` **жирный \\*\\***\n   - [т\\]](https://e.com/?a=1&b=2)\n\n1. снова\n")
+        let text = try NSAttributedString(data: odd, options: [.documentType: NSAttributedString.DocumentType.officeOpenXML], documentAttributes: nil).string
+        #expect(text.contains("A*<b> & \"q\"") && text.contains("x`y жирный **") && text.contains("т]"), "\(text)")
     }
 
     // MARK: Повторы и шаблон

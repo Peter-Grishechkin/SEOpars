@@ -67,9 +67,6 @@ struct SEOparsApp: App {
                 Button("Остановить") { s?.stop() }
                     .keyboardShortcut(".")
                     .disabled(!(s?.isRunning ?? false) || s?.state == .pausing)
-                Divider()
-                Button("Сравнить с обходом…") { delegate.app.compare(.choose) }
-                    .disabled(!(s?.canCompare ?? false))
             }
             CommandGroup(replacing: .help) {
                 Button("Telegram-канал автора") { NSWorkspace.shared.open(URL(string: "https://t.me/seo_and_sem")!) }
@@ -157,25 +154,17 @@ final class AppModel {
     var issueToShow: IssueID?
     /// Фильтр, который «Страницы» поставят при открытии.
     var pagesFilterToShow: PageFilter?
-    /// Обход «до», с которым сравнить открытый (P-1064): файл или, если ещё не выбран, – показать выбор. Экран обхода сбрасывает запрос, когда начнёт.
-    enum CompareRequest: Equatable { case choose, file(URL) }
-    var compareRequest: CompareRequest?
     /// Счётчики запросов из меню: видимая таблица ловит изменение и ставит фокус в поиск или выгружает себя.
     var searchFocusRequest = 0
     var exportTableRequest = 0
 
     /// Вкладки, где есть поле поиска и выгрузка таблицы.
-    var crawlTabHasSearch: Bool { session != nil && [.pages, .meta, .headings, .links, .compare].contains(crawlTab) }
+    var crawlTabHasSearch: Bool { session != nil && [.pages, .meta, .headings, .links].contains(crawlTab) }
     var crawlTabHasTable: Bool { session != nil && ![.overview, .graph].contains(crawlTab) }
 
     func showIssue(_ id: IssueID) {
         issueToShow = id
         crawlTab = .issues
-    }
-
-    func compare(_ request: CompareRequest) {
-        crawlTab = .compare
-        compareRequest = request
     }
 
     func showPages(_ filter: PageFilter) {

@@ -9,7 +9,7 @@ let usage = """
   seopars-cli crawl <адрес> [ключи]                 обойти сайт
   seopars-cli resume <файл.seocrawl> [--csv папка] [--delay MS] [--threads N] [--header "Имя: значение"]
                      [--user ЛОГИН]                 продолжить прерванный обход, можно с другой скоростью
-  seopars-cli report <файл.seocrawl> [--csv папка] [--weights список.txt] [--brief ТЗ.md] [--sitemap папка]
+  seopars-cli report <файл.seocrawl> [--csv папка] [--weights список.txt] [--brief ТЗ.docx] [--sitemap папка]
                                                     итог обхода, выгрузка CSV; с --weights – отчёт
                                                     по весам для адресов из файла (weights.csv),
                                                     с --brief – ТЗ по найденным проблемам,
@@ -64,8 +64,8 @@ let usage = """
   --csv DIR          выгрузить CSV в папку
   --weights FILE     адреса по одному в строке («#» – комментарий): вес, место, входящие, доноры
                      и анкоры каждого – в weights.csv папки --csv или текущей папки
-  --brief FILE.md    ТЗ по ошибкам и предупреждениям, Markdown. Если у проблемы больше 50 страниц, полный список –
-                     в issue-….csv рядом, поэтому удобнее новая папка: --brief тз/тз.md. Готовые файлы не перезаписываются
+  --brief FILE.docx  ТЗ по ошибкам и предупреждениям: .docx – Word, .md – Markdown. Если у проблемы больше 50 страниц, полный
+                     список – в issue-….csv рядом, поэтому удобнее папка: --brief тз/тз.docx. Готовые файлы не перезаписываются
   --brief-for all|developer|content     кому: всем, программисту или контент-менеджеру (all)
   --brief-notices    добавить в ТЗ замечания
   --sitemap DIR      создать sitemap.xml в папке: индексируемые HTML-страницы с кодом 200 хоста, с которого начат обход. Больше
@@ -242,7 +242,10 @@ func report(_ file: URL, csvDir: String?, weightsList: String? = nil, brief: (pa
             afterCrawl: Bool = false) throws {
     // Список адресов читается до анализа: ошибка в пути – сразу, а не после расчёта. С ТЗ – то же.
     let list = weightsList.map(readAddressList)
-    if let path = brief?.path, FileManager.default.fileExists(atPath: path) { fail("Файл уже существует: \(path)") }
+    if let path = brief?.path {
+        if !path.lowercased().hasSuffix(".docx") && !path.lowercased().hasSuffix(".md") { fail("Имя файла ТЗ должно кончаться на .docx или .md: \(path)") }
+        if FileManager.default.fileExists(atPath: path) { fail("Файл уже существует: \(path)") }
+    }
     let reader = try CrawlReader(CrawlResults.saved(in: file) ?? StoreAnalyzer.analyze(file, preliminary: !afterCrawl))
     let (summary, overview, config) = (reader.summary, try reader.overview(), reader.config)
     print("\nФайл: \(file.path)")
