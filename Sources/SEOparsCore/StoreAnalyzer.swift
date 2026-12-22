@@ -48,7 +48,7 @@ enum Parallel {
 /// Правила страницы общие – `PageRules`, результаты – `CrawlResults`, устройство – SCALE-PLAN-2026-12-09.md, «Анализ по файлу».
 public enum StoreAnalyzer {
     /// Поднять, если меняется смысл проверок, `PageFlags` или колонок результатов: сохранённые в файлах обхода результаты устареют.
-    static let rulesVersion = 1
+    static let rulesVersion = 2
     /// Новая или переименованная проверка меняет отметку сама.
     static let rules = "\(rulesVersion).\(SchemaV2.key(IssueID.allCases.map(\.rawValue).joined(separator: ",")) ?? 0)"
 
@@ -817,7 +817,7 @@ private final class AnalysisRun: @unchecked Sendable {
         let columns = ["id", "state", "status", "response_ms", "sniffed_html", "word_count", "meta_refresh_valid", "head_breaker", "head_count", "body_count",
                        "title_length", "title_count", "description_length", "description_count", "h1_count", "h1_max_length", "h1_equals_title", "h2", "h2_max_length",
                        "headings", "canonicals", "hreflang", "hreflang_invalid", "images_without_alt", "images_empty_alt", "alt_lengths",
-                       "script_only_links", "anchor_targets", "script_count", "total_words", "insecure_resources"].filter { !missing.contains($0) }
+                       "script_only_links", "anchor_targets", "script_count", "total_words", "insecure_resources", "truncated", "schema_faults", "jsonld_errors"].filter { !missing.contains($0) }
         let last = Int(pages.last?.id ?? -1)
         let size = idChunk(last)
         let index = Dictionary(uniqueKeysWithValues: IssueID.allCases.enumerated().map { ($1, $0) })
@@ -980,6 +980,10 @@ extension PageFacts {
         c.clientRendered = IssueID.looksClientRendered(scriptOnlyLinks: r.int("script_only_links"), anchorTargets: r.int("anchor_targets"),
                                                        scriptCount: r.int("script_count"), words: r.int("total_words") ?? words)
         c.insecureResources = int("insecure_resources")
+        if int("truncated") == 0 {
+            c.jsonLDInvalid = try list("jsonld_errors", JSONLDError.self).contains { !$0.reason.isLimit }
+            c.schemaFieldMissing = r.string("schema_faults") != nil
+        }
         content = c
     }
 }

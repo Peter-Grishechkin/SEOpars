@@ -81,6 +81,9 @@ enum V1File {
         h.longestAlts = [ImageAltSample(src: "/3.png", length: 120)]
         h.insecureResources = 2
         h.insecureResourceSamples = ["http://e.ru/a.js", "http://cdn.test/b.png"]
+        h.schemaTypes = SchemaTypes(jsonLD: ["Product", "Offer"], microdata: ["BreadcrumbList"])
+        h.schemaFaults = [SchemaFault(type: "Offer", field: "price", source: [.google, .yandex], microdata: true, count: 2)]
+        h.jsonLDErrors = [JSONLDError(block: 2, line: 14, column: 5, inPage: true, reason: .comma)]
         h.totalWords = 400
         h.contentAreaIsEmpty = true
         h.textSketch = Data([0, 1, 255])

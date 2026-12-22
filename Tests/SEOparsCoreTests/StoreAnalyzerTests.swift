@@ -127,6 +127,11 @@ import Testing
                 (h.imagesWithoutAlt, h.imagesEmptyAlt) = (pick([0, 0, 2]), pick([0, 0, 1]))
                 h.altLengths = pick([[], [100], [101, 3]])
                 if chance(30) { h.insecureResources = pick([0, 2]) }
+                if chance(50) {
+                    h.schemaTypes = pick([SchemaTypes(), SchemaTypes(jsonLD: ["Product", "Offer"]), SchemaTypes(jsonLD: ["Product"], microdata: ["BreadcrumbList"]), SchemaTypes(microdata: ["Store"])])
+                    if chance(20) { h.schemaFaults = [SchemaFault(type: "Offer", field: "price", source: pick([.google, .yandex, [.google, .yandex]]), microdata: chance(50), count: number(1...3))] }
+                    if chance(20) { h.jsonLDErrors = [JSONLDError(block: 1, line: number(1...90), column: 7, inPage: chance(80), reason: pick([.comma, .end, .tooLarge]))] }
+                }
                 if chance(70) { h.anchorIds = PageAnchors.pack(Set(["est", "чай"].filter { _ in chance(70) }.map(PageAnchors.hash))) }
                 if chance(20) { h.fragmentLinks = (0..<number(1...3)).map { _ in FragmentLink(target: Int32(number(0...Int(own) - 1)), fragment: pick(["est", "net", "%D1%87%D0%B0%D0%B9"])) } }
                 if chance(5) { p.truncated = true }
@@ -177,7 +182,7 @@ import Testing
         }
         #expect(Set(IssueID.allCases).subtracting(seen) == [])
         // Правила изменились, а отметка прежняя – приложение показывало бы старые результаты из файлов обхода.
-        #expect(StoreAnalyzer.rulesVersion == 1 && SchemaV2.key(answers) == -9078632373030622115,
+        #expect(StoreAnalyzer.rulesVersion == 2 && SchemaV2.key(answers) == -854247620765650920,
                 "Ответы проверок изменились: поднимите StoreAnalyzer.rulesVersion и впишите сюда \(SchemaV2.key(answers) ?? 0)")
         // Проблемы страницы хранятся в 128 битах.
         #expect(IssueID.allCases.count <= 128)
@@ -375,7 +380,7 @@ import Testing
                 let before = try Data(contentsOf: file)
                 let r = try StoreAnalyzer.analyze(file, preliminary: true)
                 #expect(try Self.differences(r) == [])
-                for i in [IssueID.nearDuplicateContent, .mixedContent, .brokenAnchors] { #expect(r.summary.count(i) == 0) }
+                for i in [IssueID.nearDuplicateContent, .mixedContent, .brokenAnchors, .jsonLDInvalid, .schemaFieldMissing] { #expect(r.summary.count(i) == 0) }
                 #expect(try Data(contentsOf: file) == before)
                 // Запись результатов добавит колонки и заменит таблицы.
                 #expect(try Self.differences(StoreAnalyzer.analyze(file)) == [])

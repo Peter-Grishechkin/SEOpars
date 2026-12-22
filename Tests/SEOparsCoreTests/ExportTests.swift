@@ -81,6 +81,7 @@ import Testing
 
     /// Выгрузка показанной таблицы (⌘E): с её фильтром, поиском и порядком.
     @Test func shownTablesMatchOldCode() throws {
+        var withTypes = 0
         try StoreAnalyzerTests.inTemporaryDirectory { dir in
             try CrawlReaderTests.each(340..<365) { p, seed in
                 let export = CrawlExport(p.reader), rows = PageRow.build(p.data, p.analysis), t = p.data.config.thresholds
@@ -88,6 +89,15 @@ import Testing
                 let ids = try p.reader.order(filter: .indexable, search: "ч", sort: sort)
                 try Self.same("страницы, seed \(seed)", in: dir, { try export.writePages(CSVColumns.meta, ids: ids, to: $0) },
                               { try CSVWriter.write(CrawlReaderTests.displayed(rows, .indexable, "ч", sort, t), columns: CSVColumns.meta, to: $0) })
+
+                // Фильтр «Есть микроразметка» с выбранным типом.
+                for (type, _) in try p.reader.schemaTypes().prefix(2) {
+                    withTypes += 1
+                    try Self.same("\(type), seed \(seed)", in: dir, { try export.writePages(export.pageColumns, ids: p.reader.order(filter: .withSchema, schemaType: type, sort: sort), to: $0) }, {
+                        let shown = CrawlReaderTests.displayed(rows, .withSchema, "", sort, t).filter { p.data.page($0.id)?.html?.schemaTypes?.contains(type) == true }
+                        try CSVWriter.write(shown, columns: CSVColumns.pages(scale: .average, graphPages: p.analysis.pageRank?.graph.nodeCount ?? 0), to: $0)
+                    })
+                }
 
                 for query in [LinkQuery(filter: .internalLinks), LinkQuery(search: "чай"), LinkQuery(.incoming(0)), LinkQuery(.outgoing(0), filter: .external), LinkQuery(filter: .content, search: "e.com", sort: [.init(.anchor, descending: true), .init(.target)])] {
                     try Self.same("\(query), seed \(seed)", in: dir, { try export.writeLinks(query, to: $0) },
@@ -111,6 +121,7 @@ import Testing
                 }
             }
         }
+        #expect(withTypes > 10)
     }
 
     @Test func weightsMatchOldCode() throws {

@@ -12,6 +12,7 @@ enum SchemaV2 {
         ("total_words", "INTEGER"), ("content_area_empty", "INTEGER"),  // P-5
         ("text_sketch", "BLOB"),  // P-747-7, формат – TextSketch
         ("anchor_ids", "BLOB"), ("fragment_links", "TEXT"),  // P-747-9, формат – PageAnchors и JSON [{"t": id цели, "f": якорь}]
+        ("schema_types", "TEXT"), ("schema_faults", "TEXT"), ("jsonld_errors", "TEXT"),  // P-1065: SchemaTypes.packed (пусто – разметки нет), JSON SchemaFault и JSONLDError
     ]
 
     /// Дописывает в `pages` колонки из `addedColumns`, которых в файле нет. Вызывать внутри транзакции.
@@ -123,6 +124,7 @@ enum SchemaV2 {
             "insecure_resources": h?.insecureResources, "insecure_resource_samples": try json(h?.insecureResourceSamples),
             "total_words": h?.totalWords, "content_area_empty": h?.contentAreaIsEmpty, "text_sketch": h?.textSketch,
             "anchor_ids": h?.anchorIds, "fragment_links": try json(h?.fragmentLinks),
+            "schema_types": h?.schemaTypes?.packed, "schema_faults": try json(h?.schemaFaults), "jsonld_errors": try json(h?.jsonLDErrors),
 
             "url_key": key(CrawlAnalyzer.variantKey(p.url)),
             "title_length": h?.title?.count, "title_key": textKey(h?.title),
@@ -218,6 +220,9 @@ enum SchemaV2 {
         h.textSketch = r.data("text_sketch")
         h.anchorIds = r.data("anchor_ids")
         h.fragmentLinks = try list("fragment_links")
+        h.schemaTypes = r.string("schema_types").map(SchemaTypes.init(packed:))
+        h.schemaFaults = try list("schema_faults")
+        h.jsonLDErrors = try list("jsonld_errors")
         p.html = h
         return p
     }

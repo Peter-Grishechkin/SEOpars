@@ -399,7 +399,7 @@ public final class CrawlStore: @unchecked Sendable {
         try meta("state").flatMap { CrawlState(rawValue: String(decoding: $0, as: UTF8.self)) } ?? .idle
     }
 
-    private func createdAt() throws -> Date {
+    func createdAt() throws -> Date {
         try meta("createdAt").flatMap { Double(String(decoding: $0, as: UTF8.self)) }.map { Date(timeIntervalSince1970: $0) } ?? Date()
     }
 

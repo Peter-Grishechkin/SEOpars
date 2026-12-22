@@ -235,6 +235,9 @@ struct SummaryPane: View {
         if let tw = h.twitterCard { add("Twitter Card", tw) }
         if let refresh = h.metaRefresh, let summary = h.metaRefreshSummary { add("Meta refresh", "\(summary)\nв коде: \(refresh)") }
         if let markup = h.headMarkupSummary { add("Разметка head", markup) }
+        if let types = h.schemaTypesSummary { add("Микроразметка", types) }
+        if let errors = h.jsonLDErrorsSummary { add("Ошибки JSON-LD", errors) }
+        if let faults = h.schemaFaultsSummary { add("Нет полей", faults) }
         add("Слов", h.wordsSummary)
         if let near = m.nearDuplicate { add("Почти дубль", "\(near.percent) % текста – \(URLNormalizer.display(details.nearDuplicateURL ?? ""))") }
         add("Хеш текста", h.contentHash)

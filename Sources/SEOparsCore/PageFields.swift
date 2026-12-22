@@ -101,6 +101,10 @@ struct PageFields {
         guard let found = r.string("heading_issues")?.split(separator: ",") else { return "" }
         return Self.headingIssueNames.filter { found.contains(Substring($0.id.rawValue)) }.map(\.name).joined(separator: ", ")
     }
+    /// `nil` – не страница с контентом или обход старше разметки (P-1065).
+    var schemaTypes: SchemaTypes? { hasHTML ? r.string("schema_types").map(SchemaTypes.init(packed:)) : nil }
+    private var hasUnreadSchema: Bool { r.string("jsonld_errors") != nil }
+    var schemaText: String { schemaTypes?.text(unread: hasUnreadSchema) ?? "" }
     func metaRobots() throws -> String { try (list("meta_robots") as [String]).joined(separator: "; ") }
 
     func pageRow() throws -> PageRow {
@@ -116,7 +120,8 @@ struct PageFields {
             headingIssues: headingIssues, canonical: URLNormalizer.display(text("canonical_url")), canonicalState: canonicalState,
             metaRobots: try metaRobots(), inSitemap: inSitemap ? "да" : "", redirectTarget: r.string("redirect_url").map(URLNormalizer.display) ?? "",
             imagesWithoutAlt: int("images_without_alt"), imagesEmptyAlt: int("images_empty_alt"),
-            imagesLongAlt: try (list("alt_lengths") as [Int]).count { $0 > context.thresholds.altMax }, issuesCount: int("issues_count"), charset: text("charset"))
+            imagesLongAlt: try (list("alt_lengths") as [Int]).count { $0 > context.thresholds.altMax }, issuesCount: int("issues_count"), charset: text("charset"),
+            schemaTypes: schemaText)
     }
 
     /// Всё, что нужно `pageRow()`.
@@ -157,6 +162,7 @@ struct PageFields {
         case .h5Count: .number(int("h5_count"))
         case .h6Count: .number(int("h6_count"))
         case .headingIssues: .text(headingIssues)
+        case .schemaTypes: .text(schemaText)
         }
     }
 
@@ -192,6 +198,8 @@ struct PageFields {
         case .noH1: return isContent && int("h1_count") == 0
         case .multipleH1: return int("h1_count") > 1
         case .headingIssues: return r.string("heading_issues") != nil
+        case .withSchema: return schemaTypes?.isEmpty == false
+        case .noSchema: return schemaTypes?.isEmpty == true && !hasUnreadSchema
         }
     }
 }
@@ -202,6 +210,7 @@ public enum PageColumn: String, CaseIterable, Sendable {
     case inSitemap, contentType, robotsRule
     case title, titleLength, description, descriptionLength, canonicalState, canonical, metaRobots
     case h1, h1Count, h2Count, h3Count, h4Count, h5Count, h6Count, headingIssues
+    case schemaTypes
 
     /// Что прочитать из файла.
     var sources: Set<String> {
@@ -237,6 +246,7 @@ public enum PageColumn: String, CaseIterable, Sendable {
         case .h5Count: ["h5_count"]
         case .h6Count: ["h6_count"]
         case .headingIssues: ["heading_issues"]
+        case .schemaTypes: ["schema_types", "jsonld_errors", "status", "word_count"]
         }
     }
 }
@@ -247,6 +257,7 @@ public enum PageFilter: String, CaseIterable, Identifiable, Sendable {
     case content, clientError, serverError, noResponse, blocked, notChecked, inSitemap
     case noTitle, titleLength, noDescription, descriptionLength, noCanonical, canonicalOther
     case noH1, multipleH1, headingIssues
+    case withSchema, noSchema
 
     public var id: String { rawValue }
 
@@ -277,6 +288,8 @@ public enum PageFilter: String, CaseIterable, Identifiable, Sendable {
         case .noH1: "Нет H1"
         case .multipleH1: "Несколько H1"
         case .headingIssues: "Проблемы заголовков"
+        case .withSchema: "Есть микроразметка"
+        case .noSchema: "Нет микроразметки"
         }
     }
 
@@ -296,6 +309,7 @@ public enum PageFilter: String, CaseIterable, Identifiable, Sendable {
         case .noCanonical, .canonicalOther: ["status", "content_type", "word_count", "canonical_target"]
         case .noH1, .multipleH1: ["status", "content_type", "h1_count"]
         case .headingIssues: ["heading_issues"]
+        case .withSchema, .noSchema: PageColumn.schemaTypes.sources
         }
     }
 }

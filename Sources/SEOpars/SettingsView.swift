@@ -459,10 +459,13 @@ struct ThresholdsSheet: View {
 
 struct ExportMenu: View {
     let session: CrawlSession
+    @Binding var showBrief: Bool
     @AppStorage("csvDelimiter") private var delimiter = CSVDelimiter.semicolon.rawValue
 
     var body: some View {
         Menu {
+            Button("Подготовить ТЗ…") { showBrief = true }
+                .help("Задание программисту и контент-менеджеру по найденным проблемам")
             Button("Всё в папку (CSV)…") { Export.exportAll(session) }
             Divider()
             table("Страницы", .pages)
@@ -487,7 +490,7 @@ struct ExportMenu: View {
         .fixedSize()
         // Без результатов анализа в файлах не было бы ни входящих, ни проблем.
         .disabled(session.summary == nil)
-        .help("Экспорт обхода: таблицы и отчёты в CSV. Только текущая таблица – «Экспорт таблицы» во вкладке (⌘E)")
+        .help("Экспорт обхода: ТЗ по проблемам, таблицы и отчёты в CSV. Только текущая таблица – «Экспорт таблицы» во вкладке (⌘E)")
     }
 
     private func table(_ title: String, _ table: CrawlExport.Table) -> some View {
@@ -526,21 +529,25 @@ enum Export {
     static func datedName(_ name: String) -> String {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd"
-        let base = (name as NSString).deletingPathExtension
-        let ext = (name as NSString).pathExtension
-        return "\(base)-\(f.string(from: Date())).\(ext)"
+        // У папки расширения нет: «.ru» в имени – часть адреса.
+        guard name.hasSuffix(".csv") else { return "\(name)-\(f.string(from: Date()))" }
+        return "\(name.dropLast(4))-\(f.string(from: Date())).csv"
     }
 
-    static func exportAll(_ session: CrawlSession) {
-        guard session.summary != nil else { return }
+    static func host(_ session: CrawlSession) -> String { CrawlScope.host(of: session.reader?.startURL ?? "").map { Punycode.decodeHost($0) } ?? "crawl" }
+
+    static func chooseFolder(_ prompt: String) -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
-        panel.prompt = "Выгрузить сюда"
-        guard panel.runModal() == .OK, let dir = panel.url else { return }
-        let host = CrawlScope.host(of: session.reader?.startURL ?? "").map { Punycode.decodeHost($0) } ?? "crawl"
-        let folder = dir.appendingPathComponent(datedName("\(host).csv").replacingOccurrences(of: ".csv", with: ""), isDirectory: true)
+        panel.prompt = prompt
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    static func exportAll(_ session: CrawlSession) {
+        guard session.summary != nil, let dir = chooseFolder("Выгрузить сюда") else { return }
+        let folder = dir.appendingPathComponent(datedName(host(session)), isDirectory: true)
         start(session, to: folder) {
             try FileManager.default.createDirectory(at: $1, withIntermediateDirectories: true)
             try $0.writeAll(to: $1)

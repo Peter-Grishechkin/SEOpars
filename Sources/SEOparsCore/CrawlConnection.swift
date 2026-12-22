@@ -79,6 +79,13 @@ final class CrawlConnection {
         }
     }
 
+    /// Ответ адреса; nil – не загружался.
+    private func response(_ id: Int32) throws -> TargetResponse? {
+        try first("SELECT state, status FROM pages WHERE id = ?", [id]) { r in
+            TargetResponse(state: r.string("state").flatMap(PageState.init(rawValue:)) ?? .failed, status: r.int("status") ?? 0)
+        }
+    }
+
     func redirectChain(_ id: Int32) throws -> [RedirectStep] { try CrawlAnalyzer.redirectChain(from: id, page: step, url: url) }
 
     /// Страницы, с которых есть куда идти, – возможные строки `ChainRow`.
@@ -164,6 +171,7 @@ final class CrawlConnection {
     private func facts(_ id: Int32) throws -> (PageRecord, PageMetrics)? {
         let sources: Set<String> = ["url", "state", "status", "truncated", "word_count", "total_words", "content_area_empty", "insecure_resources",
                                     "insecure_resource_samples", "fragment_links", "anchor_ids", "script_only_links", "anchor_targets", "script_count",
+                                    "schema_faults", "jsonld_errors",
                                     "indexability", "out_internal", "out_external", "near_page", "near_percent"]
         return try first(PageFields.sql(sources, missing: context.missing) + "WHERE metrics.id = ?", [id]) { r in
             func list<T: Decodable>(_ name: String) throws -> [T] { try r.string(name).map { try decoder.decode([T].self, from: Data($0.utf8)) } ?? [] }
@@ -182,6 +190,8 @@ final class CrawlConnection {
                 h.scriptOnlyLinks = r.int("script_only_links")
                 h.anchorTargets = r.int("anchor_targets")
                 h.scriptCount = r.int("script_count")
+                h.schemaFaults = try list("schema_faults")
+                h.jsonLDErrors = try list("jsonld_errors")
                 p.html = h
             }
             var m = PageMetrics()
@@ -195,25 +205,53 @@ final class CrawlConnection {
         }
     }
 
+    private static func quoted(_ heading: String) -> String { heading.isEmpty ? "(пустой)" : "«\(heading)»" }
+
     /// Значение в таблице проверки и в её CSV: подробности, а где их нет – то, на что проверка смотрела.
     func value(_ i: IssueID, _ r: PageRow, _ details: IssueDetails) throws -> String {
         if let text = try details.details(i, page: r.id) { return text }
         func html() throws -> HTMLInfo? { try record(r.id)?.html }
-        func metric(_ name: String) throws -> Int { try count("SELECT \(name) FROM metrics WHERE id = ?", [r.id]) }
+        /// Внутренние ссылки `<a>` страницы – как в счётчиках `StoreAnalyzer`.
+        func own(_ matches: (LinkRecord) throws -> Bool) throws -> String {
+            try details.targets(r.id) { l in try !l.external && (l.kind == .anchor || l.kind == .image) && matches(l) }
+        }
+        func listed(_ all: [String]) -> String { IssueDetails.list(all.count, Array(all.prefix(IssueDetails.maxShown)), of: all.count) }
+        /// «5: a.jpg | b.jpg | ещё 2», повторы – один раз. Картинка прямо в коде (data:) – килобайты, хватит начала.
+        func images(_ total: Int, _ samples: [String]) -> String {
+            let names = samples.map { $0.isEmpty ? "(нет src)" : $0.hasPrefix("data:") ? $0.prefix(40) + "…" : $0 }
+            var shown: [String] = []
+            for name in names where shown.count < IssueDetails.maxShown && !shown.contains(name) { shown.append(name) }
+            return IssueDetails.list(total, shown, of: shown.count + total - names.count(where: shown.contains))
+        }
         switch i.group {
         case .title: return r.title.isEmpty ? "—" : "\(r.title) (\(r.titleLength))"
         case .description: return r.description.isEmpty ? "—" : "\(r.description) (\(r.descriptionLength))"
         case .h1, .headings:
+            // Остальным хватает строки таблицы, заголовки страницы им читать незачем.
+            let needsAll: Set<IssueID> = [.h1Multiple, .h1Empty, .h1TooLong, .h2TooLong, .headingSkippedLevel, .headingEmpty, .headingBeforeH1]
+            let all = needsAll.contains(i) ? try html()?.headings ?? [] : []
+            func long(_ level: Int, _ max: Int) -> String { listed(all.filter { $0.level == level && $0.text.count > max }.map { "\($0.text) (\($0.text.count))" }) }
             switch i {
-            case .h1TooLong: return "\(r.h1) (\(r.h1.count))"
-            case .h2TooLong, .h2Duplicate: return "\(r.h2) (\(r.h2.count))"
-            case .h2Missing: return r.h2Count == 0 ? "H2: 0" : "только в исключённых блоках: \(r.h2Count)"
-            default: return r.headingIssues.isEmpty ? r.h1 : "\(r.h1) · \(r.headingIssues)"
+            case .h1Multiple, .h1Empty: return listed(all.filter { $0.level == 1 }.map { Self.quoted($0.text) })
+            case .h1TooLong: return long(1, context.thresholds.h1Max)
+            case .h2TooLong: return long(2, context.thresholds.h2Max)
+            case .h2Duplicate: return "\(r.h2) (\(r.h2.count))"
+            case .h2Missing: return r.h2Count == 0 ? "H2: 0" : "только вне текста страницы: \(r.h2Count)"
+            case .headingSkippedLevel: return listed(zip(all, all.dropFirst()).filter { $1.level > $0.level + 1 }.map { "H\($0.level) → H\($1.level) \(Self.quoted($1.text))" })
+            case .headingEmpty:
+                // Самого заголовка на странице не видно: место – по прошлому.
+                return listed(all.indices.filter { all[$0].level > 1 && all[$0].text.isEmpty }.map { n in
+                    "H\(all[n].level)" + (all[..<n].last { !$0.text.isEmpty }.map { " после «\($0.text)»" } ?? "")
+                })
+            case .headingBeforeH1: return listed(all.prefix { $0.level > 1 }.map { "H\($0.level) \(Self.quoted($0.text))" })
+            default: return r.h1
             }
         case .responses:
             switch i {
             case .metaRefresh: return try html()?.metaRefreshSummary ?? ""
             case .nonHTMLContentType: return try record(r.id)?.headers["content-type"] ?? "заголовка нет"
+            // Весь путь: по первому шагу не видно, на какой адрес ставить редирект.
+            case .redirectChain, .redirectLoop: return try chainRow(r.id)?.path ?? ""
             default: return r.redirectTarget.isEmpty ? "\(r.statusText), \(r.responseMs) мс" : "→ \(r.redirectTarget)"
             }
         case .markup: return try html()?.headMarkupSummary ?? ""
@@ -223,27 +261,45 @@ final class CrawlConnection {
             case .canonicalMultipleSame, .canonicalMultipleDifferent:
                 return try outlinks(r.id).filter { $0.kind == .canonical }.map { URLNormalizer.display(try url($0.target)) }.joined(separator: " | ")
             case .canonicalRelative: return (try html()?.canonicals ?? []).joined(separator: " | ")
-            default: return r.canonical.isEmpty ? r.indexability : "\(r.indexability) → \(r.canonical)"
+            // У адреса поддомена правила нет: в обходе только robots.txt стартового хоста.
+            case .blockedByRobots: return r.robotsRule.isEmpty ? r.indexability : r.robotsRule
+            default: return r.canonicalState == "на другой" ? "\(r.indexability) → \(r.canonical)" : r.indexability
             }
-        case .hreflang: return (try html()?.hreflang ?? []).map(\.lang).joined(separator: ", ")
+        case .hreflang:
+            switch i {
+            // Язык – анкор такой ссылки. Правила – как у `StoreAnalyzer`.
+            case .hreflangTargetNon200: return try details.targets(r.id, withAnchors: true) { try $0.kind == .hreflang && response($0.target)?.isWrongForHreflang ?? false }
+            case .hreflangNoReturn:
+                return try details.targets(r.id, withAnchors: true) { l in
+                    guard l.kind == .hreflang, l.target != r.id, try step(l.target)?.isContentPage ?? false else { return false }
+                    return try !outlinks(l.target).contains { $0.kind == .hreflang && $0.target == r.id }
+                }
+            default: return (try html()?.hreflang ?? []).map(\.lang).joined(separator: ", ")
+            }
         case .links:
             switch i {
-            case .brokenInternalLinks: return "битых: \(try metric("broken_outlinks"))"
-            case .linksToRedirects: return "на редирект: \(try metric("redirect_outlinks"))"
-            case .internalNofollow: return "nofollow: \(try metric("nofollow_outlinks"))"
+            // Сами ссылки, а не только их число: исправлять будут по этому списку.
+            case .brokenInternalLinks: return try own { try response($0.target)?.isBroken ?? false }
+            case .linksToRedirects: return try own { try response($0.target).map { $0.isRedirect && !$0.isBroken } ?? false }
+            case .internalNofollow: return try own { $0.rel.contains(.nofollow) }
             // У тупика все внутренние исходящие – ссылки на себя.
+            case .deepPages: return "кликов: \(r.depthText)"
             case .noInternalOutlinks: return "на себя: \(r.outInternal), внешних: \(r.outExternal)"
             default: return "входящих: \(r.inlinks), уникальных: \(r.uniqueInlinks)"
             }
         case .urls: return r.indexability
         case .content:
             switch i {
-            case .imagesWithoutAlt: return "без alt: \(r.imagesWithoutAlt)"
-            case .imagesEmptyAlt: return "пустой alt: \(r.imagesEmptyAlt)"
-            case .imagesLongAlt: return "длинный alt: \(r.imagesLongAlt)"
+            case .imagesWithoutAlt: return images(r.imagesWithoutAlt, try html()?.imagesWithoutAltSamples ?? [])
+            case .imagesEmptyAlt: return images(r.imagesEmptyAlt, try html()?.imagesEmptyAltSamples ?? [])
+            case .imagesLongAlt:
+                let max = context.thresholds.altMax
+                return images(r.imagesLongAlt, (try html()?.longestAlts ?? []).filter { $0.length > max }.map { "\($0.src) (\($0.length))" })
             case .jsRenderedContent: return try html()?.jsRenderingSummary ?? ""
             default: return r.title
             }
+        // Подробности есть у обеих проверок.
+        case .schema: return r.schemaTypes
         }
     }
 }
@@ -261,12 +317,18 @@ extension IssueID {
         case .lowWordCount: return "Слова"
         case .urlTooLong: return "Длина"
         case .urlRepeatedSegment: return "Повтор"
+        case .deepPages: return "Глубина"
+        case .imagesWithoutAlt, .imagesEmptyAlt, .imagesLongAlt: return "Картинки"
+        case .redirectChain, .redirectLoop: return "Цепочка"
+        case .blockedByRobots: return "Правило robots.txt"
+        case .canonicalMultipleSame, .canonicalMultipleDifferent, .canonicalRelative: return "Canonical"
         default: break
         }
         return switch group {
         case .title: "Title"
         case .description: "Description"
-        case .h1, .headings: [.h2Missing, .h2TooLong, .h2Duplicate].contains(self) ? "H2" : "H1"
+        case .h1: "H1"
+        case .headings: [.h2Missing, .h2TooLong, .h2Duplicate].contains(self) ? "H2" : "Заголовки"
         case .responses: "Ответ"
         case .indexing: "Индексируемость"
         case .markup: "Разметка"
@@ -274,6 +336,7 @@ extension IssueID {
         case .links: "Ссылки"
         case .urls: "Индексируемость"
         case .content: "Title"
+        case .schema: "Микроразметка"
         }
     }
 }

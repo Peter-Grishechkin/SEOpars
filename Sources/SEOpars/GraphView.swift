@@ -1408,7 +1408,7 @@ enum GraphRender {
                 print("  группа \(c.name): \(c.pages) стр., внутри групп \(inner.count), уровней \((inner.map(\.level).max() ?? 0) + 1)")
             }
             printInsight(insight)
-            frameTiming(s, origin: origin, selected: selected)
+            frameTiming(s, base: base, origin: origin, selected: selected)
             return 0
         } catch {
             FileHandle.standardError.write(Data("Ошибка: \(error)\n".utf8))
@@ -1430,7 +1430,9 @@ enum GraphRender {
     /// Время кадра холста 1200×800 в Retina: 20 кадров со сдвигом и масштабом, как при перетаскивании и жесте.
     /// ImageRenderer с чтением пикселей – с запасом: в окне кадр не копируется в память. Бюджет: 33 мс – 30 кадров,
     /// 16,7 мс – 60. Отдельно – картинка связей (раз на вид графа и масштаб).
-    static func frameTiming(_ s: GraphSnapshot, origin: String, selected: Int32?) {
+    /// `base` – граф до сворачивания: вид собирается только из него, как в окне.
+    static func frameTiming(_ s: GraphSnapshot, base: GraphSnapshot, origin: String, selected: Int32?) {
+        guard !s.nodes.isEmpty else { return print("  на графе нет страниц") }
         let clock = ContinuousClock()
         func ms(_ d: Duration) -> Double { Double(d.components.seconds) * 1000 + Double(d.components.attoseconds) / 1e15 }
         func rasterTime(_ scale: CGFloat, skipping: Int32? = nil) -> (EdgeRaster?, Double) {
@@ -1475,7 +1477,7 @@ enum GraphRender {
         }
         measure("то же без выбранной страницы", raster: s.isDense ? nil : raster, selected: nil)
         let t0 = clock.now
-        for _ in 0..<5 { _ = s.arranged(collapsed: s.sections.last.map { [$0] } ?? [], moved: [s.nodes[0].pageId: SIMD2(0.5, 0.5)]) }
+        for _ in 0..<5 { _ = base.arranged(collapsed: base.sections.last.map { [$0] } ?? [], moved: [base.nodes[0].pageId: SIMD2(0.5, 0.5)]) }
         print(String(format: "  новый вид после сдвига узла или сворачивания раздела: %.1f мс", ms(clock.now - t0) / 5))
         if let i = s.nodes.firstIndex(where: { $0.pageId == selected }) {
             let c = s.linkCounts(of: i)

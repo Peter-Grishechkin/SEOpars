@@ -16,6 +16,7 @@ public final class CrawlReader: @unchecked Sendable {
     private var pageRanks: [PageColumn: [Int32]] = [:]
     private var filters: [PageFilter: [Bool]] = [:]
     private var lastSearch: (text: String, found: [Bool])?
+    private var lastSchemaType: (name: String, found: [Bool])?
     private var urlRanks: [Int32]?
     private var anchorRanks: [Int64: Int32]?
     private var linkTargets: [LinkTarget]?
@@ -96,9 +97,9 @@ public final class CrawlReader: @unchecked Sendable {
 
     private func ids() throws -> [Int32] { try cached(\.allIds) { try pages([]) { $0.id } } }
 
-    /// id страниц под фильтр, поиск и сортировку. `issue` – только страницы с этой проблемой. Без сортировки и при равных значениях –
-    /// по порядку id.
-    public func order(filter: PageFilter = .all, search: String = "", issue: IssueID? = nil, sort: [ColumnSort<PageColumn>] = []) throws -> [Int32] {
+    /// id страниц под фильтр, поиск и сортировку. `issue` – только страницы с этой проблемой, `schemaType` – с этим типом schema.org.
+    /// Без сортировки и при равных значениях – по порядку id.
+    public func order(filter: PageFilter = .all, search: String = "", issue: IssueID? = nil, schemaType: String? = nil, sort: [ColumnSort<PageColumn>] = []) throws -> [Int32] {
         let ids = try ids()
         var masks: [[Bool]] = []
         if filter != .all { masks.append(try mask(filter)) }
@@ -108,6 +109,7 @@ public final class CrawlReader: @unchecked Sendable {
             let with = Set(try separate().results.pages(with: issue))
             masks.append(ids.map(with.contains))
         }
+        if let schemaType { masks.append(try found(schemaType: schemaType)) }
         let order = SortRanks.order(ids.count, by: try sort.map { (try ranks($0.column), $0.descending) })
         return order.compactMap { i in masks.allSatisfy { $0[Int(i)] } ? ids[Int(i)] : nil }
     }
@@ -133,6 +135,26 @@ public final class CrawlReader: @unchecked Sendable {
         }
         lock.withLock { lastSearch = (q, found) }
         return found
+    }
+
+    private func found(schemaType: String) throws -> [Bool] {
+        if let last = lock.withLock({ lastSchemaType }), last.name == schemaType { return last.found }
+        let found = try pages(PageColumn.schemaTypes.sources) { $0.schemaTypes?.contains(schemaType) ?? false }
+        lock.withLock { lastSchemaType = (schemaType, found) }
+        return found
+    }
+
+    /// Типы schema.org в обходе для выбора в фильтре: сначала самые частые. Обход старше разметки – пусто.
+    public func schemaTypes() throws -> [(name: String, pages: Int)] {
+        guard !context.missing.contains("schema_types") else { return [] }
+        var counts: [String: Int] = [:]
+        try separate().each("""
+            SELECT schema_types, COUNT(*) AS n FROM metrics JOIN pages USING(id) WHERE status = 200 AND word_count IS NOT NULL AND schema_types <> '' GROUP BY schema_types
+            """) { r in
+            let types = SchemaTypes(packed: r.string("schema_types") ?? "")
+            for t in Set(types.jsonLD + types.microdata) { counts[t, default: 0] += r.int("n") ?? 0 }
+        }
+        return counts.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }.map { ($0.key, $0.value) }
     }
 
     /// Поиск без учёта регистра и пробелов по краям.

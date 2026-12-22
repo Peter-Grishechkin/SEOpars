@@ -64,7 +64,7 @@ import Testing
         .contentType: .init(\.contentType), .robotsRule: .init(\.robotsRule), .title: .init(\.title), .titleLength: .init(\.titleLength),
         .description: .init(\.description), .descriptionLength: .init(\.descriptionLength), .canonicalState: .init(\.canonicalState), .canonical: .init(\.canonical),
         .metaRobots: .init(\.metaRobots), .h1: .init(\.h1), .h1Count: .init(\.h1Count), .h2Count: .init(\.h2Count), .h3Count: .init(\.h3Count),
-        .h4Count: .init(\.h4Count), .h5Count: .init(\.h5Count), .h6Count: .init(\.h6Count), .headingIssues: .init(\.headingIssues),
+        .h4Count: .init(\.h4Count), .h5Count: .init(\.h5Count), .h6Count: .init(\.h6Count), .headingIssues: .init(\.headingIssues), .schemaTypes: .init(\.schemaTypes),
     ]
     static let linkKeys: [LinkColumn: KeyPathComparator<LinkRow>] = [
         .source: .init(\.source), .target: .init(\.target), .anchor: .init(\.anchor), .targetStatus: .init(\.targetStatus), .kind: .init(\.kind),
@@ -108,6 +108,8 @@ import Testing
         case .noH1: return isContent && r.h1Count == 0
         case .multipleH1: return r.h1Count > 1
         case .headingIssues: return !r.headingIssues.isEmpty
+        case .withSchema: return !["", "нет", "не прочитана"].contains(r.schemaTypes)
+        case .noSchema: return r.schemaTypes == "нет"
         }
     }
 
@@ -201,6 +203,12 @@ import Testing
             for issue in IssueID.allCases {
                 #expect(try p.reader.order(issue: issue, sort: [.init(.url)]) == Self.displayed(rows, .all, "", [.init(.url)], t).map(\.id)
                     .filter { p.analysis.issues[issue]?.contains($0) == true })
+            }
+            // Фильтр по типу schema.org и список типов для него (P-1065).
+            for (type, pages) in try p.reader.schemaTypes() {
+                let with = p.data.pages.filter { $0.isContentPage && $0.html?.schemaTypes?.contains(type) == true }.map(\.id)
+                #expect(with.count == pages && !with.isEmpty)
+                #expect(try p.reader.order(schemaType: type, sort: [.init(.url)]) == Self.displayed(rows, .all, "", [.init(.url)], t).map(\.id).filter(with.contains))
             }
         }
         #expect(Set(PageFilter.allCases).subtracting(filtersHit) == [])
@@ -319,21 +327,45 @@ import Testing
     /// `IssueDetail.detailValue` из OtherViews.swift.
     static func detailValue(_ i: IssueID, _ r: PageRow, _ p: Pair) -> String {
         if let text = IssueDetails(p.data, p.analysis).text(i, page: r.id) { return text }
-        let page = p.data.page(r.id), m = p.analysis.metrics[r.id]
+        let page = p.data.page(r.id), m = p.analysis.metrics[r.id], headings = page?.html?.headings ?? []
+        func quoted(_ s: String) -> String { s.isEmpty ? "(пустой)" : "«\(s)»" }
+        func listed(_ all: [String]) -> String { "\(all.count): " + (all.prefix(10) + (all.count > 10 ? ["ещё \(all.count - 10)"] : [])).joined(separator: " | ") }
+        func links(anchors: Bool = false, _ matches: (LinkRecord) -> Bool) -> String { (try? IssueDetails(p.data, p.analysis).targets(r.id, withAnchors: anchors, matches)) ?? "" }
+        func own(_ matches: (LinkRecord) -> Bool) -> String { links { !$0.external && [.anchor, .image].contains($0.kind) && matches($0) } }
+        func images(_ total: Int, _ samples: [String]) -> String {
+            let names = samples.map { $0.isEmpty ? "(нет src)" : $0 }, distinct = names.indices.filter { names.firstIndex(of: names[$0]) == $0 }.map { names[$0] }
+            let shown = Array(distinct.prefix(10)), rest = total - names.count { shown.contains($0) }
+            return "\(total): " + (shown + (rest > 0 ? ["ещё \(rest)"] : [])).joined(separator: " | ")
+        }
         switch i.group {
         case .title: return r.title.isEmpty ? "—" : "\(r.title) (\(r.titleLength))"
         case .description: return r.description.isEmpty ? "—" : "\(r.description) (\(r.descriptionLength))"
         case .h1, .headings:
+            let t = p.data.config.thresholds
             switch i {
-            case .h1TooLong: return "\(r.h1) (\(r.h1.count))"
-            case .h2TooLong, .h2Duplicate: return "\(r.h2) (\(r.h2.count))"
-            case .h2Missing: return r.h2Count == 0 ? "H2: 0" : "только в исключённых блоках: \(r.h2Count)"
-            default: return r.headingIssues.isEmpty ? r.h1 : "\(r.h1) · \(r.headingIssues)"
+            case .h1Multiple, .h1Empty: return listed(headings.filter { $0.level == 1 }.map { quoted($0.text) })
+            case .h1TooLong: return listed(headings.map { $0.level == 1 ? $0.text : "" }.filter { $0.count > t.h1Max }.map { "\($0) (\($0.count))" })
+            case .h2TooLong: return listed(headings.map { $0.level == 2 ? $0.text : "" }.filter { $0.count > t.h2Max }.map { "\($0) (\($0.count))" })
+            case .h2Duplicate: return "\(r.h2) (\(r.h2.count))"
+            case .h2Missing: return r.h2Count == 0 ? "H2: 0" : "только вне текста страницы: \(r.h2Count)"
+            case .headingSkippedLevel:
+                return listed(headings.indices.dropFirst().filter { headings[$0].level > headings[$0 - 1].level + 1 }
+                    .map { "H\(headings[$0 - 1].level) → H\(headings[$0].level) \(quoted(headings[$0].text))" })
+            case .headingEmpty:
+                var last = "", found: [String] = []
+                for h in headings {
+                    if h.level != 1, h.text.isEmpty { found.append("H\(h.level)" + (last.isEmpty ? "" : " после «\(last)»")) }
+                    if !h.text.isEmpty { last = h.text }
+                }
+                return listed(found)
+            case .headingBeforeH1: return listed(headings[..<(headings.firstIndex { $0.level == 1 } ?? 0)].map { "H\($0.level) \(quoted($0.text))" })
+            default: return r.h1
             }
         case .responses:
             switch i {
             case .metaRefresh: return page?.html?.metaRefreshSummary ?? ""
             case .nonHTMLContentType: return page?.headers["content-type"] ?? "заголовка нет"
+            case .redirectChain, .redirectLoop: return ChainRow.build(p.data, p.analysis).first { $0.id == r.id }?.path ?? ""
             default: return r.redirectTarget.isEmpty ? "\(r.statusText), \(r.responseMs) мс" : "→ \(r.redirectTarget)"
             }
         case .markup: return page?.html?.headMarkupSummary ?? ""
@@ -343,26 +375,40 @@ import Testing
             case .canonicalMultipleSame, .canonicalMultipleDifferent:
                 return (m?.canonicalTargets ?? []).map { URLNormalizer.display(p.data.url($0)) }.joined(separator: " | ")
             case .canonicalRelative: return (page?.html?.canonicals ?? []).joined(separator: " | ")
-            default: return r.canonical.isEmpty ? r.indexability : "\(r.indexability) → \(r.canonical)"
+            case .blockedByRobots: return r.robotsRule.isEmpty ? r.indexability : r.robotsRule
+            default: return r.canonicalState == "на другой" ? "\(r.indexability) → \(r.canonical)" : r.indexability
             }
-        case .hreflang: return (page?.html?.hreflang ?? []).map(\.lang).joined(separator: ", ")
+        case .hreflang:
+            switch i {
+            case .hreflangTargetNon200: return links(anchors: true) { $0.kind == .hreflang && p.data.page($0.target)?.response.isWrongForHreflang == true }
+            case .hreflangNoReturn:
+                return links(anchors: true) { l in
+                    l.kind == .hreflang && l.target != r.id && p.data.page(l.target)?.isContentPage == true
+                        && !p.data.links.contains { $0.kind == .hreflang && $0.source == l.target && $0.target == r.id }
+                }
+            default: return (page?.html?.hreflang ?? []).map(\.lang).joined(separator: ", ")
+            }
         case .links:
             switch i {
-            case .brokenInternalLinks: return "битых: \(m?.brokenOutlinks ?? 0)"
-            case .linksToRedirects: return "на редирект: \(m?.redirectOutlinks ?? 0)"
-            case .internalNofollow: return "nofollow: \(m?.nofollowOutlinks ?? 0)"
+            case .brokenInternalLinks: return own { p.data.page($0.target)?.response.isBroken == true }
+            case .linksToRedirects: return own { p.data.page($0.target).map { $0.isRedirect && !$0.response.isBroken } == true }
+            case .internalNofollow: return own { $0.rel.contains(.nofollow) }
+            case .deepPages: return "кликов: \(r.depthText)"
             case .noInternalOutlinks: return "на себя: \(m?.outInternal ?? 0), внешних: \(m?.outExternal ?? 0)"
             default: return "входящих: \(r.inlinks), уникальных: \(r.uniqueInlinks)"
             }
         case .urls: return r.indexability
         case .content:
             switch i {
-            case .imagesWithoutAlt: return "без alt: \(r.imagesWithoutAlt)"
-            case .imagesEmptyAlt: return "пустой alt: \(r.imagesEmptyAlt)"
-            case .imagesLongAlt: return "длинный alt: \(r.imagesLongAlt)"
+            case .imagesWithoutAlt: return images(r.imagesWithoutAlt, page?.html?.imagesWithoutAltSamples ?? [])
+            case .imagesEmptyAlt: return images(r.imagesEmptyAlt, page?.html?.imagesEmptyAltSamples ?? [])
+            case .imagesLongAlt:
+                let max = p.data.config.thresholds.altMax
+                return images(r.imagesLongAlt, (page?.html?.longestAlts ?? []).filter { $0.length > max }.map { "\($0.src) (\($0.length))" })
             case .jsRenderedContent: return page?.html?.jsRenderingSummary ?? ""
             default: return r.title
             }
+        case .schema: return r.schemaTypes
         }
     }
 
@@ -371,6 +417,11 @@ import Testing
         try Self.each(130..<200) { p, seed in
             for (issue, pages) in p.analysis.issues {
                 seen.insert(issue)
+                // Число в подробностях – то же, что у анализа.
+                let counts: [IssueID: KeyPath<PageMetrics, Int>] = [.brokenInternalLinks: \.brokenOutlinks, .linksToRedirects: \.redirectOutlinks, .internalNofollow: \.nofollowOutlinks]
+                if let count = counts[issue] {
+                    for id in pages { #expect(Self.detailValue(issue, try p.reader.rows([id])[0], p).hasPrefix("\(p.analysis.metrics[id]![keyPath: count]): "), "\(issue), seed \(seed)") }
+                }
                 let rows = try p.reader.rows(pages)
                 #expect(try p.reader.values(of: issue, rows) == rows.map { Self.detailValue(issue, $0, p) }, "\(issue), seed \(seed)")
             }

@@ -8,7 +8,7 @@ enum PageTableKind: String {
     var filters: [PageFilter] {
         switch self {
         case .pages: [.all, .ok, .content, .indexable, .nonIndexable, .redirects, .errors, .clientError, .serverError, .noResponse,
-                      .blocked, .notChecked, .inSitemap, .html, .deep, .orphans]
+                      .blocked, .notChecked, .inSitemap, .html, .deep, .orphans, .withSchema, .noSchema]
         case .meta: [.all, .indexable, .noTitle, .titleLength, .noDescription, .descriptionLength, .noCanonical, .canonicalOther]
         case .headings: [.all, .indexable, .noH1, .multipleH1, .headingIssues]
         }
@@ -61,8 +61,15 @@ struct ReadError: View {
 struct PagesTableView: View {
     struct Query: Hashable, Sendable {
         var filter = PageFilter.all
+        /// Тип schema.org при фильтре «Есть микроразметка»; nil – любой.
+        var schemaType: String?
         var search = ""
         var sort: [ColumnSort<PageColumn>] = []
+
+        /// Одно и для таблицы, и для её выгрузки.
+        func order(_ reader: CrawlReader) throws -> [Int32] {
+            try reader.order(filter: filter, search: search, schemaType: filter == .withSchema ? schemaType : nil, sort: sort)
+        }
     }
 
     @Environment(AppModel.self) private var app
@@ -88,6 +95,7 @@ struct PagesTableView: View {
                     ForEach(kind.filters) { Text($0.title).tag($0) }
                 }
                 .frame(width: 300)
+                if query.filter == .withSchema { SchemaTypePicker(session: session, selection: $query.schemaType) }
                 TextField("Поиск по URL, title, H1", text: $query.search)
                     .textFieldStyle(.roundedBorder)
                     .frame(maxWidth: 360)
@@ -96,6 +104,7 @@ struct PagesTableView: View {
                 Spacer()
                 Text("\(list.ids.count) из \(session.reader?.pageCount ?? 0)").foregroundStyle(.secondary).monospacedDigit()
                 Button { export() } label: { Label("Экспорт таблицы", systemImage: "square.and.arrow.down") }
+                    .fixedSize()
                     .help("Выгрузить эту таблицу в CSV с текущим фильтром и сортировкой (⌘E)")
                     .disabled(session.summary == nil)
             }
@@ -104,18 +113,24 @@ struct PagesTableView: View {
             ReadError(list.error)
             LazyTable(list: list, columns: columns, selection: $selection, sort: $query.sort, saved: "columns.\(kind.rawValue)",
                       open: { Export.openInBrowser($0.rawURL) }) { PageContextMenu(row: $0) }
+                .overlay {
+                    // Иначе «0 страниц» в старом обходе читалось бы как «разметки нет нигде» или «есть везде».
+                    if [.withSchema, .noSchema].contains(query.filter), list.ids.isEmpty, !list.isUpdating {
+                        Text("Таких страниц нет. В обходах до 22.12.2026 микроразметка не записывалась").foregroundStyle(.secondary)
+                    }
+                }
         }
         .onAppear {
             // Вкладку уже открывали: её состояние живёт, пока открыт обход, и начальный фильтр на него не действует.
             if kind == .pages, let f = app.pagesFilterToShow {
-                query.filter = f
+                (query.filter, query.schemaType) = (f, nil)
                 app.pagesFilterToShow = nil
             }
         }
         .task(id: Reload(query: query, revision: session.revision)) {
             guard let reader = session.reader else { return }
             let q = query
-            await list.show(for: q, order: { try reader.order(filter: q.filter, search: q.search, sort: q.sort) }) { try reader.rows($0) }
+            await list.show(for: q, order: { try q.order(reader) }) { try reader.rows($0) }
         }
         .onChange(of: app.searchFocusRequest) { searchFocused = true }
         .onChange(of: app.exportTableRequest) { export() }
@@ -136,7 +151,27 @@ struct PagesTableView: View {
             case .headings: CSVColumns.headings
             }
             // Порядок – заново, а не показанный: таблица могла ещё не успеть за последним фильтром.
-            try export.writePages(columns, ids: q == Query() ? nil : export.reader.order(filter: q.filter, search: q.search, sort: q.sort), to: url)
+            try export.writePages(columns, ids: q == Query() ? nil : q.order(export.reader), to: url)
+        }
+    }
+}
+
+/// Какой тип schema.org показать (P-1065): типы этого обхода, сначала самые частые.
+struct SchemaTypePicker: View {
+    let session: CrawlSession
+    @Binding var selection: String?
+    @State private var types: [(name: String, pages: Int)] = []
+
+    var body: some View {
+        Picker("Тип", selection: $selection) {
+            Text("Любой").tag(String?.none)
+            // Выбранный – и пока список читается, и если в новых результатах его уже нет.
+            if let selection, !types.contains(where: { $0.name == selection }) { Text(selection).tag(String?.some(selection)) }
+            ForEach(types, id: \.name) { Text("\($0.name) · \($0.pages)").tag(String?.some($0.name)) }
+        }
+        .frame(maxWidth: 240)
+        .task(id: session.revision) {
+            if let reader = session.reader, let found = try? await reader.background({ try $0.schemaTypes() }) { types = found }
         }
     }
 }

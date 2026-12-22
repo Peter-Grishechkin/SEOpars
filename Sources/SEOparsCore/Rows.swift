@@ -57,6 +57,8 @@ public struct PageRow: Identifiable, Sendable, Hashable {
     public var imagesLongAlt: Int
     public var issuesCount: Int
     public var charset: String
+    /// «Product, Offer (JSON-LD)», «нет», «не прочитана» или пусто: не страница с контентом либо обход старше разметки (P-1065).
+    public var schemaTypes = ""
 
     public var depthText: String { depth < 0 ? "—" : String(depth) }
     public var weightRankText: String { weightRank == .max ? "–" : String(weightRank) }
@@ -140,7 +142,8 @@ public struct PageRow: Identifiable, Sendable, Hashable {
                 imagesEmptyAlt: h?.imagesEmptyAlt ?? 0,
                 imagesLongAlt: h?.longAltCount(max: data.config.thresholds.altMax) ?? 0,
                 issuesCount: m.issues.count,
-                charset: p.charset
+                charset: p.charset,
+                schemaTypes: p.isContentPage ? h?.schemaTypesSummary ?? "" : ""
             )
         }
     }
@@ -439,6 +442,7 @@ public enum CSVColumns {
         .init("Редирект на") { $0.redirectTarget },
         .init("Кодировка") { $0.charset },
         .init("Проблем") { String($0.issuesCount) },
+        .init("Микроразметка") { $0.schemaTypes },
     ] }
 
     public static let meta: [CSVColumn<PageRow>] = [

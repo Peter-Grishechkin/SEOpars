@@ -269,7 +269,8 @@ extension CrawlSessionTests {
     @Test @MainActor func v2FileWithoutAddedColumnsResumes() async throws {
         Self.site()
         let html = ["Content-Type": "text/html; charset=utf-8"]
-        let mixed = "<html><head><title>Страница</title></head><body><h1>Страница</h1><img src=\"http://stub.test/a.png\" alt=\"\"><a href=\"/\">Главная</a></body></html>"
+        let mixed = "<html><head><title>Страница</title></head><body><h1>Страница</h1><img src=\"http://stub.test/a.png\" alt=\"\"><a href=\"/\">Главная</a>"
+            + "<script type=\"application/ld+json\">{\"@type\": \"Product\",}</script></body></html>"
         // /p1 обойдена до паузы, /p20 – после.
         for path in ["/p1", "/p20"] { StubProtocol.routes[path] = (200, html, mixed) }
         let dir = try StoreFormatTests.temporaryDirectory()
@@ -293,7 +294,7 @@ extension CrawlSessionTests {
 
         // Только для чтения: файл не меняется, проверка молчит.
         let read = try CrawlStore.open(at: file, readOnly: true).load()
-        #expect(read.pages.count == 6 && read.pages.allSatisfy { $0.html?.insecureResources == nil })
+        #expect(read.pages.count == 6 && read.pages.allSatisfy { $0.html?.insecureResources == nil && $0.html?.schemaTypes == nil })
         #expect(CrawlStore.summary(at: file)?.pages == 6)
         #expect(CrawlAnalyzer.analyze(CrawlData(stored: read)).issues[.mixedContent] == nil)
         #expect(try columns() == bare)
@@ -307,7 +308,7 @@ extension CrawlSessionTests {
         await session.waitUntilIdle()
         #expect(session.state == .finished && session.data.pages.count == 33)
         try Self.checkMatchesFile(session)
-        #expect((session.analysis.issues[.mixedContent] ?? []).map { session.url($0) } == ["https://stub.test/p20"])
+        for i in [IssueID.mixedContent, .jsonLDInvalid] { #expect((session.analysis.issues[i] ?? []).map { session.url($0) } == ["https://stub.test/p20"]) }
         #expect(session.data.pages.first { $0.url == "https://stub.test/p1" }?.html?.insecureResources == nil)
         #expect(session.data.pages.first { $0.url == "https://stub.test/p21" }?.html?.insecureResources == 0)
     }

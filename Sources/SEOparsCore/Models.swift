@@ -118,6 +118,9 @@ public enum CrawlScopeKind: String, Codable, Sendable, CaseIterable {
 public enum UserAgentPreset: String, Codable, Sendable, CaseIterable {
     case seopars, googlebot, yandexbot, custom
 
+    /// Версия SEOpars без последней цифры: в User-Agent и в шапке ТЗ. Полная – в scripts/build-app.sh.
+    static let version = "0.14"
+
     public var title: String {
         switch self {
         case .seopars: "SEOpars (браузер)"
@@ -130,7 +133,7 @@ public enum UserAgentPreset: String, Codable, Sendable, CaseIterable {
     public var userAgent: String {
         switch self {
         case .seopars, .custom:
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) SEOpars/0.14"
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) SEOpars/\(Self.version)"
         case .googlebot:
             "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
         case .yandexbot:
@@ -454,6 +457,12 @@ public struct HTMLInfo: Codable, Sendable, Equatable {
     public var insecureResources: Int?
     /// До 20 примеров, полными адресами.
     public var insecureResourceSamples: [String] = []
+    /// Микроразметка schema.org (P-1065), `StructuredData`. `nil` – обход старше 2026-12-22, не считалось.
+    public var schemaTypes: SchemaTypes?
+    /// Каких обязательных полей не хватает, до 50 разных.
+    public var schemaFaults: [SchemaFault] = []
+    /// Блоки JSON-LD, которые не разобраны, до 50.
+    public var jsonLDErrors: [JSONLDError] = []
 
     public init() {}
 
@@ -502,6 +511,9 @@ public struct HTMLInfo: Codable, Sendable, Equatable {
         longestAlts = try c.decodeIfPresent([ImageAltSample].self, forKey: .longestAlts) ?? []
         insecureResources = try c.decodeIfPresent(Int.self, forKey: .insecureResources)
         insecureResourceSamples = try c.decodeIfPresent([String].self, forKey: .insecureResourceSamples) ?? []
+        schemaTypes = try c.decodeIfPresent(SchemaTypes.self, forKey: .schemaTypes)
+        schemaFaults = try c.decodeIfPresent([SchemaFault].self, forKey: .schemaFaults) ?? []
+        jsonLDErrors = try c.decodeIfPresent([JSONLDError].self, forKey: .jsonLDErrors) ?? []
     }
 
     /// Сколько картинок с alt длиннее порога.

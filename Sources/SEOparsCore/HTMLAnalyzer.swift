@@ -44,10 +44,12 @@ public enum HTMLAnalyzer {
         let isExcluded = exclusion.map(exclusionTest)
         var excludedBlocks: [Element] = []
         var excludedIds: Set<ObjectIdentifier> = []
+        var itemScopes: [Element] = []
         for el in (try? doc.getAllElements())?.array() ?? [] {
             let id = el.id()
             if !id.isEmpty { anchorNames.insert(PageAnchors.hash(id)) }
             if el.tagName() == "a", let name = try? el.attr("name"), !name.isEmpty { anchorNames.insert(PageAnchors.hash(name)) }
+            if el.hasAttr("itemscope") { itemScopes.append(el) }
             if let isExcluded, isExcluded(el, id), hasAncestor(el, named: ["body"]), !isInside(el, excludedIds) {
                 excludedBlocks.append(el)
                 excludedIds.insert(ObjectIdentifier(el))
@@ -196,13 +198,17 @@ public enum HTMLAnalyzer {
         // Признаки отрисовки JavaScript (2026-12-02): число исполняемых скриптов и адреса страниц во встроенных.
         // Читать до удаления скриптов ниже. JSON-LD – данные для поисковиков, а не отрисовка: пропускаем.
         var scriptURLs: [String] = []
+        var jsonLD: [String] = []
         if let scripts = try? doc.select("script") {
             var executable = 0
             var seen: Set<String> = []
             for s in scripts {
                 resource(s, (try? s.attr("src")) ?? "")
                 let type = ((try? s.attr("type")) ?? "").lowercased().trimmingCharacters(in: .whitespaces)
-                if type.contains("ld+json") { continue }
+                if type.contains("ld+json") {
+                    jsonLD.append(s.data())
+                    continue
+                }
                 if type.isEmpty || type.contains("javascript") || type.contains("ecmascript") || type == "module" { executable += 1 }
                 if s.hasAttr("src") || seen.count >= maxScriptURLs { continue }
                 for u in scriptURLCandidates(s.data()) where seen.count < maxScriptURLs && seen.insert(u).inserted {
@@ -211,6 +217,7 @@ public enum HTMLAnalyzer {
             }
             info.scriptCount = executable
         }
+        StructuredData.read(blocks: jsonLD, scopes: itemScopes, in: doc, html: html, into: &info)
 
         // Видимый текст: убираем то, что не показывается.
         _ = try? doc.select("script, style, noscript, template, svg, iframe").remove()

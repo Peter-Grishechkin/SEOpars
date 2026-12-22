@@ -231,6 +231,8 @@ struct PageFacts {
         var imagesWithoutAlt = 0, imagesEmptyAlt = 0, altMaxLength = 0
         var clientRendered = false
         var insecureResources = 0
+        /// На странице, обрезанной по размеру, конца разметки не видно: обе молчат.
+        var jsonLDInvalid = false, schemaFieldMissing = false
     }
 
     /// Ошибки порядка и пустоты заголовков.
@@ -274,6 +276,8 @@ struct PageFacts {
         (c.imagesWithoutAlt, c.imagesEmptyAlt, c.altMaxLength) = (h.imagesWithoutAlt, h.imagesEmptyAlt, h.altLengths.max() ?? 0)
         c.clientRendered = IssueID.looksClientRendered(h)
         c.insecureResources = h.insecureResources ?? 0
+        c.jsonLDInvalid = !p.truncated && h.jsonLDErrors.contains { !$0.reason.isLimit }
+        c.schemaFieldMissing = !p.truncated && !h.schemaFaults.isEmpty
         content = c
     }
 }
@@ -408,6 +412,8 @@ struct PageRules {
         add(.imagesLongAlt, c.altMaxLength > t.altMax)
         add(.jsRenderedContent, c.clientRendered)
         add(.mixedContent, c.insecureResources > 0)
+        add(.jsonLDInvalid, c.jsonLDInvalid)
+        add(.schemaFieldMissing, c.schemaFieldMissing)
 
         add(.brokenInternalLinks, m.brokenOutlinks > 0)
         add(.linksToRedirects, m.redirectOutlinks > 0)
@@ -472,7 +478,8 @@ public final class IssueDetails {
     /// Проверки, у которых есть подробности: остальным страницу и читать незачем.
     static func has(_ issue: IssueID) -> Bool {
         switch issue {
-        case .tooManyInternalOutlinks, .tooManyExternalOutlinks, .mixedContent, .nearDuplicateContent, .brokenAnchors, .lowWordCount: true
+        case .tooManyInternalOutlinks, .tooManyExternalOutlinks, .mixedContent, .nearDuplicateContent, .brokenAnchors, .lowWordCount,
+             .jsonLDInvalid, .schemaFieldMissing: true
         default: issue.group == .urls || LinkChecks.ids.contains(issue)
         }
     }
@@ -496,6 +503,12 @@ public final class IssueDetails {
             }
             return Self.list(broken.count, shown, of: broken.count)
         case .lowWordCount: return p.html.map { "слов: \($0.wordsSummary)" }
+        case .jsonLDInvalid:
+            let errors = (p.html?.jsonLDErrors ?? []).filter { !$0.reason.isLimit }
+            return Self.list(errors.count, errors.prefix(Self.maxShown).map(\.text), of: errors.count)
+        case .schemaFieldMissing:
+            let faults = p.html?.schemaFaults ?? []
+            return Self.list(faults.count, faults.prefix(Self.maxShown).map(\.text), of: faults.count)
         case .urlTooLong: return "символов: \(URLChecks.length(p.url))"
         case .urlRepeatedSegment: return "повтор: \(URLChecks.repeatedPart(CrawlScope.path(of: URLNormalizer.display(p.url))) ?? "")"
         // Закрытую страницу видно сразу: у неё исправлять нечего.
@@ -511,16 +524,22 @@ public final class IssueDetails {
 
     /// «3: «подробнее» → e.ru/a | «здесь» → e.ru/b ×2».
     private func linkTargets(_ issue: IssueID, page id: Int32) throws -> String {
+        let from = try address(id)
+        return try targets(id, withAnchors: issue == .nonDescriptiveAnchors) {
+            links.mask($0, source: from, target: try address($0.target), &anchors) & LinkChecks.bit(issue) != 0
+        }
+    }
+
+    /// Куда ведут ссылки страницы, подходящие под `matches`: «3: e.ru/a | e.ru/b ×2».
+    func targets(_ id: Int32, withAnchors: Bool = false, _ matches: (LinkRecord) throws -> Bool) throws -> String {
         var counts: [Found: Int] = [:]
         var order: [Found] = []
-        let from = try address(id)
-        for l in try source.outlinks(id) {
-            guard links.mask(l, source: from, target: try address(l.target), &anchors) & LinkChecks.bit(issue) != 0 else { continue }
-            let f = Found(target: l.target, anchor: issue == .nonDescriptiveAnchors ? l.anchor : "")
+        for l in try source.outlinks(id) where try matches(l) {
+            let f = Found(target: l.target, anchor: withAnchors ? l.anchor : "")
             if counts.updateValue(counts[f, default: 0] + 1, forKey: f) == nil { order.append(f) }
         }
         let shown = try order.prefix(Self.maxShown).map { f in
-            (issue == .nonDescriptiveAnchors ? "«\(f.anchor)» → " : "") + URLNormalizer.display(try source.url(f.target)) + (counts[f]! > 1 ? " ×\(counts[f]!)" : "")
+            (withAnchors ? "«\(f.anchor)» → " : "") + URLNormalizer.display(try source.url(f.target)) + (counts[f]! > 1 ? " ×\(counts[f]!)" : "")
         }
         return Self.list(counts.values.reduce(0, +), shown, of: order.count)
     }
@@ -532,7 +551,7 @@ public final class IssueDetails {
         return a
     }
 
-    private static func list(_ total: Int, _ shown: [String], of distinct: Int) -> String {
+    static func list(_ total: Int, _ shown: [String], of distinct: Int) -> String {
         "\(total): " + (shown + (distinct > shown.count ? ["ещё \(distinct - shown.count)"] : [])).joined(separator: " | ")
     }
 }

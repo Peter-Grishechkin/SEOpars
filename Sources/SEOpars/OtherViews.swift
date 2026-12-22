@@ -190,15 +190,15 @@ struct IssuesView: View {
             VStack(alignment: .leading, spacing: 0) {
                 // Разбивка по уровням (P-730-8): на вкладке – только ошибки.
                 if !isEmpty {
-                    HStack(spacing: 12) {
-                        severityCount(.error, counts.errors, "ошибки")
-                        severityCount(.warning, counts.warnings, "предупреждения")
-                        severityCount(.notice, counts.notices, "замечания")
+                    ViewThatFits(in: .horizontal) {
+                        severityCounts(counts, titles: true)
+                        // Список у́же подписей: они остаются в подсказке и для VoiceOver (P-747-25).
+                        severityCounts(counts, titles: false)
                     }
                     .font(.callout)
                     .padding(.horizontal, 12)
                     .padding(.bottom, 6)
-                    .help("Находки – пары «проверка – страница»: на вкладке «Проблемы» число ошибок")
+                    .help("Ошибки: \(counts.errors), предупреждения: \(counts.warnings), замечания: \(counts.notices). Находки – пары «проверка – страница»: на вкладке «Проблемы» число ошибок")
                 }
                 List(selection: $selectedIssue) {
                     ForEach(IssueGroup.allCases, id: \.self) { group in
@@ -247,11 +247,20 @@ struct IssuesView: View {
         }
     }
 
-    func severityCount(_ severity: IssueSeverity, _ n: Int, _ title: String) -> some View {
+    private func severityCounts(_ counts: IssueCounts, titles: Bool) -> some View {
+        HStack(spacing: 12) {
+            severityCount(.error, counts.errors, "ошибки", titles)
+            severityCount(.warning, counts.warnings, "предупреждения", titles)
+            severityCount(.notice, counts.notices, "замечания", titles)
+        }
+        .fixedSize()
+    }
+
+    private func severityCount(_ severity: IssueSeverity, _ n: Int, _ title: String, _ showsTitle: Bool) -> some View {
         HStack(spacing: 4) {
             SeverityIcon(severity: severity)
             Text("\(n)").monospacedDigit()
-            Text(title).foregroundStyle(.secondary)
+            if showsTitle { Text(title).foregroundStyle(.secondary) }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(title): \(n)")
@@ -282,14 +291,12 @@ struct IssueDetail: View {
                 Text(issue.title(t)).font(.headline)
                 DelayedProgress(list.isUpdating)
                 Spacer()
+                IssueBriefMenu(session: session, issue: issue)
                 Button { export() } label: { Label("Экспорт таблицы", systemImage: "square.and.arrow.down") }
                     .help("Выгрузить страницы этой проверки в CSV (⌘E)")
                     .disabled(session.summary == nil)
             }
-            let help = IssueHelp.text(issue)
-            if !help.isEmpty {
-                Text(help).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
+            Text(issue.help).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             (Text("Как исправить: ").bold() + Text(issue.howToFix(t)))
                 .font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             ReadError(list.error)
@@ -321,105 +328,6 @@ struct SeverityIcon: View {
         case .error: Image(systemName: "xmark.octagon.fill").foregroundStyle(StatusColor.errorIcon)
         case .warning: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(StatusColor.warningIcon)
         case .notice: Image(systemName: "info.circle.fill").foregroundStyle(StatusColor.noticeIcon)
-        }
-    }
-}
-
-enum IssueHelp {
-    static func text(_ i: IssueID) -> String {
-        switch i {
-        case .titleTooShort, .titleTooLong, .descriptionTooShort, .descriptionTooLong, .h1TooLong, .h2TooLong, .imagesLongAlt:
-            "Пороги длины – рабочие ориентиры, а не нормы Яндекса или Google. Меняются в «Порогах и настройках»."
-        case .titleDuplicate, .descriptionDuplicate, .h1Duplicate:
-            "Сравниваются только индексируемые страницы с кодом 200. Во время обхода число растёт."
-        case .duplicateContent:
-            "Сравниваются только индексируемые страницы с кодом 200, текст – без меню, шапки и подвала: список блоков меняется в настройках нового обхода, «Область контента». В обходах до 2026-12-21 сравнивается весь текст, поэтому копии с разным меню там не найдены. Во время обхода число растёт."
-        case .h2Duplicate:
-            "Сравниваются только индексируемые страницы с кодом 200. Во время обхода число растёт. Берётся первый H2 вне меню, шапки и подвала – список блоков меняется в настройках нового обхода, «Область контента». В обходах до 2026-12-21 – первый H2 на странице, и часто это заголовок блока в подвале. Если в браузере первый H2 другой, H2 текста вставляет JavaScript: SEOpars читает HTML ответа сервера, как робот без отрисовки. Проверьте страницу на вкладке «JavaScript» инспектора и посмотрите проблему «Похоже, часть содержимого рисует JavaScript»."
-        case .h1Missing:
-            "Если в браузере H1 есть, а здесь нет – его вставляет JavaScript: SEOpars читает HTML ответа сервера, как робот без отрисовки. Проверьте страницу на вкладке «JavaScript» инспектора и посмотрите проблему «Похоже, часть содержимого рисует JavaScript»."
-        case .brokenInternalLinks:
-            "Страницы, на которых есть ссылки на адреса с кодом 4xx/5xx или ошибкой. Сами ссылки — во вкладке «Исходящие» инспектора или в «Ссылках» с фильтром «Битые»."
-        case .linksToRedirects:
-            "Ссылку лучше заменить на конечный адрес редиректа. Список — «Ссылки» → «На редирект»."
-        case .orphanPages:
-            "Адрес есть в sitemap, но ни одна обойдённая страница на него не ссылается. Если в браузере ссылки на страницу есть, а здесь их нет, их вставляет JavaScript: SEOpars читает HTML ответа сервера, как робот без отрисовки. Проверьте страницу на вкладке «JavaScript» инспектора и посмотрите проблему «Похоже, часть содержимого рисует JavaScript»."
-        case .jsRenderedContent:
-            "Признаки по HTML ответа сервера: в скриптах страницы не меньше 20 адресов этого сайта, которых нет среди ссылок <a>, и их больше, чем самих ссылок; или в HTML меньше 10 слов при подключённых скриптах. При обходе SEOpars JavaScript не выполняет, поэтому это подсказка, а не замер: точный ответ для одной страницы даёт вкладка «JavaScript» инспектора. Пустую страницу со скриптами отдаёт и защита от роботов. Содержимое, которое скрипт догружает запросом к серверу, по этим признакам не видно."
-        case .deepPages:
-            "Глубина — кратчайший путь в кликах от стартовой страницы по ссылкам и редиректам."
-        case .nofollowInlinksOnly:
-            "Индексируемая страница, на которую все внутренние ссылки с других страниц стоят с rel=\"nofollow\". Считаются ссылки с обойдённых страниц, только в режиме «паук». Источники — вкладка «Входящие» инспектора."
-        case .nonIndexableInlinksOnly:
-            "Индексируемая страница, на которую ссылаются только неиндексируемые страницы: с noindex или с canonical на другой адрес. Считаются ссылки с обойдённых страниц, только в режиме «паук». Источники — вкладка «Входящие» инспектора."
-        case .noInternalOutlinks:
-            "На странице нет ссылок на другие внутренние страницы. Ссылка на саму себя и внешние ссылки не в счёт. Ссылки, которые строит JavaScript, без отрисовки не видны."
-        case .tooManyInternalOutlinks, .tooManyExternalOutlinks:
-            "Считаются все ссылки <a> на странице, с повторами, как в колонках «Исходящие» таблицы «Страницы». Порог – рабочий ориентир (значение Screaming Frog), а не норма Яндекса или Google. Меняется в «Порогах и настройках»."
-        case .localhostLinks:
-            "Внешние ссылки на localhost и 127.0.0.1. Если сам сайт обходится по локальному адресу, его внутренние ссылки не в счёт."
-        case .protocolRelativeLinks:
-            "Адрес в коде начинается с «//», внутренний или внешний. В таблице – цель с протоколом этой страницы. Признак записывается с 2026-12-21, в более старых обходах проверка молчит."
-        case .blankWithoutNoopener:
-            "Только внешние ссылки: своя страница в новой вкладке не опасна. Хватает любого из значений noopener и noreferrer. Современные браузеры сами считают такую ссылку noopener (MDN, проверено 2026-12-21), поэтому это замечание, а не ошибка. Признак записывается с 2026-12-21, в более старых обходах проверка молчит."
-        case .emptyAnchors:
-            "Внутренние ссылки без текста: пустой <a>, картинка без alt, одни знаки или стрелки. Если текста нет, анкором считается alt картинки, затем aria-label и title ссылки. Ссылка страницы на саму себя не в счёт. В обходах до 2026-12-21 подписи aria-label и title у картинок-ссылок и alt у <area> не записывались, поэтому там возможны лишние срабатывания."
-        case .nonDescriptiveAnchors:
-            "Внутренние ссылки, у которых весь анкор – фраза из списка: «подробнее», «здесь», «read more». Регистр, «ё» и знаки по краям не важны. Список – предположение, меняется в «Порогах и настройках». Ссылка страницы на саму себя не в счёт."
-        case .insecureLinks:
-            "Страница открыта по https, а ссылка ведёт на этот же сайт по http://. Внешние ссылки на http:// не в счёт."
-        case .mixedContent:
-            "Картинки, скрипты, стили, iframe, видео и звук с адресом http:// на https-странице, адреса без повторов. Скрипты, стили, iframe и картинки из srcset браузер блокирует, картинки из src, видео и звук пробует загрузить по https (MDN, проверено 2026-12-21). Картинки из CSS и то, что загружает JavaScript, не видны. Данные записываются с 2026-12-21, в более старых обходах проверка молчит."
-        case .urlUnderscore, .urlDoubleSlash, .urlSpace, .urlRepeatedSegment:
-            "HTML-страницы с кодом 200. Подчёркивание, двойной слэш и повтор ищутся в пути, без параметров; пробел (%20) – во всём адресе. Повтор – одна и та же часть пути два раза подряд, числа не в счёт: /2025/12/12/ – это дата. Кириллица и заглавные буквы проблемой не считаются."
-        case .urlTooLong:
-            "Длина всего адреса в том виде, в каком он показан в таблице: кириллическая буква – один символ, а не шесть (%D0%BA). Порог – рабочий ориентир (значение Screaming Frog), а не норма Яндекса или Google. Меняется в «Порогах и настройках»."
-        case .urlParameters:
-            "HTML-страницы с кодом 200, у которых в адресе остались параметры после «Игнорировать параметры» (utm_*, yclid и другие) и Clean-param. В колонке – индексируемость: если страница уже закрыта или canonical ведёт на адрес без параметров, исправлять нечего."
-        case .urlInternalSearch:
-            "HTML-страницы с кодом 200, у которых в пути есть сегмент search (/search, /search.php) или в адресе параметр s. В колонке – индексируемость: если страница уже закрыта от индексации, исправлять нечего."
-        case .urlVariantDuplicate:
-            "Адреса отличаются только слэшем на конце или регистром и оба отдают 200. Нужен редирект или canonical."
-        case .headingSkippedLevel:
-            "Уровень заголовка вырос больше чем на один шаг (H2 → H4). Скрытые стилями заголовки без отрисовки CSS не определяются."
-        case .noindex:
-            "Учитываются meta robots, meta для выбранного робота и X-Robots-Tag."
-        case .lowWordCount:
-            "Считается видимый текст без script, style, noscript, svg и без меню, шапки и подвала: список блоков меняется в настройках нового обхода, «Область контента». <header> и <footer> внутри <main> и <article> – часть текста. Если вне этих блоков текста нет, страница считается целиком, это видно в колонке. В обходах до 2026-12-21 в счёт идут и меню, и подвал."
-        case .h2Missing:
-            "H2 нет в тексте страницы. Заголовки из меню, шапки и подвала не в счёт – список блоков меняется в настройках нового обхода, «Область контента». В обходах до 2026-12-21 считаются все H2 страницы."
-        case .nearDuplicateContent:
-            "Доля общего текста: текст без меню, шапки и подвала режется на тройки слов подряд, и сравнивается, сколько троек общих. Одно другое предложение из 30 – это около 95 %. Процент – оценка: обычно точна до 1–2 пунктов, а у страницы, похожей сразу на тысячи, завышена на 3–4. В колонке – самая похожая из найденных страниц: у страницы, похожей сразу на сотни, она может быть не единственной и не самой близкой, а если сходство у самого порога, часть таких страниц не отмечается. Полные дубли – в своей проверке, тексты короче 50 слов не сравниваются. Порог и «только индексируемые» меняются в «Порогах и настройках» без повторного обхода. Данные записываются с 2026-12-21, в более старых обходах проверка молчит."
-        case .brokenAnchors:
-            "Ссылки #id внутри страницы и на другие страницы этого сайта, когда на целевой странице нет ни такого id, ни <a name>. Проверяются цели, HTML которых разобран в этом обходе. Не в счёт: #, #top, указатели на текст (#:~:text=) и команды скриптам (#!…, #/…, #popup:…, #tab=…), а также страницы, которые похоже рисует JavaScript. Якорь, который добавляет скрипт, в HTML ответа сервера не виден. Данные записываются с 2026-12-21, в более старых обходах проверка молчит."
-        case .blockedByRobots:
-            "Адрес закрыт правилами robots.txt для выбранного робота и не загружался. Какое правило сработало — колонка «Правило robots.txt» в «Страницах»."
-        case .imagesEmptyAlt:
-            "Пустой alt допустим для декоративных картинок: программы чтения с экрана их пропускают. Проверьте, что среди них нет содержательных."
-        case .canonicalMissing:
-            "Canonical нет ни в HTML, ни в заголовке Link."
-        case .canonicalMultipleSame, .canonicalMultipleDifferent:
-            "Учитываются canonical из HTML и заголовка Link. Адреса сравниваются после нормализации: относительный и полный адрес одной страницы — одинаковые."
-        case .canonicalRelative:
-            "Google поддерживает относительный адрес в canonical, но советует указывать полный."
-        case .hreflangNoReturn, .hreflangTargetNon200, .hreflangNoSelf:
-            "Проверяются цели hreflang, загруженные в этом обходе."
-        case .hreflangInvalidCode:
-            "Язык — ISO 639-1, регион — ISO 3166-1 alpha-2 через дефис: en-GB, а не en-UK; ru, а не ru-RUS."
-        case .metaRefresh:
-            "Учитывается <meta http-equiv=\"refresh\"> на HTML-странице с кодом 200. Адрес перехода — в колонке и в инспекторе. По meta refresh обходчик не переходит: страница, на которую ведёт только он, в обход не попадёт."
-        case .nonHTMLContentType:
-            "Ответ начинается как HTML-документ, а заголовок Content-Type — text/plain или его нет. Страницу с text/plain SEOpars не разбирает, как не разбирает её браузер; без заголовка — разбирает."
-        case .notInSitemap:
-            "Индексируемые HTML-страницы с кодом 200, которых нет ни в одном загруженном файле sitemap. Если sitemap не загрузился или выключен в настройках, проверка молчит."
-        case .inMultipleSitemaps:
-            "Адрес записан в двух и более файлах sitemap, файлы – в колонке и в инспекторе."
-        case .headInvalidElement:
-            "Читается исходный HTML до исправления разметки. Голова страницы — от начала до </head> или <body>. По Google Search Central, на первом недопустимом элементе Google считает <head> законченным и дальше его не читает (проверено 2026-11-12). Содержимое <noscript> не проверяется: при включённом JavaScript браузер читает его как текст."
-        case .headBodyMultiple, .headBodyMissing:
-            "Теги считаются в исходном HTML без комментариев и содержимого script, style, template, noscript."
-        default:
-            ""
         }
     }
 }

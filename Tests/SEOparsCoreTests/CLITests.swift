@@ -59,6 +59,9 @@ import Testing
         (["report", "--csv", "out", "--bar", "x.seocrawl"], "Неизвестный ключ: --bar"),
         // Раньше файлом считался первый аргумент, и сюда попадал «--csv».
         (["report", "--csv", "out", "nope.seocrawl"], "nope.seocrawl"),
+        (["report", "nope.seocrawl", "--brief-for", "content"], "только вместе с --brief"),
+        (["report", "nope.seocrawl", "--brief-notices"], "только вместе с --brief"),
+        (["report", "nope.seocrawl", "--brief", "тз.md", "--brief-for", "seo"], "Неверное значение --brief-for: seo. Допустимые: all, developer, content."),
         // Неверное значение раньше молча пропускалось, и обход шёл с настройками по умолчанию (P-220).
         (["crawl", "https://example.com/", "--depth", "abc"], "Неверное значение --depth: abc. Нужно целое число не меньше 0."),
         (["crawl", "https://example.com/", "--depth", "-1"], "Неверное значение --depth: -1"),

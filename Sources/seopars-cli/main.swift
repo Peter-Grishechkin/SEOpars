@@ -9,9 +9,10 @@ let usage = """
   seopars-cli crawl <адрес> [ключи]                 обойти сайт
   seopars-cli resume <файл.seocrawl> [--csv папка] [--delay MS] [--threads N] [--header "Имя: значение"]
                                                     продолжить прерванный обход, можно с другой скоростью
-  seopars-cli report <файл.seocrawl> [--csv папка] [--weights список.txt]
+  seopars-cli report <файл.seocrawl> [--csv папка] [--weights список.txt] [--brief ТЗ.md]
                                                     итог обхода, выгрузка CSV; с --weights – отчёт
-                                                    по весам для адресов из файла (weights.csv)
+                                                    по весам для адресов из файла (weights.csv),
+                                                    с --brief – ТЗ по найденным проблемам
   seopars-cli help                                  эта справка (или --help, -h)
 
 Лимита числа страниц нет: обход идёт до конца очереди. Остановить – Ctrl+C, продолжить – resume.
@@ -47,6 +48,10 @@ let usage = """
   --csv DIR          выгрузить CSV в папку
   --weights FILE     адреса по одному в строке («#» – комментарий): вес, место, входящие, доноры
                      и анкоры каждого – в weights.csv папки --csv или текущей папки
+  --brief FILE.md    ТЗ по ошибкам и предупреждениям, Markdown. Если у проблемы больше 50 страниц, полный список –
+                     в issue-….csv рядом, поэтому удобнее новая папка: --brief тз/тз.md. Готовые файлы не перезаписываются
+  --brief-for all|developer|content     кому: всем, программисту или контент-менеджеру (all)
+  --brief-notices    добавить в ТЗ замечания
 """
 let helpHint = "\nСправка: seopars-cli --help"
 
@@ -148,9 +153,10 @@ func runCrawler(_ crawler: Crawler) async {
 /// Итог по файлу обхода, без загрузки в память (P-433). `afterCrawl` – сразу после crawl и resume: результаты анализа сохраняются в файл, а подсказка
 /// про защиту от роботов уже была среди сообщений обхода. Команда `report` чужой файл не меняет: если результатов в нём нет, они считаются
 /// во временную базу.
-func report(_ file: URL, csvDir: String?, weightsList: String? = nil, afterCrawl: Bool = false) throws {
-    // Список адресов читается до анализа: ошибка в пути – сразу, а не после расчёта.
+func report(_ file: URL, csvDir: String?, weightsList: String? = nil, brief: (path: String, audience: BriefAudience, notices: Bool)? = nil, afterCrawl: Bool = false) throws {
+    // Список адресов читается до анализа: ошибка в пути – сразу, а не после расчёта. С ТЗ – то же.
     let list = weightsList.map(readAddressList)
+    if let path = brief?.path, FileManager.default.fileExists(atPath: path) { fail("Файл уже существует: \(path)") }
     let reader = try CrawlReader(CrawlResults.saved(in: file) ?? StoreAnalyzer.analyze(file, preliminary: !afterCrawl))
     let (summary, overview, config) = (reader.summary, try reader.overview(), reader.config)
     print("\nФайл: \(file.path)")
@@ -178,6 +184,11 @@ func report(_ file: URL, csvDir: String?, weightsList: String? = nil, afterCrawl
     print("Проблемы:")
     for id in IssueID.allCases where summary.count(id) > 0 {
         print(String(format: "  %-14@ %4d  %@", id.severity.title as NSString, summary.count(id), id.title(summary.thresholds) as NSString))
+    }
+    if let brief {
+        let url = URL(fileURLWithPath: brief.path)
+        let csv = try export.writeBrief(IssueID.allCases.filter { brief.audience.includes($0) && (brief.notices || $0.isInBriefByDefault) }, to: url)
+        print("ТЗ: \(url.path)" + (csv.isEmpty ? "" : ", полные списки страниц рядом: \(csv.joined(separator: ", "))"))
     }
     guard let dir = csvDir else { return }
     let out = URL(fileURLWithPath: dir, isDirectory: true)
@@ -275,8 +286,10 @@ do {
     case "report":
         let csv = option("--csv")
         let weights = option("--weights")
+        let brief = option("--brief"), audience = choiceOption("--brief-for", BriefAudience.allCases), notices = flag("--brief-notices")
+        if brief == nil, audience != nil || notices { fail("Ключи --brief-for и --brief-notices – только вместе с --brief.\(helpHint)") }
         guard let path = positional() else { fail("Не указан файл.\(helpHint)") }
-        try report(URL(fileURLWithPath: path), csvDir: csv, weightsList: weights)
+        try report(URL(fileURLWithPath: path), csvDir: csv, weightsList: weights, brief: brief.map { ($0, audience ?? .all, notices) })
 
     default:
         fail("Неизвестная команда: \(command).\(helpHint)")

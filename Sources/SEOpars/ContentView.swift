@@ -224,6 +224,7 @@ struct CrawlView: View {
     let session: CrawlSession
     @State private var selectedPage: Int32?
     @State private var showSettings = false
+    @State private var showBrief = false
     @State private var graphArrangement = GraphArrangement()
 
     var body: some View {
@@ -261,10 +262,11 @@ struct CrawlView: View {
         // Адрес и состояние – в заголовке окна, кнопки – в системной панели инструментов (P-730-2).
         .navigationTitle(windowTitle)
         .navigationSubtitle("\(session.state.title) · \(session.stats.crawled) стр.")
-        .toolbar { CrawlToolbar(session: session, showSettings: $showSettings) }
+        .toolbar { CrawlToolbar(session: session, showSettings: $showSettings, showBrief: $showBrief) }
         .sheet(isPresented: $showSettings) {
             ThresholdsSheet(session: session)
         }
+        .sheet(isPresented: $showBrief) { BriefSheet(session: session) }
         .onChange(of: session.state) { _, new in
             if !new.isActive { app.refreshLibrary() }
         }
@@ -391,6 +393,7 @@ struct CrawlToolbar: ToolbarContent {
     @Environment(AppModel.self) private var app
     let session: CrawlSession
     @Binding var showSettings: Bool
+    @Binding var showBrief: Bool
 
     var body: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
@@ -407,7 +410,7 @@ struct CrawlToolbar: ToolbarContent {
             }
             Button { showSettings = true } label: { Label("Пороги и настройки", systemImage: "slider.horizontal.3") }
                 .help("Пороги и настройки: пороги проверок и настройки этого обхода")
-            ExportMenu(session: session)
+            ExportMenu(session: session, showBrief: $showBrief)
             // Значок, а не залитая кнопка: переключатель панели не должен быть самым ярким пятном окна.
             Button { app.showInspector.toggle() } label: {
                 Label("Инспектор", systemImage: app.showInspector ? "rectangle.bottomthird.inset.filled" : "rectangle")

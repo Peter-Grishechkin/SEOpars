@@ -49,7 +49,7 @@ extension PageTableKind {
         switch self {
         case .pages:
             // Колонки под задачу вкладки (P-730-6): сначала URL, код, индексируемость, проблем, входящие, глубина;
-            // «Тип» и «Правило robots.txt» почти всегда одинаковы или пусты – скрыты, включаются в меню заголовка.
+            // «Тип», «Правило robots.txt» и «Микроразметка» почти всегда одинаковы или пусты – скрыты, включаются в меню заголовка.
             return [
                 url(min: 220, ideal: 380), status, indexability,
                 number("issues", "Проблем", .issuesCount, min: 44, ideal: 60) { $0.issuesCount },
@@ -66,6 +66,8 @@ extension PageTableKind {
                 Column("sitemap", "Sitemap", .inSitemap, min: 40, ideal: 56) { CellText($0.inSitemap) },
                 Column("type", "Тип", .contentType, min: 60, ideal: 90, hidden: true) { CellText($0.contentType) },
                 Column("robotsRule", "Правило robots.txt", .robotsRule, min: 80, ideal: 180, hidden: true) { .help($0.robotsRule) },
+                // Скрыта (P-1065): видимые колонки уже шире окна, а типы показывают фильтр и инспектор.
+                Column("schema", "Микроразметка", .schemaTypes, min: 100, ideal: 240, hidden: true) { .help($0.schemaTypes) },
             ]
         case .meta:
             return [

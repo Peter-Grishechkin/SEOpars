@@ -5,7 +5,8 @@ windows-1251, utm, дубли по слэшу и регистру, сирота,
 HTML с неверным Content-Type, ошибки разметки head и body, содержимое, которое рисует JavaScript,
 ошибки исходящих ссылок и анкоров, адреса с ошибками, область контента, почти дубли текста, битые якоря, текст сразу после закрытого блока.
 С главной не связаны, начинать обход с них: /rewrite/ – адреса с лишним параметром, /guard/ – доступ по заголовку или cookie,
-/bots/ – 403 поисковым роботам, /filters/ – адрес, тяжёлый для регулярок, /members/ – открытая страница со ссылками на закрытый раздел.
+/bots/ – 403 поисковым роботам, /filters/ – адрес, тяжёлый для регулярок, /members/ – открытая страница со ссылками на закрытый раздел,
+/schema/ – микроразметка schema.org.
 Запуск: python3 -I fixture_server.py [порт] [страниц в /gen/, по умолчанию 5000]"""
 import gzip, random, sys, threading, time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -355,6 +356,43 @@ def small_site(root, path, names):
     links = "".join(f'<a href="{root}{n}">Страница {n}</a> ' for n in names if n != "orphan") if not name else f'<a href="{root}">Назад</a>'
     return page(f"Страница {name or 'главная'} раздела {root} – тестовый сайт SEOpars", f"Страница {name or 'главная'}", LOREM + links, bare=True)
 
+# P-1065: микроразметка. На каждую ошибку – по странице, *-clean и no-required – без ошибок, на /schema/ разметки нет.
+def ld(code): return f'<script type="application/ld+json">{code}</script>'
+
+CRUMBS = """{"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [
+  {"@type": "ListItem", "position": 1, "name": "Главная", "item": "/schema/"},
+  {"@type": "ListItem", "position": 2, "item": {"@id": "/schema/tea", "name": "Чай"}},
+  {"@type": "ListItem", "position": 3, "name": "Пуэр"}]}"""
+PRODUCT = """{"@type": "Product", "@id": "#tea", "name": "Пуэр", "image": ["/tea.jpg"], "brand": {"@type": "Brand", "name": "SEOpars"},
+  "offers": {"@type": "Offer", "price": 0, "priceCurrency": "RUB", "availability": "https://schema.org/InStock"}}"""
+SCHEMA = {
+    # Рейтинг товара – отдельным блоком с тем же @id, издатель без адреса и телефона – ссылкой.
+    "jsonld-clean": ld(CRUMBS) + ld("""{"@context": "https://schema.org", "@graph": [""" + PRODUCT + """,
+  {"@type": "WebSite", "name": "SEOpars", "publisher": {"@id": "#org"}}, {"@type": "Organization", "@id": "#org", "name": "SEOpars", "url": "/", "logo": "/logo.png"}]}""")
+        + ld("""{"@context": "http://schema.org/", "@id": "#tea", "aggregateRating": {"@type": "AggregateRating", "ratingValue": "4.9", "reviewCount": 7}}"""),
+    "jsonld-wrapped-clean": ld("""
+<!-- Разметка магазина -->
+//<![CDATA[
+[{"@context": "http:\\/\\/schema.org", "@type": ["Store", "Organization"], "name": "Чайная", "url": "/", "address": "Москва", "telephone": "+7 495 000-00-00"}]
+//]]>
+"""),
+    "microdata-clean": """<div itemscope itemtype="https://schema.org/Product" itemref="tea-brand"><h2 itemprop="name">Улун</h2><img itemprop="image" src="/oolong.jpg" alt="Улун">
+<div itemprop="offers" itemscope itemtype="https://schema.org/Offer"><span itemprop="price" content="900">900 ₽</span><meta itemprop="priceCurrency" content="RUB">
+<link itemprop="availability" href="https://schema.org/InStock"></div></div><p id="tea-brand">Марка: <b itemprop="brand">SEOpars</b></p>
+<ol itemscope itemtype="https://schema.org/BreadcrumbList"><li itemprop="itemListElement" itemscope itemtype="https://schema.org/ListItem">
+<a itemprop="item" href="/schema/"><span itemprop="name">Главная</span></a><meta itemprop="position" content="1"></li>
+<li itemprop="itemListElement" itemscope itemtype="https://schema.org/ListItem"><span itemprop="name">Улун</span><meta itemprop="position" content="2"></li></ol>""",
+    # У Article и FAQPage обязательных полей нет: расширенный результат FAQ Google убрал в мае 2026.
+    "no-required-clean": ld('{"@context": "https://schema.org", "@type": "Article"}') + ld('{"@context": "https://schema.org", "@type": "FAQPage"}'),
+    "jsonld-comma": ld(CRUMBS.replace('"Пуэр"}]', '"Пуэр"},]')),
+    "jsonld-quote": ld(CRUMBS) + ld('{"@context": "https://schema.org", "@type": "Product",\n "name": "Чай "Пуэр""}'),
+    "product-no-price": ld(PRODUCT.replace('"@type": "Product"', '"@context": "https://schema.org", "@type": "Product"').replace('"price": 0, "priceCurrency": "RUB", ', '"price": "", ')),
+    "product-microdata": """<div itemscope itemtype="http://schema.org/Product"><h2 itemprop="name">Габа</h2><img itemprop="image" src="/gaba.jpg" alt="Габа">
+<div itemprop="offers" itemscope itemtype="http://schema.org/Offer"><b itemprop="price">700</b><meta itemprop="priceCurrency" content="RUB"></div></div>""",
+    "breadcrumbs": ld(CRUMBS.replace(', "item": {"@id": "/schema/tea", "name": "Чай"}', ', "name": "Чай"')),
+    "local-business": ld('{"@context": "https://schema.org", "@type": "Dentist", "name": "Клиника", "url": "/", "telephone": "+7 495 000-00-00"}'),
+}
+
 RATE_LOCK, RATE_SEEN = threading.Lock(), set()
 
 class H(BaseHTTPRequestHandler):
@@ -410,6 +448,11 @@ class H(BaseHTTPRequestHandler):
                 return self.send(403, "<h1>403</h1>", "text/html", {"CF-RAY": "0000000000000000-DME"})
             body = small_site("/bots/", path, ["a", "b"])
             if body: return self.send(200, body, "text/html; charset=utf-8")
+        if path == "/schema/" or path[len("/schema/"):] in SCHEMA and path.startswith("/schema/"):
+            name = path[len("/schema/"):]
+            links = '<a href="/schema/">Назад</a>' if name else "".join(f'<a href="/schema/{n}">Разметка {n}</a> ' for n in SCHEMA)
+            body = page(f"Микроразметка {name or 'главная'} – тестовый сайт SEOpars", f"Микроразметка {name or 'главная'}", LOREM + links + SCHEMA.get(name, ""), bare=True)
+            return self.send(200, with_canonical(path, body), "text/html; charset=utf-8")
         if path.startswith("/members/"):
             if path != "/members/": return self.send(403, "<h1>403</h1>", "text/html")
             return self.send(200, page("Открытая страница с закрытым разделом – тестовый сайт SEOpars", "Закрытый раздел",

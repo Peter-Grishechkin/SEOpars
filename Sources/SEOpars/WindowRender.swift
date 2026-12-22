@@ -12,6 +12,7 @@ enum WindowRender {
     static let usage = """
     SEOpars --render-window <обход.seocrawl> <картинка.png> [обзор | страницы | мета | заголовки | ссылки | граф | редиректы | проблемы]
                             [строка:<номер>] [инспектор:<вкладка>] [проверка:<id>] [по:<колонка>] [вниз] [цепочки]
+                            [фильтр:<id>] [выбрать:<пункт списка>] [инспектор-ниже:<точек>] [тз]
                             [без-инспектора] [тёмная] [узкий] [замер] [без-проверок]
 
     """
@@ -38,6 +39,7 @@ enum WindowRender {
         model.crawlTab = tabs.first { args.dropFirst(2).contains($0.name) }?.tab ?? .pages
         if let tab = InspectorTab.allCases.first(where: { $0.title == option("инспектор") }) { UserDefaults.standard.set(tab.rawValue, forKey: "inspectorTab") }
         model.issueToShow = option("проверка").flatMap(IssueID.init)
+        model.pagesFilterToShow = option("фильтр").flatMap(PageFilter.init)
         let probe = Probe(model, size: NSSize(width: args.contains("узкий") ? 1100 : 1440, height: 900))
         let file = CrawlLibrary.defaultDirectory.appendingPathComponent(URL(fileURLWithPath: args[0]).lastPathComponent)
 
@@ -58,6 +60,11 @@ enum WindowRender {
             if probe.wait("подсказки", { !LinkGraphView.onScreen.isBusy }) { mark("подсказки") }
         }
         probe.settle()
+        if args.contains("тз") {
+            let png = Probe.png(of: BriefSheet(session: session).environment(model))
+            return png.map { (try? $0.write(to: URL(fileURLWithPath: args[1]))) == nil ? 1 : 0 } ?? 1
+        }
+        if let item = option("выбрать") { probe.choose(item) }
 
         // До снимка: он сам занимает сотню мегабайт. На снимке тогда – то, чем кончился замер.
         if args.contains("замер") { if model.crawlTab == .graph { probe.measureGraph(session) } else { probe.measure(session) } }
@@ -74,6 +81,7 @@ enum WindowRender {
             table.rowView(atRow: row, makeIfNecessary: false)?.isEmphasized = true
         }
         probe.settle()
+        if let points = option("инспектор-ниже").flatMap(Double.init) { probe.scrollInspector(points) }
         if model.crawlTab == .graph, session.summary?.graph != nil { probe.waitForGraph() }
         guard let png = probe.png(), (try? png.write(to: URL(fileURLWithPath: args[1]))) != nil else { return fail("Снимок не получился\n") }
         return 0
@@ -207,6 +215,41 @@ enum WindowRender {
                 return settle()
             }
             FileHandle.standardError.write(Data("Нет сегмента «\(title)»\n".utf8))
+        }
+
+        /// Выбирает пункт выпадающего списка: «Product · 3» в типах микроразметки.
+        func choose(_ title: String) {
+            func lists(_ v: NSView) -> [NSPopUpButton] { (v as? NSPopUpButton).map { [$0] } ?? v.subviews.flatMap(lists) }
+            var found: (list: NSPopUpButton, item: Int)?
+            wait("пункт «\(title)»") {
+                for list in lists(host) {
+                    list.menu?.update()
+                    if let i = list.itemTitles.firstIndex(where: { $0.hasPrefix(title) }) { found = (list, i) }
+                }
+                return found != nil
+            }
+            guard let (list, item) = found else { return }
+            change { list.menu?.performActionForItem(at: item) }
+        }
+
+        /// «Сводка» инспектора длиннее его высоты.
+        func scrollInspector(_ points: Double) {
+            func scrolls(_ v: NSView) -> [NSScrollView] { ((v as? NSScrollView).map { [$0] } ?? []) + v.subviews.flatMap(scrolls) }
+            // Не таблица и не боковая панель; последняя – самая нижняя.
+            guard let scroll = scrolls(host).last(where: { !($0.documentView is NSTableView) }), let content = scroll.documentView else { return }
+            content.scroll(NSPoint(x: 0, y: points))
+            turn(0.1)
+        }
+
+        /// Лист вне окна: в снимок окна он не попадает.
+        static func png(of view: some View) -> Data? {
+            let host = NSHostingView(rootView: view.background(Color(nsColor: .windowBackgroundColor)))
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: [.titled], backing: .buffered, defer: false)
+            window.contentView = host
+            for _ in 0..<20 { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02)); host.layoutSubtreeIfNeeded(); host.displayIfNeeded() }
+            guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return nil }
+            host.cacheDisplay(in: host.bounds, to: rep)
+            return rep.representation(using: .png, properties: [:])
         }
 
         func png() -> Data? {
