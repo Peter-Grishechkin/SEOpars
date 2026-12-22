@@ -23,6 +23,9 @@ enum SchemaV2 {
     /// и в новом файле, и в уже существующем. NULL – обход старше колонки, проверка по ней молчит.
     static let addedColumns = [
         ("insecure_resources", "INTEGER"), ("insecure_resource_samples", "TEXT"),  // P-747-12
+        ("total_words", "INTEGER"), ("content_area_empty", "INTEGER"),  // P-5
+        ("text_sketch", "BLOB"),  // P-747-7, формат – TextSketch
+        ("anchor_ids", "BLOB"), ("fragment_links", "TEXT"),  // P-747-9, формат – PageAnchors и JSON [{"t": id цели, "f": якорь}]
     ]
 
     /// Дописывает в `pages` колонки из `addedColumns`, которых в файле нет. Вызывать внутри транзакции.
@@ -123,13 +126,16 @@ enum SchemaV2 {
             "images_empty_alt": h?.imagesEmptyAlt, "images_empty_alt_samples": try json(h?.imagesEmptyAltSamples),
             "alt_lengths": try json(h?.altLengths), "longest_alts": try json(h?.longestAlts),
             "insecure_resources": h?.insecureResources, "insecure_resource_samples": try json(h?.insecureResourceSamples),
+            "total_words": h?.totalWords, "content_area_empty": h?.contentAreaIsEmpty, "text_sketch": h?.textSketch,
+            "anchor_ids": h?.anchorIds, "fragment_links": try json(h?.fragmentLinks),
 
             "url_key": key(CrawlAnalyzer.variantKey(p.url)),
             "title_length": h?.title?.count, "title_key": key(CrawlAnalyzer.key(h?.title)),
             "description_length": h?.description?.count, "description_key": key(CrawlAnalyzer.key(h?.description)),
             "h1": h1?.first, "h1_key": key(CrawlAnalyzer.key(h1?.first)), "h1_max_length": h1?.map(\.count).max(),
             "h1_equals_title": h1?.first.map { !$0.isEmpty && $0.lowercased() == (h?.title ?? "").lowercased() },
-            "h2": h2?.first, "h2_key": key(CrawlAnalyzer.key(h2?.first)), "h2_max_length": h2?.map(\.count).max(),
+            // h2 и h2_key – первый H2 области контента (P-5), остальное по H2 – по всем заголовкам страницы.
+            "h2": h?.firstH2, "h2_key": key(CrawlAnalyzer.key(h?.firstH2)), "h2_max_length": h2?.map(\.count).max(),
             "h1_count": h1?.count, "h2_count": h2?.count, "h3_count": count(3), "h4_count": count(4), "h5_count": count(5), "h6_count": count(6),
             "noindex": CrawlAnalyzer.hasNoindex(directives) || CrawlAnalyzer.xRobotsNoindex(p.xRobotsTag, bot: bot),
             "nofollow": CrawlAnalyzer.hasNofollow(p, preset: preset),
@@ -209,6 +215,11 @@ enum SchemaV2 {
         h.longestAlts = try list("longest_alts")
         h.insecureResources = r.int("insecure_resources")
         h.insecureResourceSamples = try list("insecure_resource_samples")
+        h.totalWords = r.int("total_words")
+        h.contentAreaIsEmpty = bool("content_area_empty")
+        h.textSketch = r.data("text_sketch")
+        h.anchorIds = r.data("anchor_ids")
+        h.fragmentLinks = try list("fragment_links")
         p.html = h
         return p
     }
@@ -235,4 +246,5 @@ struct NamedRow {
     func int(_ name: String) -> Int? { column(name).map(st.int) }
     func double(_ name: String) -> Double { column(name).map(st.double) ?? 0 }
     func string(_ name: String) -> String? { column(name).flatMap(st.string) }
+    func data(_ name: String) -> Data? { column(name).flatMap(st.data) }
 }

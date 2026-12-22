@@ -3,18 +3,28 @@
 windows-1251, utm, дубли по слэшу и регистру, сирота, глубокие страницы, петля, meta refresh,
 большой sitemap (/sitemap-big.xml: 200 000 адресов в четырёх файлах, один из них .gz), ответы 429,
 HTML с неверным Content-Type, ошибки разметки head и body, содержимое, которое рисует JavaScript,
-ошибки исходящих ссылок и анкоров, адреса с ошибками.
+ошибки исходящих ссылок и анкоров, адреса с ошибками, область контента, почти дубли текста, битые якоря.
 Запуск: python3 -I fixture_server.py [порт] [страниц в /gen/, по умолчанию 5000]"""
-import gzip, sys, threading, time
+import gzip, random, sys, threading, time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import quote, unquote, urlsplit
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 18990
 BASE = f"http://127.0.0.1:{PORT}"
 
+# P-747-7: текст страницы – 120 слов, свой для каждого title. Общий текст сделал бы почти дублями почти все страницы фикстуры.
+LOREM = "<p>" + " ".join(["слово"] * 120) + "</p>"
+WORDS = ("чай лист вода гора туман утро чашка глина аромат сбор склон дерево весна осень сушка огонь пар настой цвет вкус мёд орех дым "
+         "камень река дождь ветер сад рынок мастер посылка коробка полка заказ скидка доставка город улица магазин гость беседа вечер").split()
+
+def lorem(title):
+    r = random.Random(title)
+    return "<p>" + " ".join(r.choice(WORDS) for _ in range(120)) + "</p>"
+
 def page(title, h1, body, desc="Описание страницы тестового сайта SEOpars для проверки парсера, достаточно длинное.", extra_head="", h2=None, bare=False):
     # H2 в конце контента, свой у каждой страницы (№ 106): иначе «нет H2» и «дубль H2» были бы везде.
     # h2=False — страница без H2. bare=True — без шапки, меню и подвала, то есть без их ссылок (№ 102, тупик).
+    body = body.replace(LOREM, lorem(title))
     h2_html = "" if h2 is False else f"<h2>{h2 if h2 is not None else 'Подробнее: ' + h1}</h2>"
     header = "" if bare else """<header><a href="/">Главная</a></header>
 <nav><a href="/about/">О нас</a> <a href="/каталог/">Каталог</a></nav>"""
@@ -24,8 +34,6 @@ def page(title, h1, body, desc="Описание страницы тестово
 <body>{header}
 <main><h1>{h1}</h1>{body}{h2_html}</main>
 {footer}</body></html>"""
-
-LOREM = "<p>" + " ".join(["слово"] * 120) + "</p>"
 
 # P-17: адрес длиннее 115 символов вместе с http://127.0.0.1:<порт>.
 LONG_PATH = "/" + "-".join(["very-long-address"] * 6)
@@ -69,13 +77,20 @@ ROUTES = {
         <a href="/under_score">Подчёркивание</a> <a href="/double//slash">Двойной слэш</a> <a href="/with space">Пробел</a>
         <a href="/repeat/repeat/">Повтор</a> <a href="{LONG_PATH}">Длинный адрес</a> <a href="/filter?color=red">Параметр</a>
         <a href="/search">Поиск по сайту</a>
+        <a href="/menu-a">Одно меню</a> <a href="/menu-b">Другое меню</a> <a href="/h2-footer-a">Подвал А</a> <a href="/h2-footer-b">Подвал Б</a>
+        <a href="/all-in-header">Всё в header</a> <a href="/header-in-main">Шапка статьи</a>
+        <a href="/near-a">Почти дубль А</a> <a href="/near-b">Почти дубль Б</a> <a href="/near-clean">Свой текст</a>
+        <a href="/anchors-broken">Битые якоря</a> <a href="/anchors-clean">Якоря без ошибок</a>
+        <a href="/moved-to-canonical">Редирект на страницу с canonical</a>
         """.replace("{LONG_PATH}", LONG_PATH)), "text/html; charset=utf-8"),
-    "/about/": (200, page("О компании — тестовый сайт SEOpars для парсера", "О компании", LOREM), "text/html; charset=utf-8"),
+    # P-747-9: якорь #est – цель ссылок со страниц /anchors-…
+    "/about/": (200, page("О компании — тестовый сайт SEOpars для парсера", "О компании", '<span id="est"></span>' + LOREM), "text/html; charset=utf-8"),
     "/about": (200, page("О компании — тестовый сайт SEOpars для парсера", "О компании", LOREM), "text/html; charset=utf-8"),
     "/каталог/": (200, page("Каталог товаров тестового сайта SEOpars парсер", "Каталог", LOREM + '<a href="/%d0%ba%d0%b0%d1%82%d0%b0%d0%bb%d0%be%d0%b3/">Каталог в нижнем регистре hex</a>'), "text/html; charset=utf-8"),
     "/catalog/phones": (200, page("Телефоны — каталог тестового сайта SEOpars", "Телефоны", LOREM), "text/html; charset=utf-8"),
     "/old-page": (301, "/redirect-step", None),
     "/redirect-step": (302, "/about/", None),
+    "/moved-to-canonical": (301, "/canonical-other", None),  # P-747-8: редирект, затем canonical на /about/
     "/error": (500, "<h1>500</h1>", "text/html"),
     "/blocked/secret": (200, page("Секрет", "Секрет", ""), "text/html; charset=utf-8"),
     "/noindex-page": (200, page("Страница с noindex на тестовом сайте SEOpars", "Noindex", LOREM + '<a href="/from-noindex">Ссылка только отсюда</a>',
@@ -158,6 +173,47 @@ for path, title, body in [
     # canonical на себя добавляет with_canonical, но без параметров, а /filter открывается с ?color=red.
     head = f'<link rel="canonical" href="{BASE}/filter?color=red">' if path == "/filter" else ""
     ROUTES[path] = (200, page(f"{title} – тестовый сайт SEOpars", title, LOREM + body, extra_head=head), "text/html; charset=utf-8")
+
+# P-5: у /menu-a и /menu-b один текст и разные меню – полный дубль. У /h2-footer-a и /h2-footer-b H2 только в подвале,
+# один и тот же: это «Нет H2», а не «Первый H2 повторяется». В /all-in-header весь текст в <header>: посчитан целиком, а не «0 слов».
+# В /header-in-main H1 и вступление в <header> внутри <main> – это текст.
+def custom(title, body):
+    return (200, f'''<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>{title} – тестовый сайт SEOpars</title>
+<meta name="description" content="Описание страницы тестового сайта SEOpars для проверки парсера, достаточно длинное."></head>
+<body>{body}</body></html>''', "text/html; charset=utf-8")
+
+FOOTER_H2 = '<footer><h2>Подпишитесь на рассылку</h2><p>Письма раз в неделю</p><a href="/about/">О компании</a></footer>'
+SAME_TEXT = f"<main><h1>Один текст</h1>{lorem('Один текст')}<h2>Условия</h2></main>"
+ROUTES["/menu-a"] = custom("Первая страница с одним текстом", f'<nav><a href="/">Главная</a> <a href="/about/">О компании</a></nav>{SAME_TEXT}')
+ROUTES["/menu-b"] = custom("Вторая страница с одним текстом",
+    '<nav><a href="/">Главная</a> <a href="/catalog/phones">Телефоны</a> <a href="/каталог/">Весь каталог товаров</a></nav>' + SAME_TEXT + FOOTER_H2)
+for x in "ab":
+    ROUTES[f"/h2-footer-{x}"] = custom(f"H2 только в подвале, страница {x}",
+        f'<nav><a href="/">Главная</a></nav><main><h1>H2 только в подвале, страница {x}</h1>{lorem(x)}</main>{FOOTER_H2}')
+ROUTES["/all-in-header"] = custom("Вся страница в header",
+    f'<header><a href="/">Главная</a><h1>Вся страница в header</h1>{lorem("всё в шапке")}<h2>Раздел внутри header</h2></header>')
+ROUTES["/header-in-main"] = custom("Шапка статьи внутри main",
+    f'<nav><a href="/">Главная</a></nav><main><header><h1>Шапка статьи</h1><p>Вступление из пяти слов здесь</p></header>{lorem("статья")}<h2>Раздел статьи</h2></main>')
+
+# P-747-7: 30 предложений по 10 слов, у /near-b другое одно – семнадцатое. У /near-clean текст той же длины, но свой.
+def sentences(seed):
+    r = random.Random(seed)
+    return [(" ".join(r.choice(WORDS) for _ in range(10))).capitalize() + "." for _ in range(30)]
+
+NEAR_A = sentences("почти дубль")
+NEAR_B = NEAR_A[:16] + ["Этого предложения на соседней странице нет, остальные двадцать девять одинаковые."] + NEAR_A[17:]
+for path, title, text in [("/near-a", "Почти дубль: первая страница", NEAR_A), ("/near-b", "Почти дубль: вторая страница", NEAR_B),
+                          ("/near-clean", "Свой текст из тридцати предложений", sentences("свой текст"))]:
+    ROUTES[path] = (200, page(f"{title} – тестовый сайт SEOpars", "Условия доставки" if path != "/near-clean" else title,
+        "<p>" + " ".join(text) + "</p>", h2="Сроки" if path != "/near-clean" else "Раздел со своим текстом"), "text/html; charset=utf-8")
+
+# P-747-9: якорь есть на /about/, на своей странице – id, <a name> и id кириллицей; не якоря – #, #top, #:~:text= и команды скриптам.
+ANCHORS_OK = '''<h2 id="razdel">Раздел</h2><a name="old-style"></a><p id="доставка">Доставка</p>
+<a href="/about/#est">Якорь есть</a> <a href="#razdel">Раздел</a> <a href="#old-style">Старый якорь</a> <a href="#%D0%B4%D0%BE%D1%81%D1%82%D0%B0%D0%B2%D0%BA%D0%B0">Доставка</a>
+<a href="#">Наверх</a> <a href="#top">Наверх</a> <a href="#!/tab">Вкладка</a> <a href="#popup:form">Заявка</a> <a href="/about/#:~:text=слово">Цитата</a>'''
+ROUTES["/anchors-clean"] = (200, page("Якоря без ошибок – тестовый сайт SEOpars", "Якоря без ошибок", LOREM + ANCHORS_OK, h2=False), "text/html; charset=utf-8")
+ROUTES["/anchors-broken"] = (200, page("Битые якоря – тестовый сайт SEOpars", "Битые якоря", LOREM + ANCHORS_OK.replace(">Раздел</h2>", ">Раздел с битым оглавлением</h2>")
+    + '<a href="/about/#net-takogo">Якоря нет</a> <a href="#staryj-razdel">Пункт оглавления</a>', h2=False), "text/html; charset=utf-8")
 
 # № 112: без <head> и <body> — HTML это разрешает, проверка отмечает.
 ROUTES["/no-head-body"] = (200, f"""<!doctype html><html lang="ru"><meta charset="utf-8">

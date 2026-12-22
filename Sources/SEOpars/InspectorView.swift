@@ -216,7 +216,8 @@ struct SummaryPane: View {
         if let tw = h.twitterCard { add("Twitter Card", tw) }
         if let refresh = h.metaRefresh, let summary = h.metaRefreshSummary { add("Meta refresh", "\(summary)\nв коде: \(refresh)") }
         if let markup = h.headMarkupSummary { add("Разметка head", markup) }
-        add("Слов", "\(h.wordCount)")
+        add("Слов", h.wordsSummary)
+        if let near = m?.nearDuplicate { add("Почти дубль", "\(near.percent) % текста – \(session.displayURL(near.page))") }
         add("Хеш текста", h.contentHash)
         add("Картинки", "\(h.imagesCount), без alt: \(h.imagesWithoutAlt), пустой alt: \(h.imagesEmptyAlt), alt длиннее \(t.altMax): \(h.longAltCount(max: t.altMax))")
         if !h.imagesWithoutAltSamples.isEmpty { add("Без alt", h.imagesWithoutAltSamples.prefix(5).joined(separator: "\n")) }
@@ -270,6 +271,8 @@ struct HeadingsPane: View {
                             if prev > 0, h.level > prev + 1 {
                                 Text("пропуск уровня: H\(prev) → H\(h.level)").font(.caption).foregroundStyle(StatusColor.warning)
                             }
+                            // Почему у страницы с H2 в подвале «Нет H2» (P-5).
+                            if h.excluded == true { Text("вне области контента").font(.caption).foregroundStyle(.secondary) }
                         }
                         .padding(.leading, CGFloat(max(0, h.level - 1)) * 18)
                     }

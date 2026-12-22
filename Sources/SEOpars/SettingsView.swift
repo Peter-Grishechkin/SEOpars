@@ -48,6 +48,7 @@ struct SettingsView: View {
                     LinesEditor(title: "Обходить только", lines: $config.includePatterns, placeholder: "/blog/")
                     LinesEditor(title: "Игнорировать параметры (* в конце — по префиксу)", lines: $config.ignoredParams, placeholder: "utm_*", isRegex: false)
                 }
+                ContentAreaSection(exclusion: $config.contentExclusion)
                 ZoneRulesSection(rules: $config.zoneRules)
                 ThresholdsSection(thresholds: $config.thresholds)
             }
@@ -82,6 +83,43 @@ extension CrawlConfig {
         self.startURL = startURL
         self.mode = mode
         self.listURLs = listURLs
+    }
+}
+
+/// Область контента (P-5): что не считать текстом страницы, и проверка на вставленном HTML.
+struct ContentAreaSection: View {
+    @Binding var exclusion: ContentExclusion
+    @State private var sample = ""
+    @State private var showPreview = false
+
+    var body: some View {
+        Section("Область контента: что не считать текстом страницы") {
+            LinesEditor(title: "Теги, по одному в строке", lines: $exclusion.tags, placeholder: "nav\nheader\nfooter", isRegex: false)
+            LinesEditor(title: "Классы", lines: $exclusion.classes, placeholder: "elementor-location-footer", isRegex: false)
+            LinesEditor(title: "id", lines: $exclusion.ids, placeholder: "cookie-banner", isRegex: false)
+            if let bad = exclusion.invalidName {
+                Text("Нужно имя, а не селектор: \(bad)").font(.caption).foregroundStyle(StatusColor.error)
+            }
+            Text("По тексту без этих блоков считаются слова, полные и почти дубли, «Нет H2» и «Первый H2 повторяется». <header> и <footer> внутри <main> и <article> остаются в тексте, названные классом или id исключаются везде. Если вне блоков текста нет, страница считается целиком. Настройка действует только на новый обход: в готовом числа не пересчитываются.")
+                .font(.caption).foregroundStyle(.secondary)
+            DisclosureGroup(isExpanded: $showPreview) {
+                TextEditor(text: $sample)
+                    .font(.system(.callout, design: .monospaced))
+                    .frame(height: 90)
+                    .accessibilityLabel("HTML для проверки области контента")
+                if sample.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text("Вставьте HTML страницы – появятся число слов и первый H2.").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    let info = HTMLAnalyzer.parse(sample, exclusion: exclusion).info
+                    LabeledContent("Слов", value: info.wordsSummary)
+                    LabeledContent("Первый H2", value: info.firstH2.map { $0.isEmpty ? "(пусто)" : $0 } ?? "нет")
+                }
+            } label: {
+                // Действие на подписи – как у «Зон ссылок» ниже: без него блок не раскрыть «Универсальным доступом».
+                Text("Проверить на вставленном HTML")
+                    .accessibilityAction { showPreview.toggle() }
+            }
+        }
     }
 }
 
@@ -191,6 +229,8 @@ struct ThresholdsSection: View {
             Stepper("Внутренних исходящих ссылок: до \(thresholds.outInternalMax)", value: $thresholds.outInternalMax, in: 50...10_000, step: 50)
             Stepper("Внешних исходящих ссылок: до \(thresholds.outExternalMax)", value: $thresholds.outExternalMax, in: 1...500)
             Stepper("Адрес: до \(thresholds.urlMax) символов", value: $thresholds.urlMax, in: 20...2000, step: 5)
+            Stepper("Почти дубли текста: сходство от \(thresholds.nearDuplicatePercent) %", value: $thresholds.nearDuplicatePercent, in: 80...99)
+            Toggle("Почти дубли – только среди индексируемых страниц", isOn: $thresholds.nearDuplicateIndexableOnly)
             LinesEditor(title: "Неинформативные анкоры, по одной фразе в строке", lines: $thresholds.nonDescriptiveAnchors, placeholder: "подробнее\nread more", isRegex: false)
         }
     }
@@ -267,6 +307,9 @@ struct ThresholdsSheet: View {
                     LabeledContent("Робот", value: config.userAgentPreset.title)
                     LabeledContent("robots.txt", value: config.respectRobots ? "учитывается" : "игнорируется")
                     LabeledContent("Sitemap", value: config.useSitemap ? (config.sitemapURL.isEmpty ? "авто" : config.sitemapURL) : "не загружается")
+                    if let whole = session.data.countsWholeText {
+                        LabeledContent("Не считается текстом", value: whole ? "ничего: слова – по всей странице" : config.contentExclusion.summary)
+                    }
                     if !config.excludePatterns.isEmpty { LabeledContent("Исключить", value: config.excludePatterns.joined(separator: ", ")) }
                     if !config.includePatterns.isEmpty { LabeledContent("Только", value: config.includePatterns.joined(separator: ", ")) }
                     Text("Чтобы обойти сайт с другими границами, роботом или фильтрами, начните новый обход (⌘N): настройки этого подставятся.")
@@ -312,6 +355,10 @@ struct ExportMenu: View {
                 Export.save(name: "links.csv") { try Export.writeLinks(data, display: display, delimiter: d, to: $0) }
             }
             Button("Редиректы") { Export.save(session.redirectRows, columns: CSVColumns.redirects, name: "redirects.csv") }
+            Button("Цепочки редиректов и canonical") {
+                let (data, analysis, d) = (session.data, session.analysis, Export.delimiter)
+                Export.save(name: "chains.csv") { try CSVWriter.write(ChainRow.build(data, analysis), columns: CSVColumns.chains, delimiter: d, to: $0) }
+            }
             Button("Проблемы") {
                 let (lines, d) = (Export.issueLines(session), Export.delimiter)
                 Export.save(name: "issues.csv") { try CSVWriter.write(lines, columns: Export.issueColumns, delimiter: d, to: $0) }
@@ -402,6 +449,7 @@ enum Export {
         let folder = dir.appendingPathComponent(datedName("\(host).csv").replacingOccurrences(of: ".csv", with: ""), isDirectory: true)
         let (d, pageColumns) = (delimiter, pageColumns(session))
         let (rows, redirects, data, display, issues) = (session.rows, session.redirectRows, session.data, session.displayURLs(), issueLines(session))
+        let analysis = session.analysis
         Task {
             do {
                 try await Task.detached(priority: .userInitiated) {
@@ -412,6 +460,7 @@ enum Export {
                     try CSVColumns.writeHeadingOutline(data, delimiter: d, to: folder.appendingPathComponent("headings-outline.csv"))
                     try writeLinks(data, display: display, delimiter: d, to: folder.appendingPathComponent("links.csv"))
                     try CSVWriter.write(redirects, columns: CSVColumns.redirects, delimiter: d, to: folder.appendingPathComponent("redirects.csv"))
+                    try CSVWriter.write(ChainRow.build(data, analysis), columns: CSVColumns.chains, delimiter: d, to: folder.appendingPathComponent("chains.csv"))
                     try CSVWriter.write(issues, columns: issueColumns, delimiter: d, to: folder.appendingPathComponent("issues.csv"))
                 }.value
                 NSWorkspace.shared.activateFileViewerSelecting([folder])

@@ -26,6 +26,8 @@ let usage = """
   --no-sitemap       не читать sitemap.xml
   --sitemap URL      адрес sitemap вместо указанного в robots.txt
   --exclude REGEX    пропускать адреса по регулярному выражению, можно несколько раз
+  --content-exclude LIST                что не считать текстом страницы: теги, .классы и #id через запятую
+                                        («\(defaults.contentExclusion.summary)»), "" – считать весь текст
   --list FILE        обойти адреса из файла, по одному в строке; адрес тогда не нужен
   --out FILE         файл обхода; без ключа – новый .seocrawl в текущей папке
   --csv DIR          после обхода выгрузить CSV в папку
@@ -125,6 +127,12 @@ func report(_ file: URL, csvDir: String?, weightsList: String? = nil) throws {
     let indexable = a.metrics.values.filter { $0.indexability.isIndexable }.count
     print("\nФайл: \(file.path)")
     print("Страниц: \(data.pages.count), индексируются: \(indexable), ссылок: \(data.links.count), URL в sitemap: \(data.sitemapIds.count), в очереди: \(stored.queue.filter { data.pageIndex[$0.id] == nil }.count)")
+    // Обход до 2026-12-21 считал слова по всему тексту, хотя настройка у него читается как обычная.
+    if let whole = data.countsWholeText {
+        let kept = data.pages.count { $0.html?.contentAreaIsEmpty == true }
+        print("Слова и дубли текста: " + (whole ? "по всему тексту страницы" : "без \(data.config.contentExclusion.summary)")
+            + (kept > 0 ? "; страниц, где весь текст в этих блоках и посчитан целиком: \(kept)" : ""))
+    }
     if let pr = a.pageRank {
         let l = pr.leaks
         func pct(_ v: Double) -> String { String(format: "%.1f %%", v * 100) }
@@ -156,6 +164,7 @@ func report(_ file: URL, csvDir: String?, weightsList: String? = nil) throws {
     let links = data.links.indices.lazy.map { LinkRow.make($0, data.links[$0], data, display: display) }
     try CSVWriter.write(links, columns: CSVColumns.links, to: out.appendingPathComponent("links.csv"))
     try CSVWriter.write(RedirectRow.build(data, a), columns: CSVColumns.redirects, to: out.appendingPathComponent("redirects.csv"))
+    try CSVWriter.write(ChainRow.build(data, a), columns: CSVColumns.chains, to: out.appendingPathComponent("chains.csv"))
     struct IssueLine { var issue: String; var severity: String; var url: String; var fix: String; var details: String }
     let details = IssueDetails(data, a)
     var lines: [IssueLine] = []
@@ -189,6 +198,12 @@ do {
             // Crawler молча отбрасывает выражение с ошибкой.
             if (try? NSRegularExpression(pattern: ex)) == nil { fail("Ошибка в регулярном выражении --exclude: \(ex)\(helpHint)") }
             cfg.excludePatterns.append(ex)
+        }
+        if let list = option("--content-exclude") {
+            cfg.contentExclusion = ContentExclusion(list: list)
+            if let bad = cfg.contentExclusion.invalidName {
+                fail("Неверное значение --content-exclude: \(bad). Нужны имена тегов, .классы и #id через запятую, а не селекторы.\(helpHint)")
+            }
         }
         if let listFile = option("--list") {
             cfg.mode = .list

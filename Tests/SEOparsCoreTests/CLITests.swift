@@ -70,6 +70,8 @@ import Testing
         (["crawl", "https://example.com/", "--ua", "custom"], "Неверное значение --ua: custom"),
         (["crawl", "https://example.com/", "--scope", "foo"], "Неверное значение --scope: foo. Допустимые: host, subdomains, subfolder."),
         (["crawl", "https://example.com/", "--exclude", "/ok/", "--exclude", "(amp"], "Ошибка в регулярном выражении --exclude: (amp"),
+        (["crawl", "https://example.com/", "--content-exclude", "nav, div > a"], "Неверное значение --content-exclude: div > a"),
+        (["crawl", "https://example.com/", "--content-exclude", "", "--foo"], "Неизвестный ключ: --foo"),
         (["crawl", "--list", "нет.txt"], "Не читается список адресов: нет.txt"),
         // Файла обхода нет, а ошибка – про ключ: значит, ключи проверены до его открытия.
         (["resume", "nope.seocrawl", "--delay", "abc"], "Неверное значение --delay: abc"),

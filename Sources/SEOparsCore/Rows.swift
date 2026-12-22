@@ -239,6 +239,55 @@ public struct RedirectRow: Identifiable, Sendable, Hashable {
     }
 }
 
+/// Строка таблицы цепочек (P-747-8): весь путь от адреса до конечной страницы, шаги – редиректы и canonical.
+/// Строка есть у каждого редиректа и у каждой страницы, canonical которой ведёт на другой адрес.
+public struct ChainRow: Identifiable, Sendable, Hashable {
+    public var id: Int32
+    public var url: String
+    /// «/old-page → 301 → /redirect-step → 302 → /about/», адреса своего сайта – путём.
+    public var path: String
+    public var redirects: Int
+    public var canonicals: Int
+    public var finalURL: String
+    /// 0 – конечный адрес не загружался.
+    public var finalStatus: Int
+    public var loop: String
+    public var inlinks: Int
+
+    public static func build(_ data: CrawlData, _ a: CrawlAnalysis) -> [ChainRow] {
+        let origin = data.startId.flatMap { CrawlScope.origin(of: data.url($0)) }.map(URLNormalizer.display) ?? ""
+        func short(_ url: String) -> String { URLNormalizer.pathDisplay(URLNormalizer.display(url), origin: origin) }
+        /// Шаг со страницы: подпись и адрес, id – если адрес известен обходу.
+        func step(_ p: PageRecord) -> (label: String, url: String, id: Int32?)? {
+            if p.isRedirect {
+                guard let url = p.redirectTo.map(data.url) ?? p.redirectURL else { return nil }
+                return (String(p.statusCode), url, p.redirectTo)
+            }
+            guard p.isContentPage, let ct = a.metrics[p.id]?.canonicalTarget, ct != p.id else { return nil }
+            return ("canonical", data.url(ct), ct)
+        }
+        return data.pages.compactMap { start in
+            guard step(start) != nil else { return nil }
+            var row = ChainRow(id: start.id, url: URLNormalizer.display(start.url), path: short(start.url), redirects: 0, canonicals: 0,
+                               finalURL: "", finalStatus: 0, loop: "", inlinks: a.metrics[start.id]?.inlinks ?? 0)
+            var visited: Set<Int32> = [start.id]
+            var last: (url: String, page: PageRecord?) = (start.url, start)
+            while let p = last.page, let next = step(p) {
+                row.path += " → \(next.label) → \(short(next.url))"
+                if p.isRedirect { row.redirects += 1 } else { row.canonicals += 1 }
+                last = (next.url, next.id.flatMap(data.page))
+                if let id = next.id, !visited.insert(id).inserted {
+                    row.loop = "петля"
+                    break
+                }
+            }
+            row.finalURL = URLNormalizer.display(last.url)
+            row.finalStatus = last.page?.statusCode ?? 0
+            return row
+        }
+    }
+}
+
 // MARK: - CSV
 
 public struct CSVColumn<Row>: Sendable {
@@ -393,6 +442,17 @@ public enum CSVColumns {
         .init("Конечный URL") { $0.finalURL },
         .init("Код конечного") { $0.finalStatus == 0 ? "" : String($0.finalStatus) },
         .init("Шагов") { String($0.hops) },
+        .init("Петля") { $0.loop },
+        .init("Входящие") { String($0.inlinks) },
+    ]
+
+    public static let chains: [CSVColumn<ChainRow>] = [
+        .init("URL") { $0.url },
+        .init("Цепочка") { $0.path },
+        .init("Редиректов") { String($0.redirects) },
+        .init("Canonical") { String($0.canonicals) },
+        .init("Конечный URL") { $0.finalURL },
+        .init("Код конечного") { $0.finalStatus == 0 ? "" : String($0.finalStatus) },
         .init("Петля") { $0.loop },
         .init("Входящие") { String($0.inlinks) },
     ]

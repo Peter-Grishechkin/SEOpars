@@ -106,6 +106,9 @@ public actor Crawler {
     private let includeRes: [NSRegularExpression]
     private let excludeRes: [NSRegularExpression]
     private let skipExtensions: Set<String>
+    /// Область контента (P-5). `nil` – обход начат до 2026-12-21: слова и хеши в нём по всему тексту, и продолжение считает
+    /// так же, иначе страницы одного обхода нельзя было бы сравнить.
+    nonisolated let contentExclusion: ContentExclusion?
 
     private var urlIds: [String: Int32] = [:]
     private var urlList: [String] = []
@@ -161,6 +164,7 @@ public actor Crawler {
         includeRes = config.includePatterns.compactMap { $0.isEmpty ? nil : try? NSRegularExpression(pattern: $0) }
         excludeRes = config.excludePatterns.compactMap { $0.isEmpty ? nil : try? NSRegularExpression(pattern: $0) }
         skipExtensions = Set(config.skipExtensions.map { $0.lowercased() })
+        contentExclusion = restored?.pages.contains { $0.html != nil && $0.html?.totalWords == nil } == true ? nil : config.contentExclusion
 
         scope = CrawlScope(kind: config.scope, startURLs: Self.startURLs(config))
 
@@ -548,7 +552,7 @@ public actor Crawler {
 
         let res = await fetchPage(url)
         if await retryRateLimited(job, res) { return }
-        let (record, links) = Self.buildRecord(job: job, url: url, res: res, zoneRules: config.zoneRules)
+        let (record, links) = Self.buildRecord(job: job, url: url, res: res, zoneRules: config.zoneRules, exclusion: contentExclusion)
         await complete(job, record, links)
     }
 
@@ -637,10 +641,13 @@ public actor Crawler {
         var rel: RelFlags
         var kind: LinkKind
         var zone: LinkZone
+        /// Якорь из адреса (P-747-9), если его есть что проверять.
+        var fragment: String?
     }
 
     /// Превращает ответ сервера в запись страницы и список ссылок. Без состояния — тестируется отдельно.
-    static func buildRecord(job: Job, url: URL, res: FetchResult, zoneRules: [ZoneRule] = []) -> (PageRecord, [ResolvedLink]) {
+    static func buildRecord(job: Job, url: URL, res: FetchResult, zoneRules: [ZoneRule] = [],
+                            exclusion: ContentExclusion? = nil) -> (PageRecord, [ResolvedLink]) {
         var rec = PageRecord(id: job.item.id, url: job.url, state: res.error == nil ? .fetched : .failed)
         rec.statusCode = res.statusCode
         rec.error = res.error
@@ -673,16 +680,23 @@ public actor Crawler {
             let (text, charset) = HTMLTextDecoder.decode(res.body, contentType: res.contentType, truncated: res.truncated)
             rec.charset = charset
             if ct.isEmpty { rec.contentType = "text/html" }
-            let parsed = HTMLAnalyzer.parse(text, zoneRules: zoneRules)
+            let parsed = HTMLAnalyzer.parse(text, zoneRules: zoneRules, exclusion: exclusion)
             rec.html = parsed.info
             let base = parsed.baseHref.flatMap { URL(string: $0, relativeTo: url)?.absoluteURL } ?? url
             if let raw = parsed.info.metaRefresh, let target = HTMLAnalyzer.parseMetaRefresh(raw)?.url {
                 rec.html?.metaRefreshURL = job.normalizer.normalize(target, base: base) ?? target
             }
             for l in parsed.links {
-                if let n = job.normalizer.normalize(l.href, base: base) {
-                    links.append(ResolvedLink(url: n, anchor: l.anchor, rel: l.rel, kind: l.kind, zone: l.zone))
+                let n = job.normalizer.normalize(l.href, base: base)
+                var fragment = PageAnchors.fragment(of: l.href)
+                // Якорь этой же страницы проверяется сразу, в файл идут только те, которых на ней нет. «#x» – всегда эта страница,
+                // даже при <base href="/">: по такой ссылке обычно работает скрипт вкладок, а не переход.
+                if let f = fragment, n == job.url || (n == nil && l.href.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#")) {
+                    let link = FragmentLink(target: job.item.id, fragment: f)
+                    if !PageAnchors.contains(parsed.info.anchorIds, f), rec.html?.fragmentLinks.contains(link) == false { rec.html?.fragmentLinks.append(link) }
+                    fragment = nil
                 }
+                if let n { links.append(ResolvedLink(url: n, anchor: l.anchor, rel: l.rel, kind: l.kind, zone: l.zone, fragment: fragment)) }
             }
             // Признаки отрисовки JavaScript (2026-12-02): адреса этого же сайта из скриптов, которых нет среди ссылок
             // <a>/<area>. Обе стороны – после одной нормализации, «тот же сайт» – хост без www, как у CrawlScope.
@@ -758,11 +772,15 @@ public actor Crawler {
         var rec = record
         var linkRecords: [LinkRecord] = []
         linkRecords.reserveCapacity(links.count)
+        var fragments: Set<FragmentLink> = []
         for l in links {
             let (tid, _) = intern(l.url)
             let external = !scope.isInternal(l.url)
             linkRecords.append(LinkRecord(source: id, target: tid, anchor: l.anchor, rel: l.rel, kind: l.kind, zone: l.zone, external: external))
             if l.kind == .redirect { rec.redirectTo = tid }
+            if let f = l.fragment, !external, fragments.insert(FragmentLink(target: tid, fragment: f)).inserted {
+                rec.html?.fragmentLinks.append(FragmentLink(target: tid, fragment: f))
+            }
             guard !external, tid != id else { continue }
             switch l.kind {
             case .redirect:

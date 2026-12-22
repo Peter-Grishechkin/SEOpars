@@ -25,6 +25,10 @@ public struct Thresholds: Codable, Sendable, Equatable {
     public var outInternalMax = 1000
     public var outExternalMax = 10
     public var urlMax = 115
+    /// Почти дубль – сходство текста не меньше, % (P-747-7; значение Screaming Frog 18.4). Как считается – `TextSketch`.
+    public var nearDuplicatePercent = 90
+    /// Искать почти дубли только среди индексируемых страниц.
+    public var nearDuplicateIndexableOnly = true
     /// Неинформативные анкоры (P-747-11). Лежат здесь, а не в `CrawlConfig`: как и пороги, меняются без повторного обхода.
     public var nonDescriptiveAnchors = AnchorText.nonDescriptive
 
@@ -48,6 +52,8 @@ public struct Thresholds: Codable, Sendable, Equatable {
         outInternalMax = try c.decodeIfPresent(Int.self, forKey: .outInternalMax) ?? d.outInternalMax
         outExternalMax = try c.decodeIfPresent(Int.self, forKey: .outExternalMax) ?? d.outExternalMax
         urlMax = try c.decodeIfPresent(Int.self, forKey: .urlMax) ?? d.urlMax
+        nearDuplicatePercent = try c.decodeIfPresent(Int.self, forKey: .nearDuplicatePercent) ?? d.nearDuplicatePercent
+        nearDuplicateIndexableOnly = try c.decodeIfPresent(Bool.self, forKey: .nearDuplicateIndexableOnly) ?? d.nearDuplicateIndexableOnly
         nonDescriptiveAnchors = try c.decodeIfPresent([String].self, forKey: .nonDescriptiveAnchors) ?? d.nonDescriptiveAnchors
     }
 }
@@ -173,6 +179,9 @@ public struct CrawlConfig: Codable, Sendable, Equatable {
     public var thresholds = Thresholds()
     /// Свои правила зон ссылок: срабатывают раньше эвристики (№ 115). Применяются во время обхода.
     public var zoneRules: [ZoneRule] = []
+    /// Что не считать текстом страницы (P-5). Применяется во время обхода. В файле старше 2026-12-21 ключа нет, и читается
+    /// умолчание: оно нужно черновику и новому обходу, а начатый старый `Crawler` продолжает без исключений.
+    public var contentExclusion = ContentExclusion()
 
     public init() {}
 
@@ -209,6 +218,7 @@ public struct CrawlConfig: Codable, Sendable, Equatable {
         maxBodyBytes = try c.decodeIfPresent(Int.self, forKey: .maxBodyBytes) ?? d.maxBodyBytes
         thresholds = try c.decodeIfPresent(Thresholds.self, forKey: .thresholds) ?? d.thresholds
         zoneRules = try c.decodeIfPresent([ZoneRule].self, forKey: .zoneRules) ?? d.zoneRules
+        contentExclusion = try c.decodeIfPresent(ContentExclusion.self, forKey: .contentExclusion) ?? d.contentExclusion
     }
 
     static let defaults = CrawlConfig()
@@ -219,7 +229,9 @@ public struct CrawlConfig: Codable, Sendable, Equatable {
 public struct Heading: Codable, Sendable, Hashable {
     public var level: Int
     public var text: String
-    public init(level: Int, text: String) { self.level = level; self.text = text }
+    /// true – заголовок стоит вне области контента (P-5): в меню, шапке, подвале. `nil` – в тексте страницы или обход старше.
+    public var excluded: Bool?
+    public init(level: Int, text: String, excluded: Bool? = nil) { self.level = level; self.text = text; self.excluded = excluded }
 }
 
 public struct Hreflang: Codable, Sendable, Hashable {
@@ -244,6 +256,36 @@ public enum LinkKind: UInt8, Codable, Sendable, CaseIterable {
         case .hreflang: "hreflang"
         }
     }
+}
+
+/// Блоки, которые не считаются текстом страницы (P-5): по ним не идут слова, хеш и подпись текста, первый H2.
+/// `<header>` и `<footer>` внутри `<main>` или `<article>` остаются в тексте: темы часто держат там H1 и вступление.
+/// Названные классом или id исключаются везде.
+public struct ContentExclusion: Codable, Sendable, Equatable {
+    public var tags = ["nav", "header", "footer"]
+    public var classes: [String] = []
+    public var ids: [String] = []
+
+    public init() {}
+
+    /// Список в одну строку: «nav, footer, .menu, #cookie». Пустая строка – считать весь текст. Обратное – `summary`.
+    public init(list: String) {
+        let names = list.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        tags = names.filter { !$0.hasPrefix(".") && !$0.hasPrefix("#") }
+        classes = names.filter { $0.hasPrefix(".") }.map { String($0.dropFirst()) }
+        ids = names.filter { $0.hasPrefix("#") }.map { String($0.dropFirst()) }
+    }
+
+    public var summary: String { (tags + classes.map { "." + Self.bare($0, ".") } + ids.map { "#" + Self.bare($0, "#") }).joined(separator: ", ") }
+
+    /// Первая запись, которая ничего не исключит: селектор вместо имени («div > a», «footer.main»). Нужны имена, а не селекторы.
+    public var invalidName: String? {
+        tags.first { !$0.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") } }
+            ?? (classes + ids).first { $0.contains { $0.isWhitespace || ">,[".contains($0) } || Self.bare(Self.bare($0, "."), "#").isEmpty }
+    }
+
+    /// Имя без «.» или «#» в начале: в поле классов их пишут по привычке.
+    static func bare(_ name: String, _ mark: String) -> String { name.hasPrefix(mark) ? String(name.dropFirst()) : name }
 }
 
 /// Правило «зона ← CSS-селектор предка»: ссылка внутри элемента, подходящего под селектор, получает эту зону.
@@ -323,6 +365,17 @@ public struct RawLink: Sendable, Hashable {
     public var zone: LinkZone
 }
 
+/// Ссылка с якорем на страницу этого сайта (P-747-9). Короткие ключи: пункты меню с якорями повторяются на каждой странице.
+public struct FragmentLink: Codable, Sendable, Hashable {
+    public var target: Int32
+    /// Как в коде, без «#».
+    public var fragment: String
+
+    public init(target: Int32, fragment: String) { self.target = target; self.fragment = fragment }
+
+    enum CodingKeys: String, CodingKey { case target = "t", fragment = "f" }
+}
+
 /// Результат разбора HTML.
 public struct HTMLInfo: Codable, Sendable, Equatable {
     public var titles: [String] = []
@@ -351,8 +404,20 @@ public struct HTMLInfo: Codable, Sendable, Equatable {
     /// Какие теги стоят после него: «canonical», «meta robots».
     public var headHiddenTags: [String] = []
     public var headings: [Heading] = []
+    /// Слова в области контента (P-5). Вне исключённых блоков текста нет – слова всей страницы, см. `contentAreaIsEmpty`.
     public var wordCount = 0
     public var contentHash = ""
+    /// Слова всего видимого текста, с исключёнными блоками. `nil` – обход старше 2026-12-21, `wordCount` и хеш – по всему тексту.
+    public var totalWords: Int?
+    /// Весь текст страницы лежит в исключённых блоках: слова и хеш взяты по всей странице, чтобы не показать «0 слов».
+    /// Первый H2 и подпись – тоже, если в этих блоках и H1; иначе страницу, похоже, рисует JavaScript, и они не считаются.
+    public var contentAreaIsEmpty: Bool?
+    /// Подпись текста для поиска почти дублей (P-747-7), `TextSketch`. `nil` – текст короткий или обход старше.
+    public var textSketch: Data?
+    /// Хеши `id` и `<a name>` страницы (P-747-9), `PageAnchors`. `nil` – обход старше 2026-12-21.
+    public var anchorIds: Data?
+    /// Ссылки с якорем на страницы этого сайта, без повторов. Ссылка внутри страницы – только если такого якоря на ней нет.
+    public var fragmentLinks: [FragmentLink] = []
     /// Признаки отрисовки JavaScript (2026-12-02). `nil` – обход старше, не считалось.
     /// Исполняемые `<script>`: с src и встроенные, кроме данных JSON-LD.
     public var scriptCount: Int?
@@ -408,6 +473,11 @@ public struct HTMLInfo: Codable, Sendable, Equatable {
         headings = try c.decodeIfPresent([Heading].self, forKey: .headings) ?? []
         wordCount = try c.decodeIfPresent(Int.self, forKey: .wordCount) ?? 0
         contentHash = try c.decodeIfPresent(String.self, forKey: .contentHash) ?? ""
+        totalWords = try c.decodeIfPresent(Int.self, forKey: .totalWords)
+        contentAreaIsEmpty = try c.decodeIfPresent(Bool.self, forKey: .contentAreaIsEmpty)
+        textSketch = try c.decodeIfPresent(Data.self, forKey: .textSketch)
+        anchorIds = try c.decodeIfPresent(Data.self, forKey: .anchorIds)
+        fragmentLinks = try c.decodeIfPresent([FragmentLink].self, forKey: .fragmentLinks) ?? []
         scriptCount = try c.decodeIfPresent(Int.self, forKey: .scriptCount)
         scriptOnlyLinks = try c.decodeIfPresent(Int.self, forKey: .scriptOnlyLinks)
         anchorTargets = try c.decodeIfPresent(Int.self, forKey: .anchorTargets)
@@ -455,14 +525,22 @@ public struct HTMLInfo: Codable, Sendable, Equatable {
             }
             parts.append(s)
         }
-        parts.append("слов в HTML: \(wordCount), скриптов: \(scripts)")
+        parts.append("слов в HTML: \(totalWords ?? wordCount), скриптов: \(scripts)")
         return parts.joined(separator: "; ")
+    }
+
+    /// «120 (на всей странице 480)» – слова области контента и всего текста, если они разные (P-5).
+    public var wordsSummary: String {
+        if contentAreaIsEmpty == true { return "\(wordCount) (весь текст – в исключённых блоках, поэтому посчитан весь)" }
+        guard let totalWords, totalWords != wordCount else { return "\(wordCount)" }
+        return "\(wordCount) (на всей странице \(totalWords))"
     }
 
     public var title: String? { titles.first }
     public var description: String? { descriptions.first }
     public var h1s: [String] { headings.filter { $0.level == 1 }.map(\.text) }
-    public var firstH2: String? { headings.first { $0.level == 2 }?.text }
+    /// Первый H2 в области контента; в обходах старше 2026-12-21 – первый на странице.
+    public var firstH2: String? { headings.first { $0.level == 2 && $0.excluded != true }?.text }
 }
 
 public enum PageState: String, Codable, Sendable {

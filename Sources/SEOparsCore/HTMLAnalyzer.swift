@@ -18,7 +18,8 @@ public enum HTMLAnalyzer {
     /// Сколько строк-адресов из скриптов брать с одной страницы.
     static let maxScriptURLs = 2000
 
-    public static func parse(_ html: String, zoneRules: [ZoneRule] = []) -> Result {
+    /// `exclusion` – что не считать текстом страницы (P-5). `nil` – весь видимый текст, как в обходах старше 2026-12-21.
+    public static func parse(_ html: String, zoneRules: [ZoneRule] = [], exclusion: ContentExclusion? = nil) -> Result {
         var info = HTMLInfo()
         var links: [RawLink] = []
         var baseHref: String?
@@ -37,6 +38,22 @@ public enum HTMLAnalyzer {
         if let base = try? doc.select("base[href]").first()?.attr("href"), !base.isEmpty {
             baseHref = base
         }
+
+        // Якоря страницы (P-747-9) и блоки вне области контента (P-5) – одним проходом.
+        var anchorNames: Set<UInt16> = []
+        let isExcluded = exclusion.map(exclusionTest)
+        var excludedBlocks: [Element] = []
+        var excludedIds: Set<ObjectIdentifier> = []
+        for el in (try? doc.getAllElements())?.array() ?? [] {
+            let id = el.id()
+            if !id.isEmpty { anchorNames.insert(PageAnchors.hash(id)) }
+            if el.tagName() == "a", let name = try? el.attr("name"), !name.isEmpty { anchorNames.insert(PageAnchors.hash(name)) }
+            if let isExcluded, isExcluded(el, id), hasAncestor(el, named: ["body"]), !isInside(el, excludedIds) {
+                excludedBlocks.append(el)
+                excludedIds.insert(ObjectIdentifier(el))
+            }
+        }
+        info.anchorIds = PageAnchors.pack(anchorNames)
 
         // Смешанный контент (P-747-12): адрес с http:// или без схемы при `<base href="http://…">`. На https-странице без такого
         // base адреса `/a.png` и `//cdn/a.png` грузятся по https. Содержимое noscript и template браузер не загружает.
@@ -104,7 +121,7 @@ public enum HTMLAnalyzer {
         if let hs = try? doc.select("h1, h2, h3, h4, h5, h6") {
             for h in hs {
                 let level = Int(h.tagName().dropFirst()) ?? 0
-                info.headings.append(Heading(level: level, text: clean((try? h.text()) ?? "")))
+                info.headings.append(Heading(level: level, text: clean((try? h.text()) ?? ""), excluded: isInside(h, excludedIds) ? true : nil))
             }
         }
 
@@ -191,12 +208,37 @@ public enum HTMLAnalyzer {
 
         // Видимый текст: убираем то, что не показывается.
         _ = try? doc.select("script, style, noscript, template, svg, iframe").remove()
-        let text = (try? doc.body()?.text()) ?? ""
-        let words = text.split(whereSeparator: { $0.isWhitespace }).filter { $0.contains(where: { $0.isLetter || $0.isNumber }) }
+        func words(_ el: Element?) -> [Substring] {
+            ((try? el?.text()) ?? "").split(whereSeparator: { $0.isWhitespace }).filter { $0.contains(where: { $0.isLetter || $0.isNumber }) }
+        }
+        var excludedWords: [Substring] = []
+        for block in excludedBlocks {
+            excludedWords += words(block)
+            try? block.remove()
+        }
+        var words = words(doc.body())
+        var hasContentText = exclusion != nil
+        if exclusion != nil {
+            info.totalWords = words.count + excludedWords.count
+            // Весь текст – в исключённых блоках: «0 слов» было бы неправдой, слова и хеш – по всей странице, как до P-5.
+            if words.isEmpty, !excludedWords.isEmpty {
+                words = excludedWords
+                info.contentAreaIsEmpty = true
+                // H1 там же – значит, в <header> завёрнута сама страница, и H2 с подписью тоже по ней. Без H1 это меню и подвал
+                // страницы, которую рисует JavaScript: H2 из подвала и сходство меню о её тексте ничего не говорят.
+                if info.headings.contains(where: { $0.level == 1 && $0.excluded == true }) {
+                    for i in info.headings.indices { info.headings[i].excluded = nil }
+                } else {
+                    hasContentText = false
+                }
+            }
+        }
         info.wordCount = words.count
         let normalized = words.joined(separator: " ").lowercased()
         let digest = SHA256.hash(data: Data(normalized.utf8))
         info.contentHash = digest.prefix(12).map { String(format: "%02x", $0) }.joined()
+        // По тексту с меню подпись не считается: меню на всех страницах одно, и похожи были бы почти все.
+        if hasContentText { info.textSketch = TextSketch.make(normalized) }
 
         return Result(info: info, links: links, baseHref: baseHref, scriptURLs: scriptURLs, insecureResources: insecureResources)
     }
@@ -546,6 +588,29 @@ public enum HTMLAnalyzer {
             if r[name] == nil { r[name] = value }
         }
         return r
+    }
+
+    /// Подходит ли элемент под список исключений (P-5). `<header>` и `<footer>` внутри `<main>` и `<article>` – часть текста.
+    private static func exclusionTest(_ e: ContentExclusion) -> (Element, String) -> Bool {
+        let tags = Set(e.tags.map { $0.lowercased() })
+        let classes = Set(e.classes.map { ContentExclusion.bare($0, ".") }), ids = Set(e.ids.map { ContentExclusion.bare($0, "#") })
+        return { el, id in
+            let tag = el.tagName()
+            if tags.contains(tag), !["header", "footer"].contains(tag) || !hasAncestor(el, named: ["main", "article"]) { return true }
+            if ids.contains(id) { return true }
+            return !classes.isEmpty && ((try? el.attr("class")) ?? "").split(whereSeparator: \.isWhitespace).contains { classes.contains(String($0)) }
+        }
+    }
+
+    /// Сам элемент или его предок – из набора.
+    private static func isInside(_ el: Element, _ set: Set<ObjectIdentifier>) -> Bool {
+        guard !set.isEmpty else { return false }
+        var p: Element? = el
+        while let cur = p {
+            if set.contains(ObjectIdentifier(cur)) { return true }
+            p = cur.parent()
+        }
+        return false
     }
 
     private static func hasAncestor(_ el: Element, named names: Set<String>) -> Bool {

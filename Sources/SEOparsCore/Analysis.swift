@@ -61,6 +61,13 @@ public struct CrawlData: Sendable {
     public func page(_ id: Int32) -> PageRecord? {
         pageIndex[id].map { pages[$0] }
     }
+
+    /// Слова и хеши обхода – по всему тексту страницы, без области контента (P-5): обход старше 2026-12-21 или список исключений
+    /// пуст. `nil` – страниц с HTML ещё нет.
+    public var countsWholeText: Bool? {
+        guard let h = pages.first(where: { $0.html != nil })?.html else { return nil }
+        return h.totalWords == nil || config.contentExclusion.summary.isEmpty
+    }
 }
 
 // MARK: - Индексируемость
@@ -163,10 +170,10 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
     case brokenInternalLinks, linksToRedirects, internalNofollow, orphanPages, deepPages, fewInlinks
     case nofollowInlinksOnly, nonIndexableInlinksOnly, noInternalOutlinks
     case tooManyInternalOutlinks, tooManyExternalOutlinks, localhostLinks, protocolRelativeLinks, blankWithoutNoopener
-    case emptyAnchors, nonDescriptiveAnchors, insecureLinks
+    case emptyAnchors, nonDescriptiveAnchors, insecureLinks, brokenAnchors
     case urlUnderscore, urlDoubleSlash, urlSpace, urlRepeatedSegment, urlTooLong, urlParameters, urlInternalSearch
     case hreflangNoReturn, hreflangNoSelf, hreflangNoXDefault, hreflangTargetNon200, hreflangInvalidCode
-    case duplicateContent, lowWordCount, imagesWithoutAlt, imagesEmptyAlt, imagesLongAlt, jsRenderedContent, mixedContent
+    case duplicateContent, nearDuplicateContent, lowWordCount, imagesWithoutAlt, imagesEmptyAlt, imagesLongAlt, jsRenderedContent, mixedContent
 
     public var group: IssueGroup {
         switch self {
@@ -182,10 +189,11 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
         case .headInvalidElement, .headBodyMultiple, .headBodyMissing: .markup
         case .brokenInternalLinks, .linksToRedirects, .internalNofollow, .orphanPages, .deepPages, .fewInlinks,
              .nofollowInlinksOnly, .nonIndexableInlinksOnly, .noInternalOutlinks, .tooManyInternalOutlinks, .tooManyExternalOutlinks,
-             .localhostLinks, .protocolRelativeLinks, .blankWithoutNoopener, .emptyAnchors, .nonDescriptiveAnchors, .insecureLinks: .links
+             .localhostLinks, .protocolRelativeLinks, .blankWithoutNoopener, .emptyAnchors, .nonDescriptiveAnchors, .insecureLinks, .brokenAnchors: .links
         case .urlUnderscore, .urlDoubleSlash, .urlSpace, .urlRepeatedSegment, .urlTooLong, .urlParameters, .urlInternalSearch: .urls
         case .hreflangNoReturn, .hreflangNoSelf, .hreflangNoXDefault, .hreflangTargetNon200, .hreflangInvalidCode: .hreflang
-        case .duplicateContent, .lowWordCount, .imagesWithoutAlt, .imagesEmptyAlt, .imagesLongAlt, .jsRenderedContent, .mixedContent: .content
+        case .duplicateContent, .nearDuplicateContent, .lowWordCount, .imagesWithoutAlt, .imagesEmptyAlt, .imagesLongAlt, .jsRenderedContent,
+             .mixedContent: .content
         }
     }
 
@@ -201,7 +209,7 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
              .imagesWithoutAlt, .canonicalMultipleSame, .nofollowInlinksOnly, .nonIndexableInlinksOnly,
              .hreflangNoReturn, .hreflangNoSelf, .hreflangNoXDefault, .hreflangTargetNon200, .hreflangInvalidCode,
              .metaRefresh, .nonHTMLContentType, .headBodyMultiple, .headBodyMissing, .jsRenderedContent, .rateLimited429,
-             .tooManyInternalOutlinks, .emptyAnchors, .insecureLinks,
+             .tooManyInternalOutlinks, .emptyAnchors, .insecureLinks, .brokenAnchors, .nearDuplicateContent,
              .urlUnderscore, .urlDoubleSlash, .urlSpace, .urlRepeatedSegment, .urlInternalSearch:
             .warning
         case .descriptionTooShort, .descriptionTooLong, .h1EqualsTitle, .headingSkippedLevel, .headingBeforeH1,
@@ -284,6 +292,7 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
         case .emptyAnchors: "Внутренние ссылки с пустым анкором"
         case .nonDescriptiveAnchors: "Внутренние ссылки с неинформативным анкором"
         case .insecureLinks: "Внутренние ссылки на http:// с https-страницы"
+        case .brokenAnchors: "Ссылка на якорь #id, которого нет на странице"
         case .urlUnderscore: "Подчёркивание в адресе"
         case .urlDoubleSlash: "Двойной слэш в адресе"
         case .urlSpace: "Пробел в адресе"
@@ -292,6 +301,7 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
         case .urlParameters: "Параметры в адресе"
         case .urlInternalSearch: "Страница внутреннего поиска (?s=, /search)"
         case .duplicateContent: "Полный дубль текста"
+        case .nearDuplicateContent: "Почти дубль: текст совпадает на \(t.nearDuplicatePercent) % и больше"
         case .lowWordCount: "Меньше \(t.minWords) слов"
         case .imagesWithoutAlt: "Картинки без атрибута alt"
         case .imagesEmptyAlt: "Картинки с пустым alt"
@@ -434,6 +444,8 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
             return "Замените «подробнее» и «здесь» названием страницы, на которую ведёт ссылка: «условия доставки», а не «подробнее». На карточке в каталоге сделайте ссылкой и название товара. Список фраз меняется в «Порогах и настройках»."
         case .insecureLinks:
             return "Замените в ссылках http:// на https://: каждая такая ссылка – лишний редирект или http-копия страницы. Чаще всего адреса остаются в меню, шаблоне и текстах после переезда на https."
+        case .brokenAnchors:
+            return "Проверьте, есть ли у нужного заголовка или блока id и совпадает ли он с адресом ссылки, включая регистр. Чаще всего заголовок переименовали, а оглавление осталось старым. Если блок убрали, уберите и пункт оглавления."
         case .urlUnderscore:
             return "Google советует разделять слова в адресе дефисом, а не подчёркиванием. Новым страницам давайте адреса с дефисом. Старые меняйте только вместе с редизайном или переездом: нужен редирект 301 и правка ссылок."
         case .urlDoubleSlash:
@@ -460,8 +472,10 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
             return "Исправьте код: язык по ISO 639-1 и при необходимости регион по ISO 3166-1 через дефис — ru, en-GB, а не ru-RUS или en-UK."
         case .duplicateContent:
             return "Оставьте одну страницу, остальные склейте редиректом 301 или canonical. Если страницы должны быть разными, сделайте разным их текст."
+        case .nearDuplicateContent:
+            return "Сравните страницу с самой похожей. Если это одно и то же (цвет, размер, город без своих условий), оставьте одну, остальные склейте редиректом 301 или canonical. Если страницы нужны обе, допишите каждой свой текст: характеристики, условия, отзывы. " + guide
         case .lowWordCount:
-            return "Если страница должна приводить посетителей из поиска, добавьте полезный текст. На контактах, корзине и подобных страницах можно ничего не менять. В счёт идут и меню, и подвал. " + guide
+            return "Если страница должна приводить посетителей из поиска, добавьте полезный текст. На контактах, корзине и подобных страницах можно ничего не менять. Меню, шапка и подвал в счёт не идут – список меняется в настройках нового обхода, «Область контента». " + guide
         case .imagesWithoutAlt:
             return "Добавьте атрибут alt: у содержательной картинки — короткое описание, у декоративной — пустой alt=\"\"."
         case .imagesEmptyAlt:
@@ -482,7 +496,8 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
         // Ссылки меню и каталога лежат данными в скриптах, а ссылок <a> на странице меньше, чем таких адресов.
         if let only = h.scriptOnlyLinks, only >= 20, only > (h.anchorTargets ?? 0) { return true }
         // Пустая оболочка приложения: скрипты есть, текста почти нет. Так же выглядит заглушка защиты от роботов.
-        if let scripts = h.scriptCount, scripts > 0, h.wordCount < 10 { return true }
+        // Слова – по всей странице: меню и подвал в HTML значат, что она не пустая (P-5).
+        if let scripts = h.scriptCount, scripts > 0, h.totalWords ?? h.wordCount < 10 { return true }
         return false
     }
 
@@ -492,7 +507,7 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
         case .titleDuplicate, .descriptionDuplicate, .h1Duplicate, .h2Duplicate, .duplicateContent, .urlVariantDuplicate,
              .orphanPages, .deepPages, .fewInlinks, .brokenInternalLinks, .linksToRedirects, .canonicalToNon200,
              .redirectChain, .redirectLoop, .hreflangNoReturn, .hreflangTargetNon200,
-             .nofollowInlinksOnly, .nonIndexableInlinksOnly:
+             .nofollowInlinksOnly, .nonIndexableInlinksOnly, .brokenAnchors, .nearDuplicateContent:
             true
         default:
             false
@@ -521,6 +536,8 @@ public struct PageMetrics: Sendable, Equatable {
     public var weight: Double?
     /// Место по весу среди страниц графа, 1 – самый большой вес.
     public var weightRank: Int?
+    /// Самая похожая страница, если сходство не ниже порога (P-747-7).
+    public var nearDuplicate: NearDuplicate?
 }
 
 public struct RedirectInfo: Sendable, Equatable {
@@ -712,6 +729,10 @@ public enum CrawlAnalyzer {
             if !h.contentHash.isEmpty, h.wordCount > 0 { hashes[h.contentHash, default: []].append(p.id) }
             variants[variantKey(p.url), default: []].append(p.id)
         }
+        for (id, near) in nearDuplicates(data, pages: data.pages.indices.filter { i in
+            let p = data.pages[i]
+            return p.isContentPage && (!t.nearDuplicateIndexableOnly || a.metrics[p.id]?.indexability.isIndexable == true)
+        }) { a.metrics[id]?.nearDuplicate = near }
         func dupSet(_ m: [String: [Int32]]) -> Set<Int32> {
             Set(m.values.filter { $0.count > 1 }.flatMap { $0 })
         }
@@ -793,9 +814,8 @@ public enum CrawlAnalyzer {
                 if let firstH1 = h.headings.firstIndex(where: { $0.level == 1 }), h.headings[..<firstH1].contains(where: { $0.level > 1 }) {
                     add(.headingBeforeH1)
                 }
-                let h2 = h.headings.filter { $0.level == 2 }.map(\.text)
-                if h2.isEmpty { add(.h2Missing) }
-                if h2.contains(where: { $0.count > t.h2Max }) { add(.h2TooLong) }
+                if h.firstH2 == nil { add(.h2Missing) }
+                if h.headings.contains(where: { $0.level == 2 && $0.text.count > t.h2Max }) { add(.h2TooLong) }
                 if dupH2.contains(p.id) { add(.h2Duplicate) }
 
                 // Canonical: адреса сравниваются после нормализации, чтобы `/about/` и полный адрес были одним.
@@ -825,6 +845,7 @@ public enum CrawlAnalyzer {
                 }
 
                 if dupContent.contains(p.id) { add(.duplicateContent) }
+                if m.nearDuplicate != nil { add(.nearDuplicateContent) }
                 if dupVariants.contains(p.id) { add(.urlVariantDuplicate) }
                 if h.wordCount < t.minWords { add(.lowWordCount) }
                 if h.imagesWithoutAlt > 0 { add(.imagesWithoutAlt) }
@@ -841,6 +862,7 @@ public enum CrawlAnalyzer {
                 if m.outInternal > t.outInternalMax { add(.tooManyInternalOutlinks) }
                 if m.outExternal > t.outExternalMax { add(.tooManyExternalOutlinks) }
                 if let found = linkIssues[p.id] { for i in LinkChecks.ids where found.contains(i) { add(i) } }
+                if h.fragmentLinks.contains(where: { PageAnchors.isBroken($0, target: data.page($0.target)) }) { add(.brokenAnchors) }
                 for i in URLChecks.issues(p.url, t) { add(i) }
 
                 // Входящие считаются только в режиме «паук»: в списке URL они неполные.

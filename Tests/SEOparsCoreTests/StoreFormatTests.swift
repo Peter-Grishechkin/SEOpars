@@ -100,6 +100,11 @@ enum V1File {
         h.longestAlts = [ImageAltSample(src: "/3.png", length: 120)]
         h.insecureResources = 2
         h.insecureResourceSamples = ["http://e.ru/a.js", "http://cdn.test/b.png"]
+        h.totalWords = 400
+        h.contentAreaIsEmpty = true
+        h.textSketch = Data([0, 1, 255])
+        h.anchorIds = Data([7, 0])
+        h.fragmentLinks = [FragmentLink(target: 3, fragment: "д\"#")]
         var p = PageRecord(id: 0, url: "https://e.ru/Чай/", state: .fetched)
         p.statusCode = 200
         p.error = "пояснение"

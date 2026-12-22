@@ -108,6 +108,53 @@ enum URLChecks {
     }
 }
 
+// MARK: - Якоря (P-747-9)
+
+/// Ссылки на якорь, которого нет на странице. Якоря страницы лежат в файле обхода хешами по 2 байта: сами `id` заняли бы
+/// в десятки раз больше, а заранее не известно, на какие страницы сошлются с якорем. Совпадение хешей у разных `id`
+/// может только спрятать битый якорь: на странице с сотней `id` – один из 650, лишнего срабатывания не бывает.
+enum PageAnchors {
+    static func hash(_ name: String) -> UInt16 {
+        let h = UInt64(bitPattern: SchemaV2.key(name) ?? 0)
+        return UInt16(truncatingIfNeeded: h ^ (h >> 16) ^ (h >> 32) ^ (h >> 48))
+    }
+
+    /// «top» есть у любой страницы. Заодно запись не бывает пустой: пустую SQLite вернул бы как «не считалось».
+    static func pack(_ names: Set<UInt16>) -> Data {
+        Data(names.union([hash("top")]).sorted().flatMap { [UInt8(truncatingIfNeeded: $0), UInt8($0 >> 8)] })
+    }
+
+    /// Есть ли на странице такой якорь. Браузер ищет сначала как в коде, затем раскодированный: `#%D0%B4` находит `id="д"`.
+    static func contains(_ packed: Data?, _ fragment: String) -> Bool {
+        guard let packed else { return true }
+        func has(_ h: UInt16) -> Bool {
+            packed.withUnsafeBytes { b in stride(from: 0, to: b.count - 1, by: 2).contains { UInt16(b[$0]) | UInt16(b[$0 + 1]) << 8 == h } }
+        }
+        if has(hash(fragment)) { return true }
+        guard fragment.contains("%"), let decoded = fragment.removingPercentEncoding else { return false }
+        return has(hash(decoded))
+    }
+
+    /// Якорь из адреса ссылки или `nil`, если проверять нечего: `#`, `#top`, указатель на текст `#:~:text=…` и команды скриптам –
+    /// `#!/x`, `#/x`, `#popup:form`, `#tab=2`. Команды отличаются знаками, которых в `id` почти не бывает.
+    static func fragment(of href: String) -> String? {
+        guard let mark = href.firstIndex(of: "#") else { return nil }
+        var f = String(href[href.index(after: mark)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        f.removeAll { $0 == "\n" || $0 == "\r" || $0 == "\t" }
+        if let directive = f.range(of: ":~:") { f = String(f[..<directive.lowerBound]) }
+        let shown = f.removingPercentEncoding ?? f
+        guard !shown.isEmpty, shown.lowercased() != "top", shown.first != "!", shown.first != "/", !shown.contains(where: { $0 == ":" || $0 == "=" })
+        else { return nil }
+        return f
+    }
+
+    /// Молчит, если HTML цели не разобран, обрезан по размеру или похож на страницу, которую рисует JavaScript: там якоря не видны.
+    static func isBroken(_ link: FragmentLink, target: PageRecord?) -> Bool {
+        guard let target, target.isContentPage, !target.truncated, let h = target.html, !IssueID.looksClientRendered(h) else { return false }
+        return !contains(h.anchorIds, link.fragment)
+    }
+}
+
 // MARK: - Подробности
 
 /// Что именно нашла проверка на странице: число ссылок и цели, адреса ресурсов, повтор в адресе. Для таблицы проблемы и CSV.
@@ -137,6 +184,16 @@ public final class IssueDetails {
             let samples = p.html?.insecureResourceSamples ?? []
             let total = p.html?.insecureResources ?? 0
             return Self.list(total, samples.prefix(Self.maxShown).map(URLNormalizer.display), of: total)
+        case .nearDuplicateContent:
+            guard let near = m.nearDuplicate else { return nil }
+            return "\(near.percent) % – \(URLNormalizer.display(data.url(near.page)))"
+        case .brokenAnchors:
+            let broken = (p.html?.fragmentLinks ?? []).filter { PageAnchors.isBroken($0, target: data.page($0.target)) }
+            let shown = broken.prefix(Self.maxShown).map { l in
+                (l.target == id ? "" : URLNormalizer.display(data.url(l.target))) + "#" + (l.fragment.removingPercentEncoding ?? l.fragment)
+            }
+            return Self.list(broken.count, shown, of: broken.count)
+        case .lowWordCount: return p.html.map { "слов: \($0.wordsSummary)" }
         case .urlTooLong: return "символов: \(URLChecks.length(p.url))"
         case .urlRepeatedSegment: return "повтор: \(URLChecks.repeatedPart(CrawlScope.path(of: URLNormalizer.display(p.url))) ?? "")"
         // Закрытую страницу видно сразу: у неё исправлять нечего.

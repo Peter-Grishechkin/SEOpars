@@ -187,41 +187,80 @@ struct RedirectsView: View {
     let session: CrawlSession
     @Binding var selection: Int32?
     @State private var sortOrder: [KeyPathComparator<RedirectRow>] = []
+    @State private var showChains = false
+    @State private var chains: [ChainRow] = []
+    @State private var chainSort: [KeyPathComparator<ChainRow>] = []
+
+    private var redirectRows: [RedirectRow] { sortOrder.isEmpty ? session.redirectRows : session.redirectRows.sorted(using: sortOrder) }
+    private var chainRows: [ChainRow] { chainSort.isEmpty ? chains : chains.sorted(using: chainSort) }
 
     var body: some View {
-        var rows = session.redirectRows
-        if !sortOrder.isEmpty { rows.sort(using: sortOrder) }
-        return VStack(spacing: 0) {
+        VStack(spacing: 0) {
             HStack {
-                Text("Внутренние адреса с ответом 3xx и куда они в итоге ведут.").foregroundStyle(.secondary)
+                Picker("Таблица", selection: $showChains) {
+                    Text("Редиректы").tag(false)
+                    Text("Цепочки с canonical").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                Text(showChains ? "Весь путь от адреса до конечной страницы: редиректы и canonical на другой адрес."
+                    : "Внутренние адреса с ответом 3xx и куда они в итоге ведут.").foregroundStyle(.secondary)
                 Spacer()
-                Button {
-                    Export.save(rows, columns: CSVColumns.redirects, name: "redirects.csv")
-                } label: { Label("Экспорт таблицы", systemImage: "square.and.arrow.down") }
+                Button { export() } label: { Label("Экспорт таблицы", systemImage: "square.and.arrow.down") }
                     .help("Выгрузить эту таблицу в CSV (⌘E)")
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
-            Table(rows, selection: $selection, sortOrder: $sortOrder) {
-                TableColumn("URL", value: \RedirectRow.url) { URLCell(url: $0.url, origin: session.displayOrigin) }.width(min: 180, ideal: 300)
-                TableColumn("Код", value: \RedirectRow.status) { Text("\($0.status)").monospacedDigit().foregroundStyle(StatusColor.warning) }.width(min: 40, ideal: 50)
-                TableColumn("Куда", value: \RedirectRow.target) { URLCell(url: $0.target, origin: session.displayOrigin) }.width(min: 160, ideal: 260)
-                TableColumn("Конечный URL", value: \RedirectRow.finalURL) { URLCell(url: $0.finalURL, origin: session.displayOrigin) }.width(min: 160, ideal: 260)
-                TableColumn("Код конечного", value: \RedirectRow.finalStatus) { r in
-                    Text(r.finalStatus == 0 ? "—" : "\(r.finalStatus)").monospacedDigit()
-                        .foregroundStyle(r.finalStatus == 200 ? StatusColor.ok : .error)
-                }.width(min: 50, ideal: 70)
-                TableColumn("Шагов", value: \RedirectRow.hops) { r in
-                    Text("\(r.hops)").monospacedDigit().foregroundStyle(r.hops > 1 ? StatusColor.warning : .plain)
-                }.width(min: 40, ideal: 50)
-                TableColumn("Петля", value: \RedirectRow.loop) { Text($0.loop).foregroundStyle(StatusColor.error) }.width(min: 40, ideal: 50)
-                TableColumn("Входящие", value: \RedirectRow.inlinks) { Text("\($0.inlinks)").monospacedDigit() }.width(min: 50, ideal: 64)
-            }
+            if showChains { chainTable } else { redirectTable }
         }
-        .onChange(of: app.exportTableRequest) {
-            var rows = session.redirectRows
-            if !sortOrder.isEmpty { rows.sort(using: sortOrder) }
-            Export.save(rows, columns: CSVColumns.redirects, name: "redirects.csv")
+        .onChange(of: app.exportTableRequest) { export() }
+        .task(id: "\(showChains) \(session.revision)") {
+            guard showChains else { return }
+            let (data, analysis) = (session.data, session.analysis)
+            chains = await Task.detached(priority: .userInitiated) { ChainRow.build(data, analysis) }.value
+        }
+    }
+
+    private func export() {
+        if showChains { Export.save(chainRows, columns: CSVColumns.chains, name: "chains.csv") }
+        else { Export.save(redirectRows, columns: CSVColumns.redirects, name: "redirects.csv") }
+    }
+
+    private var chainTable: some View {
+        Table(chainRows, selection: $selection, sortOrder: $chainSort) {
+            TableColumn("URL", value: \ChainRow.url) { URLCell(url: $0.url, origin: session.displayOrigin) }.width(min: 160, ideal: 240)
+            TableColumn("Цепочка", value: \ChainRow.path) { Text($0.path).help($0.path) }.width(min: 260, ideal: 560)
+            TableColumn("Редиректов", value: \ChainRow.redirects) { r in
+                Text("\(r.redirects)").monospacedDigit().foregroundStyle(r.redirects > 1 ? StatusColor.warning : .plain)
+            }.width(min: 50, ideal: 74)
+            TableColumn("Canonical", value: \ChainRow.canonicals) { r in
+                Text("\(r.canonicals)").monospacedDigit().foregroundStyle(r.canonicals > 1 ? StatusColor.warning : .plain)
+            }.width(min: 50, ideal: 64)
+            TableColumn("Код конечного", value: \ChainRow.finalStatus) { r in
+                Text(r.finalStatus == 0 ? "–" : "\(r.finalStatus)").monospacedDigit()
+                    .foregroundStyle(r.finalStatus == 200 ? StatusColor.ok : .error)
+            }.width(min: 50, ideal: 70)
+            TableColumn("Петля", value: \ChainRow.loop) { Text($0.loop).foregroundStyle(StatusColor.error) }.width(min: 40, ideal: 50)
+            TableColumn("Входящие", value: \ChainRow.inlinks) { Text("\($0.inlinks)").monospacedDigit() }.width(min: 50, ideal: 64)
+        }
+    }
+
+    private var redirectTable: some View {
+        Table(redirectRows, selection: $selection, sortOrder: $sortOrder) {
+            TableColumn("URL", value: \RedirectRow.url) { URLCell(url: $0.url, origin: session.displayOrigin) }.width(min: 180, ideal: 300)
+            TableColumn("Код", value: \RedirectRow.status) { Text("\($0.status)").monospacedDigit().foregroundStyle(StatusColor.warning) }.width(min: 40, ideal: 50)
+            TableColumn("Куда", value: \RedirectRow.target) { URLCell(url: $0.target, origin: session.displayOrigin) }.width(min: 160, ideal: 260)
+            TableColumn("Конечный URL", value: \RedirectRow.finalURL) { URLCell(url: $0.finalURL, origin: session.displayOrigin) }.width(min: 160, ideal: 260)
+            TableColumn("Код конечного", value: \RedirectRow.finalStatus) { r in
+                Text(r.finalStatus == 0 ? "—" : "\(r.finalStatus)").monospacedDigit()
+                    .foregroundStyle(r.finalStatus == 200 ? StatusColor.ok : .error)
+            }.width(min: 50, ideal: 70)
+            TableColumn("Шагов", value: \RedirectRow.hops) { r in
+                Text("\(r.hops)").monospacedDigit().foregroundStyle(r.hops > 1 ? StatusColor.warning : .plain)
+            }.width(min: 40, ideal: 50)
+            TableColumn("Петля", value: \RedirectRow.loop) { Text($0.loop).foregroundStyle(StatusColor.error) }.width(min: 40, ideal: 50)
+            TableColumn("Входящие", value: \RedirectRow.inlinks) { Text("\($0.inlinks)").monospacedDigit() }.width(min: 50, ideal: 64)
         }
     }
 }
@@ -376,6 +415,8 @@ struct IssueDetail: View {
         case .inMultipleSitemaps: return "Файлы sitemap"
         case .jsRenderedContent: return "Признаки"
         case .mixedContent: return "Ресурсы"
+        case .nearDuplicateContent: return "Самая похожая страница"
+        case .lowWordCount: return "Слова"
         case .urlTooLong: return "Длина"
         case .urlRepeatedSegment: return "Повтор"
         default: break
@@ -403,7 +444,7 @@ struct IssueDetail: View {
             switch i {
             case .h1TooLong: return "\(r.h1) (\(r.h1.count))"
             case .h2TooLong, .h2Duplicate: return "\(r.h2) (\(r.h2.count))"
-            case .h2Missing: return "H2: \(r.h2Count)"
+            case .h2Missing: return r.h2Count == 0 ? "H2: 0" : "только в исключённых блоках: \(r.h2Count)"
             default: return r.headingIssues.isEmpty ? r.h1 : "\(r.h1) · \(r.headingIssues)"
             }
         case .responses:
@@ -437,7 +478,6 @@ struct IssueDetail: View {
         case .urls: return r.indexability
         case .content:
             switch i {
-            case .lowWordCount: return "слов: \(r.words)"
             case .imagesWithoutAlt: return "без alt: \(r.imagesWithoutAlt)"
             case .imagesEmptyAlt: return "пустой alt: \(r.imagesEmptyAlt)"
             case .imagesLongAlt: return "длинный alt: \(r.imagesLongAlt)"
@@ -471,10 +511,12 @@ enum IssueHelp {
         switch i {
         case .titleTooShort, .titleTooLong, .descriptionTooShort, .descriptionTooLong, .h1TooLong, .h2TooLong, .imagesLongAlt:
             "Пороги длины – рабочие ориентиры, а не нормы Яндекса или Google. Меняются в «Порогах и настройках»."
-        case .titleDuplicate, .descriptionDuplicate, .h1Duplicate, .duplicateContent:
+        case .titleDuplicate, .descriptionDuplicate, .h1Duplicate:
             "Сравниваются только индексируемые страницы с кодом 200. Во время обхода число растёт."
+        case .duplicateContent:
+            "Сравниваются только индексируемые страницы с кодом 200, текст – без меню, шапки и подвала: список блоков меняется в настройках нового обхода, «Область контента». В обходах до 2026-12-21 сравнивается весь текст, поэтому копии с разным меню там не найдены. Во время обхода число растёт."
         case .h2Duplicate:
-            "Сравниваются только индексируемые страницы с кодом 200. Во время обхода число растёт. Часто первым H2 оказывается заголовок блока в подвале. Если в браузере первый H2 другой, H2 текста вставляет JavaScript: SEOpars читает HTML ответа сервера, как робот без отрисовки. Проверьте страницу на вкладке «JavaScript» инспектора и посмотрите проблему «Похоже, часть содержимого рисует JavaScript»."
+            "Сравниваются только индексируемые страницы с кодом 200. Во время обхода число растёт. Берётся первый H2 вне меню, шапки и подвала – список блоков меняется в настройках нового обхода, «Область контента». В обходах до 2026-12-21 – первый H2 на странице, и часто это заголовок блока в подвале. Если в браузере первый H2 другой, H2 текста вставляет JavaScript: SEOpars читает HTML ответа сервера, как робот без отрисовки. Проверьте страницу на вкладке «JavaScript» инспектора и посмотрите проблему «Похоже, часть содержимого рисует JavaScript»."
         case .h1Missing:
             "Если в браузере H1 есть, а здесь нет – его вставляет JavaScript: SEOpars читает HTML ответа сервера, как робот без отрисовки. Проверьте страницу на вкладке «JavaScript» инспектора и посмотрите проблему «Похоже, часть содержимого рисует JavaScript»."
         case .brokenInternalLinks:
@@ -524,7 +566,13 @@ enum IssueHelp {
         case .noindex:
             "Учитываются meta robots, meta для выбранного робота и X-Robots-Tag."
         case .lowWordCount:
-            "Считается видимый текст без script, style, noscript и svg, включая меню и подвал."
+            "Считается видимый текст без script, style, noscript, svg и без меню, шапки и подвала: список блоков меняется в настройках нового обхода, «Область контента». <header> и <footer> внутри <main> и <article> – часть текста. Если вне этих блоков текста нет, страница считается целиком, это видно в колонке. В обходах до 2026-12-21 в счёт идут и меню, и подвал."
+        case .h2Missing:
+            "H2 нет в тексте страницы. Заголовки из меню, шапки и подвала не в счёт – список блоков меняется в настройках нового обхода, «Область контента». В обходах до 2026-12-21 считаются все H2 страницы."
+        case .nearDuplicateContent:
+            "Доля общего текста: текст без меню, шапки и подвала режется на тройки слов подряд, и сравнивается, сколько троек общих. Одно другое предложение из 30 – это около 95 %. Процент – оценка: обычно точна до 1–2 пунктов, а у страницы, похожей сразу на тысячи, завышена на 3–4. В колонке – самая похожая из найденных страниц: у страницы, похожей сразу на сотни, она может быть не единственной и не самой близкой, а если сходство у самого порога, часть таких страниц не отмечается. Полные дубли – в своей проверке, тексты короче 50 слов не сравниваются. Порог и «только индексируемые» меняются в «Порогах и настройках» без повторного обхода. Данные записываются с 2026-12-21, в более старых обходах проверка молчит."
+        case .brokenAnchors:
+            "Ссылки #id внутри страницы и на другие страницы этого сайта, когда на целевой странице нет ни такого id, ни <a name>. Проверяются цели, HTML которых разобран в этом обходе. Не в счёт: #, #top, указатели на текст (#:~:text=) и команды скриптам (#!…, #/…, #popup:…, #tab=…), а также страницы, которые похоже рисует JavaScript. Якорь, который добавляет скрипт, в HTML ответа сервера не виден. Данные записываются с 2026-12-21, в более старых обходах проверка молчит."
         case .blockedByRobots:
             "Адрес закрыт правилами robots.txt для выбранного робота и не загружался. Какое правило сработало — колонка «Правило robots.txt» в «Страницах»."
         case .imagesEmptyAlt:
