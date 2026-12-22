@@ -688,6 +688,10 @@ public actor Crawler {
             rec.html?.anchorTargets = anchorTargets.count
             rec.html?.scriptOnlyLinks = scriptOnly.count
             rec.html?.scriptOnlyLinkSamples = Array(scriptOnly.prefix(5))
+            // Смешанный контент бывает только на https-странице (P-747-12).
+            let insecure = job.url.hasPrefix("https://") ? parsed.insecureResources : []
+            rec.html?.insecureResources = insecure.count
+            rec.html?.insecureResourceSamples = insecure.prefix(20).map { URL(string: $0, relativeTo: base)?.absoluteString ?? $0 }
             var canonicals = parsed.info.canonicals
             if let header = res.headers["link"], let c = Self.canonicalFromLinkHeader(header) { canonicals.append(c) }
             for c in canonicals {

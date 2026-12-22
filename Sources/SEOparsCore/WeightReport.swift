@@ -5,9 +5,10 @@ import Foundation
 /// Анкоры, которые ничего не говорят о цели ссылки. Один список на всё приложение: отчёт по весам (P-18),
 /// проверка неинформативных анкоров (№ 107). Второй список не заводить.
 public enum AnchorText {
-    /// shortcut: стартовый список – предположение (SCREAMING-FROG-REVIEW-2026-11-09.md: русские фразы не выверены
-    /// на реальном сайте, английские – по образцу Screaming Frog). № 107 сделает его редактируемым в настройках.
-    public static let nonDescriptive: Set<String> = [
+    /// Список по умолчанию для `Thresholds.nonDescriptiveAnchors`: там он меняется в настройках (№ 107).
+    /// shortcut: русские фразы – предположение, на реальном сайте не выверены (SCREAMING-FROG-REVIEW-2026-11-09.md),
+    /// английские – по образцу Screaming Frog. Переделать после прогона на реальном сайте.
+    public static let nonDescriptive = [
         "здесь", "тут", "подробнее", "читать далее", "читать дальше", "читать полностью", "узнать больше",
         "узнать подробнее", "далее", "дальше", "еще", "перейти", "ссылка", "по ссылке", "нажмите здесь",
         "кликните здесь", "жми",
@@ -15,24 +16,24 @@ public enum AnchorText {
         "go", "this", "link", "this link",
     ]
 
+    static let edge = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters).union(.symbols)
+
     /// Для сравнения: нижний регистр, «ё» как «е», пробелы схлопнуты, по краям без знаков и стрелок («Подробнее →»).
     public static func normalized(_ anchor: String) -> String {
-        let edge = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters).union(.symbols)
         let words = anchor.lowercased().replacingOccurrences(of: "ё", with: "е")
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
         return words.trimmingCharacters(in: edge)
     }
 
-    public static func isEmpty(_ anchor: String) -> Bool { normalized(anchor).isEmpty }
-
-    public static func isNonDescriptive(_ anchor: String) -> Bool { nonDescriptive.contains(normalized(anchor)) }
+    /// Фразы из настроек в том же виде, что и анкоры: «Ещё…» в списке совпадёт с «еще» на странице.
+    static func phrases(_ list: [String]) -> Set<String> { Set(list.map(normalized)).subtracting([""]) }
 }
 
 extension CrawlAnalyzer {
     /// Внутренняя ссылка на `http://` при обходе `https://`-сайта (№ 111, п. 2.7). Одно правило для отчёта
-    /// по весам (P-18) и будущей проверки № 111.
+    /// по весам (P-18) и проверки `insecureLinks`. Оба адреса – из обхода, после нормализации: схема в нижнем регистре.
     public static func isInsecureLink(target: String, site: String) -> Bool {
-        target.lowercased().hasPrefix("http://") && site.lowercased().hasPrefix("https://")
+        LinkChecks.Address(target).isInsecure(from: LinkChecks.Address(site))
     }
 }
 
@@ -148,13 +149,14 @@ public enum WeightReport {
         var out: [Int32: Inbound] = [:]
         guard !wanted.isEmpty else { return out }
         let site = data.startId.map { data.url($0) } ?? data.config.startURL
+        let phrases = AnchorText.phrases(data.config.thresholds.nonDescriptiveAnchors)
         func add(_ l: LinkRecord, to target: Int32, via: Bool) {
             guard l.source != target else { return }
             var s = out[target] ?? Inbound()
             if via { s.viaRedirect += 1 } else if l.zone == .content { s.contentDonors.insert(l.source) }
             if CrawlAnalyzer.isInsecureLink(target: data.url(l.target), site: site) { s.toHTTP += 1 }
             let key = AnchorText.normalized(l.anchor)
-            if key.isEmpty { s.empty += 1 } else if AnchorText.nonDescriptive.contains(key) { s.nonDescriptive += 1 }
+            if key.isEmpty { s.empty += 1 } else if phrases.contains(key) { s.nonDescriptive += 1 }
             let shown = l.anchor.split(whereSeparator: \.isWhitespace).joined(separator: " ")
             s.anchors[key, default: (shown, 0)].count += 1
             out[target] = s

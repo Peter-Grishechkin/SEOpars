@@ -245,6 +245,7 @@ public final class CrawlStore: @unchecked Sendable {
         // Одной транзакцией: файл без версии считался бы старым.
         try store.db.transaction {
             try store.db.exec(SchemaV2.ddl)
+            try SchemaV2.addMissingColumns(store.db)
             try store.setMeta("schema", Data(String(SchemaV2.version).utf8))
             try store.setMeta("config", try store.encoder.encode(config))
             try store.setMeta("createdAt", Data(String(Date().timeIntervalSince1970).utf8))
@@ -267,6 +268,8 @@ public final class CrawlStore: @unchecked Sendable {
         if !readOnly {
             try db.exec(writerPragmas)
             if schema == 1 { try db.exec(SchemaV1.ddl) }
+            // Сначала без блокировки: во время обхода настройки сохраняются вторым соединением, колонки тогда уже есть.
+            else if try !SchemaV2.missingColumns(db).isEmpty { try db.transaction { try SchemaV2.addMissingColumns(db) } }
         }
         return CrawlStore(fileURL: url, db: db, schema: schema)
     }

@@ -18,6 +18,25 @@ enum SchemaV1 {
 enum SchemaV2 {
     static let version = 2
 
+    /// Колонки `pages`, появившиеся после выпуска v2 (0.10.0). Версия схемы прежняя: 0.10–0.13 такой файл читают и продолжают,
+    /// лишние колонки им не мешают (проверено 2026-12-21 на 0.10.0 и 0.13.0). Новую колонку добавлять только сюда, в `row` и в `page`: `addMissingColumns` создаст её
+    /// и в новом файле, и в уже существующем. NULL – обход старше колонки, проверка по ней молчит.
+    static let addedColumns = [
+        ("insecure_resources", "INTEGER"), ("insecure_resource_samples", "TEXT"),  // P-747-12
+    ]
+
+    /// Дописывает в `pages` колонки из `addedColumns`, которых в файле нет. Вызывать внутри транзакции.
+    static func addMissingColumns(_ db: SQLiteDB) throws {
+        for (name, type) in try missingColumns(db) { try db.exec("ALTER TABLE pages ADD COLUMN \(name) \(type)") }
+    }
+
+    static func missingColumns(_ db: SQLiteDB) throws -> [(String, String)] {
+        let st = try db.prepare("SELECT name FROM pragma_table_info('pages')")
+        var present: Set<String> = []
+        while try st.step() { present.insert(st.string(0) ?? "") }
+        return addedColumns.filter { !present.contains($0.0) }
+    }
+
     /// Имена таблиц v1 сохранены, а `pages.record` нет: версии до P-428 на таком файле останавливаются с ошибкой
     /// и ничего в нём не меняют.
     ///
@@ -103,6 +122,7 @@ enum SchemaV2 {
             "images_without_alt_samples": try json(h?.imagesWithoutAltSamples),
             "images_empty_alt": h?.imagesEmptyAlt, "images_empty_alt_samples": try json(h?.imagesEmptyAltSamples),
             "alt_lengths": try json(h?.altLengths), "longest_alts": try json(h?.longestAlts),
+            "insecure_resources": h?.insecureResources, "insecure_resource_samples": try json(h?.insecureResourceSamples),
 
             "url_key": key(CrawlAnalyzer.variantKey(p.url)),
             "title_length": h?.title?.count, "title_key": key(CrawlAnalyzer.key(h?.title)),
@@ -187,6 +207,8 @@ enum SchemaV2 {
         h.imagesEmptyAltSamples = try list("images_empty_alt_samples")
         h.altLengths = try list("alt_lengths")
         h.longestAlts = try list("longest_alts")
+        h.insecureResources = r.int("insecure_resources")
+        h.insecureResourceSamples = try list("insecure_resource_samples")
         p.html = h
         return p
     }
@@ -202,9 +224,12 @@ struct NamedRow {
         columns = Dictionary(uniqueKeysWithValues: st.columnNames.enumerated().map { ($0.element, Int32($0.offset)) })
     }
 
-    /// Колонки нет – ошибка в коде, а не в файле.
+    /// Колонки из `addedColumns` может не быть: файл старше неё открыт только для чтения. Нет другой – ошибка в коде, а не в файле.
     private func column(_ name: String) -> Int32? {
-        guard let c = columns[name] else { preconditionFailure("Нет колонки \(name)") }
+        guard let c = columns[name] else {
+            precondition(SchemaV2.addedColumns.contains { $0.0 == name }, "Нет колонки \(name)")
+            return nil
+        }
         return st.isNull(c) ? nil : c
     }
     func int(_ name: String) -> Int? { column(name).map(st.int) }

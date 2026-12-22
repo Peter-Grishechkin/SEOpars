@@ -11,6 +11,8 @@ public enum HTMLAnalyzer {
         public var baseHref: String?
         /// Похожие на адреса страниц строки из встроенных скриптов, как в коде (2026-12-02). Обходчик сравнит их со ссылками.
         public var scriptURLs: [String] = []
+        /// Ресурсы страницы, которые грузятся по `http://`, как в коде, без повторов (P-747-12).
+        public var insecureResources: [String] = []
     }
 
     /// Сколько строк-адресов из скриптов брать с одной страницы.
@@ -34,6 +36,22 @@ public enum HTMLAnalyzer {
 
         if let base = try? doc.select("base[href]").first()?.attr("href"), !base.isEmpty {
             baseHref = base
+        }
+
+        // Смешанный контент (P-747-12): адрес с http:// или без схемы при `<base href="http://…">`. На https-странице без такого
+        // base адреса `/a.png` и `//cdn/a.png` грузятся по https. Содержимое noscript и template браузер не загружает.
+        let insecureBase = hasScheme(baseHref ?? "", "http:")
+        var insecureResources: [String] = []
+        var seenInsecure: Set<String> = []
+        func resource(_ el: Element, _ address: String) {
+            let u = address.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard hasScheme(u, "http:") || (insecureBase && !u.isEmpty && !u.prefix(while: { !"/?#".contains($0) }).contains(":")),
+                  !seenInsecure.contains(u), !hasAncestor(el, named: ["noscript", "template"]) else { return }
+            seenInsecure.insert(u)
+            insecureResources.append(u)
+        }
+        func srcset(_ el: Element) {
+            for address in srcsetURLs((try? el.attr("srcset")) ?? "") { resource(el, address) }
         }
 
         // title: только вне svg.
@@ -74,6 +92,7 @@ public enum HTMLAnalyzer {
                 let rel = ((try? l.attr("rel")) ?? "").lowercased().split(separator: " ")
                 let href = ((try? l.attr("href")) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if rel.contains("canonical") { info.canonicals.append(href) }
+                if rel.contains("stylesheet") { resource(l, href) }
                 if rel.contains("alternate"), let lang = try? l.attr("hreflang"), !lang.isEmpty {
                     info.hreflang.append(Hreflang(lang: lang, href: href))
                 }
@@ -95,6 +114,8 @@ public enum HTMLAnalyzer {
             for img in imgs {
                 let rawSrc = (try? img.attr("src")) ?? ""
                 let src = rawSrc.isEmpty ? ((try? img.attr("data-src")) ?? "") : rawSrc
+                resource(img, src)
+                srcset(img)
                 guard img.hasAttr("alt") else {
                     info.imagesWithoutAlt += 1
                     if info.imagesWithoutAltSamples.count < 20 { info.imagesWithoutAltSamples.append(src) }
@@ -111,6 +132,13 @@ public enum HTMLAnalyzer {
             }
             info.longestAlts = Array(withAlt.sorted { $0.length > $1.length }.prefix(5))
         }
+        if let media = try? doc.select("iframe, source, video, audio") {
+            for m in media {
+                resource(m, (try? m.attr("src")) ?? "")
+                resource(m, (try? m.attr("poster")) ?? "")
+                srcset(m)
+            }
+        }
 
         // Свои правила зон: элементы, подходящие под селектор. Ошибочный селектор пропускается.
         let ruleMatches: [(LinkZone, Set<ObjectIdentifier>)] = zoneRules.compactMap { rule in
@@ -125,19 +153,17 @@ public enum HTMLAnalyzer {
                 var anchor = clean((try? a.text()) ?? "")
                 var kind = LinkKind.anchor
                 if anchor.isEmpty {
-                    if let img = try? a.select("img").first() {
+                    if let imgs = try? a.select("img"), !imgs.isEmpty() {
                         kind = .image
-                        anchor = clean((try? img.attr("alt")) ?? "")
-                    } else if let aria = try? a.attr("aria-label"), !aria.isEmpty {
-                        anchor = clean(aria)
-                    } else if let title = try? a.attr("title"), !title.isEmpty {
-                        anchor = clean(title)
+                        anchor = imgs.array().lazy.map { clean((try? $0.attr("alt")) ?? "") }.first { !$0.isEmpty } ?? ""
                     }
+                    // Свой alt бывает у <area>.
+                    for name in ["alt", "aria-label", "title"] where anchor.isEmpty { anchor = clean((try? a.attr(name)) ?? "") }
                 }
                 links.append(RawLink(
                     href: href,
                     anchor: anchor,
-                    rel: RelFlags(relAttribute: (try? a.attr("rel")) ?? ""),
+                    rel: RelFlags(relAttribute: (try? a.attr("rel")) ?? "", target: (try? a.attr("target")) ?? "", href: href),
                     kind: kind,
                     zone: zone(of: a, rules: ruleMatches)
                 ))
@@ -151,6 +177,7 @@ public enum HTMLAnalyzer {
             var executable = 0
             var seen: Set<String> = []
             for s in scripts {
+                resource(s, (try? s.attr("src")) ?? "")
                 let type = ((try? s.attr("type")) ?? "").lowercased().trimmingCharacters(in: .whitespaces)
                 if type.contains("ld+json") { continue }
                 if type.isEmpty || type.contains("javascript") || type.contains("ecmascript") || type == "module" { executable += 1 }
@@ -171,7 +198,24 @@ public enum HTMLAnalyzer {
         let digest = SHA256.hash(data: Data(normalized.utf8))
         info.contentHash = digest.prefix(12).map { String(format: "%02x", $0) }.joined()
 
-        return Result(info: info, links: links, baseHref: baseHref, scriptURLs: scriptURLs)
+        return Result(info: info, links: links, baseHref: baseHref, scriptURLs: scriptURLs, insecureResources: insecureResources)
+    }
+
+    /// `scheme` – с двоеточием, в нижнем регистре.
+    private static func hasScheme(_ address: String, _ scheme: String) -> Bool { address.prefix(scheme.count).lowercased() == scheme }
+
+    /// Адреса из `srcset` («a.jpg 1x, b.jpg 2x»). Запятая внутри адреса его не делит, как и в браузере.
+    static func srcsetURLs(_ srcset: String) -> [String] {
+        var urls: [String] = []
+        var rest = srcset[...]
+        while true {
+            rest = rest.drop { $0.isWhitespace || $0 == "," }
+            let token = rest.prefix { !$0.isWhitespace }
+            if token.isEmpty { return urls }
+            rest = rest[token.endIndex...]
+            urls.append(token.trimmingCharacters(in: ["," as Unicode.Scalar]))
+            if token.last != "," { rest = rest.drop { $0 != "," } }
+        }
     }
 
     // MARK: - Адреса в скриптах (2026-12-02)

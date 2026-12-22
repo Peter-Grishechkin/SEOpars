@@ -156,16 +156,18 @@ func report(_ file: URL, csvDir: String?, weightsList: String? = nil) throws {
     let links = data.links.indices.lazy.map { LinkRow.make($0, data.links[$0], data, display: display) }
     try CSVWriter.write(links, columns: CSVColumns.links, to: out.appendingPathComponent("links.csv"))
     try CSVWriter.write(RedirectRow.build(data, a), columns: CSVColumns.redirects, to: out.appendingPathComponent("redirects.csv"))
-    struct IssueLine { var issue: String; var severity: String; var url: String; var fix: String }
+    struct IssueLine { var issue: String; var severity: String; var url: String; var fix: String; var details: String }
+    let details = IssueDetails(data, a)
     var lines: [IssueLine] = []
     for id in IssueID.allCases {
         let fix = id.howToFix(t)
         for pid in a.issues[id] ?? [] {
-            lines.append(IssueLine(issue: id.title(t), severity: id.severity.title, url: URLNormalizer.display(data.url(pid)), fix: fix))
+            lines.append(IssueLine(issue: id.title(t), severity: id.severity.title, url: URLNormalizer.display(data.url(pid)), fix: fix,
+                                   details: details.text(id, page: pid) ?? ""))
         }
     }
     try CSVWriter.write(lines, columns: [.init("Проблема") { $0.issue }, .init("Важность") { $0.severity }, .init("URL") { $0.url },
-                                         .init("Как исправить") { $0.fix }], to: out.appendingPathComponent("issues.csv"))
+                                         .init("Как исправить") { $0.fix }, .init("Подробности") { $0.details }], to: out.appendingPathComponent("issues.csv"))
     print("CSV: \(out.path)")
 }
 

@@ -131,7 +131,7 @@ public enum IssueSeverity: Int, Sendable, Comparable, CaseIterable {
 }
 
 public enum IssueGroup: String, Sendable, CaseIterable {
-    case title, description, h1, headings, responses, indexing, markup, hreflang, links, content
+    case title, description, h1, headings, responses, indexing, markup, hreflang, links, urls, content
     public var title: String {
         switch self {
         case .markup: "Разметка HTML"
@@ -143,6 +143,7 @@ public enum IssueGroup: String, Sendable, CaseIterable {
         case .responses: "Ответы сервера"
         case .indexing: "Индексация"
         case .links: "Ссылки"
+        case .urls: "Адреса страниц"
         case .content: "Контент"
         }
     }
@@ -161,8 +162,11 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
     case headInvalidElement, headBodyMultiple, headBodyMissing
     case brokenInternalLinks, linksToRedirects, internalNofollow, orphanPages, deepPages, fewInlinks
     case nofollowInlinksOnly, nonIndexableInlinksOnly, noInternalOutlinks
+    case tooManyInternalOutlinks, tooManyExternalOutlinks, localhostLinks, protocolRelativeLinks, blankWithoutNoopener
+    case emptyAnchors, nonDescriptiveAnchors, insecureLinks
+    case urlUnderscore, urlDoubleSlash, urlSpace, urlRepeatedSegment, urlTooLong, urlParameters, urlInternalSearch
     case hreflangNoReturn, hreflangNoSelf, hreflangNoXDefault, hreflangTargetNon200, hreflangInvalidCode
-    case duplicateContent, lowWordCount, imagesWithoutAlt, imagesEmptyAlt, imagesLongAlt, jsRenderedContent
+    case duplicateContent, lowWordCount, imagesWithoutAlt, imagesEmptyAlt, imagesLongAlt, jsRenderedContent, mixedContent
 
     public var group: IssueGroup {
         switch self {
@@ -177,9 +181,11 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
              .notInSitemap, .inMultipleSitemaps: .indexing
         case .headInvalidElement, .headBodyMultiple, .headBodyMissing: .markup
         case .brokenInternalLinks, .linksToRedirects, .internalNofollow, .orphanPages, .deepPages, .fewInlinks,
-             .nofollowInlinksOnly, .nonIndexableInlinksOnly, .noInternalOutlinks: .links
+             .nofollowInlinksOnly, .nonIndexableInlinksOnly, .noInternalOutlinks, .tooManyInternalOutlinks, .tooManyExternalOutlinks,
+             .localhostLinks, .protocolRelativeLinks, .blankWithoutNoopener, .emptyAnchors, .nonDescriptiveAnchors, .insecureLinks: .links
+        case .urlUnderscore, .urlDoubleSlash, .urlSpace, .urlRepeatedSegment, .urlTooLong, .urlParameters, .urlInternalSearch: .urls
         case .hreflangNoReturn, .hreflangNoSelf, .hreflangNoXDefault, .hreflangTargetNon200, .hreflangInvalidCode: .hreflang
-        case .duplicateContent, .lowWordCount, .imagesWithoutAlt, .imagesEmptyAlt, .imagesLongAlt, .jsRenderedContent: .content
+        case .duplicateContent, .lowWordCount, .imagesWithoutAlt, .imagesEmptyAlt, .imagesLongAlt, .jsRenderedContent, .mixedContent: .content
         }
     }
 
@@ -187,19 +193,22 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
         switch self {
         case .titleMissing, .h1Missing, .client4xx, .server5xx, .connectionError, .redirectLoop,
              .brokenInternalLinks, .canonicalToNon200, .duplicateContent, .titleDuplicate, .canonicalMultipleDifferent,
-             .headInvalidElement:
+             .headInvalidElement, .localhostLinks, .mixedContent:
             .error
         case .titleTooLong, .titleTooShort, .titleMultiple, .descriptionMissing, .descriptionDuplicate,
              .descriptionMultiple, .h1Multiple, .h1Empty, .h1Duplicate, .redirectChain, .noindex,
              .nonIndexableInSitemap, .linksToRedirects, .orphanPages, .urlVariantDuplicate, .headingEmpty, .slowResponse,
              .imagesWithoutAlt, .canonicalMultipleSame, .nofollowInlinksOnly, .nonIndexableInlinksOnly,
              .hreflangNoReturn, .hreflangNoSelf, .hreflangNoXDefault, .hreflangTargetNon200, .hreflangInvalidCode,
-             .metaRefresh, .nonHTMLContentType, .headBodyMultiple, .headBodyMissing, .jsRenderedContent, .rateLimited429:
+             .metaRefresh, .nonHTMLContentType, .headBodyMultiple, .headBodyMissing, .jsRenderedContent, .rateLimited429,
+             .tooManyInternalOutlinks, .emptyAnchors, .insecureLinks,
+             .urlUnderscore, .urlDoubleSlash, .urlSpace, .urlRepeatedSegment, .urlInternalSearch:
             .warning
         case .descriptionTooShort, .descriptionTooLong, .h1EqualsTitle, .headingSkippedLevel, .headingBeforeH1,
              .redirect3xx, .canonicalOther, .blockedByRobots, .internalNofollow, .deepPages, .fewInlinks,
              .lowWordCount, .imagesEmptyAlt, .imagesLongAlt, .h1TooLong, .h2Missing, .h2TooLong, .h2Duplicate,
-             .canonicalMissing, .canonicalRelative, .noInternalOutlinks, .notInSitemap, .inMultipleSitemaps:
+             .canonicalMissing, .canonicalRelative, .noInternalOutlinks, .notInSitemap, .inMultipleSitemaps,
+             .tooManyExternalOutlinks, .protocolRelativeLinks, .blankWithoutNoopener, .nonDescriptiveAnchors, .urlTooLong, .urlParameters:
             .notice
         }
     }
@@ -267,12 +276,28 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
         case .nofollowInlinksOnly: "На страницу ведут только ссылки с nofollow"
         case .nonIndexableInlinksOnly: "На страницу ссылаются только неиндексируемые страницы"
         case .noInternalOutlinks: "Тупик: нет ссылок на другие внутренние страницы"
+        case .tooManyInternalOutlinks: "Внутренних исходящих ссылок больше \(t.outInternalMax)"
+        case .tooManyExternalOutlinks: "Внешних исходящих ссылок больше \(t.outExternalMax)"
+        case .localhostLinks: "Ссылка на localhost или 127.0.0.1"
+        case .protocolRelativeLinks: "Ссылка без протокола (//example.ru/)"
+        case .blankWithoutNoopener: "Внешняя ссылка с target=\"_blank\" без noopener или noreferrer"
+        case .emptyAnchors: "Внутренние ссылки с пустым анкором"
+        case .nonDescriptiveAnchors: "Внутренние ссылки с неинформативным анкором"
+        case .insecureLinks: "Внутренние ссылки на http:// с https-страницы"
+        case .urlUnderscore: "Подчёркивание в адресе"
+        case .urlDoubleSlash: "Двойной слэш в адресе"
+        case .urlSpace: "Пробел в адресе"
+        case .urlRepeatedSegment: "Повтор сегмента в адресе (/catalog/catalog/)"
+        case .urlTooLong: "Адрес длиннее \(t.urlMax) символов"
+        case .urlParameters: "Параметры в адресе"
+        case .urlInternalSearch: "Страница внутреннего поиска (?s=, /search)"
         case .duplicateContent: "Полный дубль текста"
         case .lowWordCount: "Меньше \(t.minWords) слов"
         case .imagesWithoutAlt: "Картинки без атрибута alt"
         case .imagesEmptyAlt: "Картинки с пустым alt"
         case .imagesLongAlt: "Alt длиннее \(t.altMax) символов"
         case .jsRenderedContent: "Похоже, часть содержимого рисует JavaScript"
+        case .mixedContent: "Смешанный контент: ресурсы по http:// на https-странице"
         }
     }
 
@@ -393,6 +418,36 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
             return "Поставьте на страницу ссылку с индексируемой страницы: из меню, раздела или похожего материала."
         case .noInternalOutlinks:
             return "Добавьте ссылки на связанные страницы: раздел, похожие товары, следующий шаг. Если ссылки строит JavaScript, проверьте, что они есть в исходном HTML."
+        case .tooManyInternalOutlinks:
+            return "Обычно столько ссылок даёт мегаменю, которое выводится на каждой странице. Оставьте в меню разделы и главные подразделы, остальное – на страницах разделов. " + guide
+        case .tooManyExternalOutlinks:
+            return "Проверьте, что все внешние ссылки нужны и ведут туда, куда надо: сквозные блоки партнёров и соцсетей, ссылки из комментариев. Рекламные пометьте rel=\"sponsored\", чужие – rel=\"ugc\". " + guide
+        case .localhostLinks:
+            return "Замените адрес рабочим или удалите ссылку: localhost и 127.0.0.1 открываются только на компьютере разработчика. Проверьте шаблон и базу – такие ссылки остаются после переноса сайта с тестовой копии."
+        case .protocolRelativeLinks:
+            return "Укажите адрес с протоколом: https://example.ru/. Без протокола ссылка берёт его у страницы, а на странице по http поведёт на http."
+        case .blankWithoutNoopener:
+            return "Добавьте rel=\"noopener\". Современные браузеры делают это сами, атрибут нужен для старых: без него открытая страница может подменить адрес вкладки, из которой её открыли."
+        case .emptyAnchors:
+            return "Впишите в ссылку текст, а картинке-ссылке – alt: по ним поисковик понимает, о чём страница, на которую она ведёт. У ссылки-иконки можно задать aria-label. Пустую ссылку без картинки удалите."
+        case .nonDescriptiveAnchors:
+            return "Замените «подробнее» и «здесь» названием страницы, на которую ведёт ссылка: «условия доставки», а не «подробнее». На карточке в каталоге сделайте ссылкой и название товара. Список фраз меняется в «Порогах и настройках»."
+        case .insecureLinks:
+            return "Замените в ссылках http:// на https://: каждая такая ссылка – лишний редирект или http-копия страницы. Чаще всего адреса остаются в меню, шаблоне и текстах после переезда на https."
+        case .urlUnderscore:
+            return "Google советует разделять слова в адресе дефисом, а не подчёркиванием. Новым страницам давайте адреса с дефисом. Старые меняйте только вместе с редизайном или переездом: нужен редирект 301 и правка ссылок."
+        case .urlDoubleSlash:
+            return "Найдите, где адрес собирается с лишним слэшем (шаблон ссылки, базовый адрес в настройках), исправьте ссылки и поставьте редирект 301 на адрес с одним слэшем."
+        case .urlSpace:
+            return "Уберите пробел или замените его дефисом и поставьте редирект 301 со старого адреса. Часто пробел попадает в адрес из названия файла или из конца ссылки в тексте."
+        case .urlRepeatedSegment:
+            return "Проверьте, откуда взялся адрес: обычно в ссылке нет слэша в начале, и «catalog/» на странице /catalog/ ведёт на /catalog/catalog/. Поставьте полный путь, а лишний адрес пусть отдаёт 404 или редирект 301."
+        case .urlTooLong:
+            return "Для новых страниц делайте адреса короче: раздел и суть, без повтора всего заголовка. Работающий адрес ради длины не меняйте. " + guide
+        case .urlParameters:
+            return "Если это фильтр, сортировка или метка, поставьте canonical на адрес без параметров, а для Яндекса опишите параметр в Clean-param. Страницу фильтра, которая нужна в поиске, переведите на обычный адрес. Параметр, который ничего не меняет, добавьте в «Игнорировать параметры» в настройках обхода."
+        case .urlInternalSearch:
+            return "Закройте страницы поиска от индексации (noindex или robots.txt) и уберите на них ссылки. Нужную для поиска подборку сделайте обычной страницей раздела. Если страница уже закрыта, ничего делать не нужно."
         case .hreflangNoReturn:
             return "Добавьте на страницу-перевод hreflang обратно на эту страницу: каждая языковая версия перечисляет все версии, включая себя."
         case .hreflangNoSelf:
@@ -415,6 +470,8 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
             return "Сократите alt до короткого описания картинки, без перечня ключевых слов. " + guide
         case .jsRenderedContent:
             return "Откройте страницу в браузере и сравните с исходным кодом (Cmd+Option+U в Safari и Chrome). То, что есть только в браузере – H1, текст, меню, ссылки на товары, – рисует JavaScript: SEOpars и роботы, которые не выполняют скрипты, этого не видят. Отдавайте H1, основной текст и ссылки меню и каталога в HTML ответа сервера (серверная отрисовка или пререндеринг), а кнопку «Показать ещё» дополните ссылками на страницы пагинации."
+        case .mixedContent:
+            return "Замените http:// на https:// в адресах картинок, скриптов и стилей. Если чужой сервер не отвечает по https, перенесите файл к себе. Адреса чаще всего остаются в шаблоне и в текстах после переезда на https, а у всех файлов сразу – из-за <base href=\"http://…\">."
         }
     }
 
@@ -540,6 +597,12 @@ public enum CrawlAnalyzer {
         /// и страницы, у которых есть внутренняя ссылка на другую страницу (ссылка на себя тупик не отменяет).
         var followedTargets: Set<Int32> = []
         var linksToOthers: Set<Int32> = []
+        /// Проверки по отдельным ссылкам (P-12, P-747-11, P-747-12): что нужно от каждого адреса, разобранные анкоры, итог по страницам.
+        let linkChecks = LinkChecks(data.config)
+        let addresses = data.urls.map(LinkChecks.Address.init)
+        func address(_ id: Int32) -> LinkChecks.Address { addresses.indices.contains(Int(id)) ? addresses[Int(id)] : LinkChecks.Address("") }
+        var anchorIssues: [String: IssueID?] = [:]
+        var linkIssues: [Int32: Set<IssueID>] = [:]
         for (i, l) in data.links.enumerated() {
             a.outlinks[l.source, default: []].append(i)
             a.inlinks[l.target, default: []].append(i)
@@ -556,6 +619,9 @@ public enum CrawlAnalyzer {
                 continue
             case .anchor, .image:
                 break
+            }
+            for i in linkChecks.issues(l, source: address(l.source), target: address(l.target), anchors: &anchorIssues) {
+                linkIssues[l.source, default: []].insert(i)
             }
             if l.external {
                 a.metrics[l.source]?.outExternal += 1
@@ -766,11 +832,16 @@ public enum CrawlAnalyzer {
                 if h.longAltCount(max: t.altMax) > 0 { add(.imagesLongAlt) }
                 // В обходах старше 2026-12-02 признаков нет (nil) – проверка молчит.
                 if IssueID.looksClientRendered(h) { add(.jsRenderedContent) }
+                if (h.insecureResources ?? 0) > 0 { add(.mixedContent) }
 
                 if m.brokenOutlinks > 0 { add(.brokenInternalLinks) }
                 if m.redirectOutlinks > 0 { add(.linksToRedirects) }
                 if m.nofollowOutlinks > 0 { add(.internalNofollow) }
                 if !linksToOthers.contains(p.id) { add(.noInternalOutlinks) }
+                if m.outInternal > t.outInternalMax { add(.tooManyInternalOutlinks) }
+                if m.outExternal > t.outExternalMax { add(.tooManyExternalOutlinks) }
+                if let found = linkIssues[p.id] { for i in LinkChecks.ids where found.contains(i) { add(i) } }
+                for i in URLChecks.issues(p.url, t) { add(i) }
 
                 // Входящие считаются только в режиме «паук»: в списке URL они неполные.
                 // Неиндексируемой странице вес не нужен, поэтому проверки по входящим — только для индексируемых.

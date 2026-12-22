@@ -315,6 +315,7 @@ struct IssueDetail: View {
     var body: some View {
         if let issue {
             let rows = rows(for: issue)
+            let details = IssueDetails(session.data, session.analysis)
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     SeverityIcon(severity: issue.severity)
@@ -332,7 +333,10 @@ struct IssueDetail: View {
                 Table(rows, selection: $selection, sortOrder: $sortOrder) {
                     // Значение – сразу после URL и шире адреса (P-730-6): смысл проверки в нём.
                     TableColumn("URL", value: \PageRow.url) { URLCell(url: $0.url, origin: session.displayOrigin) }.width(min: 160, ideal: 260)
-                    TableColumn(detailTitle(issue)) { r in Text(detailValue(issue, r)).help(detailValue(issue, r)) }.width(min: 160, ideal: 400)
+                    TableColumn(detailTitle(issue)) { r in
+                        let value = detailValue(issue, r, details)
+                        Text(value).help(value)
+                    }.width(min: 160, ideal: 400)
                     TableColumn("Код", value: \PageRow.status) { r in StatusText(row: r) }.width(min: 40, ideal: 50)
                     TableColumn("Уник. вход.", value: \PageRow.uniqueInlinks) { Text("\($0.uniqueInlinks)").monospacedDigit() }.width(min: 50, ideal: 70)
                     TableColumn("Глубина", value: \PageRow.depth) { Text($0.depthText).monospacedDigit() }.width(min: 40, ideal: 56)
@@ -351,7 +355,8 @@ struct IssueDetail: View {
     }
 
     func export(_ issue: IssueID, _ rows: [PageRow]) {
-        let details = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, detailValue(issue, $0)) })
+        let found = IssueDetails(session.data, session.analysis)
+        let details = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, detailValue(issue, $0, found)) })
         let fix = issue.howToFix(session.data.config.thresholds)
         let cols: [CSVColumn<PageRow>] = [
             .init("URL") { $0.url },
@@ -370,6 +375,9 @@ struct IssueDetail: View {
         case .nonHTMLContentType: return "Content-Type"
         case .inMultipleSitemaps: return "Файлы sitemap"
         case .jsRenderedContent: return "Признаки"
+        case .mixedContent: return "Ресурсы"
+        case .urlTooLong: return "Длина"
+        case .urlRepeatedSegment: return "Повтор"
         default: break
         }
         return switch i.group {
@@ -381,11 +389,13 @@ struct IssueDetail: View {
         case .markup: "Разметка"
         case .hreflang: "hreflang"
         case .links: "Ссылки"
+        case .urls: "Индексируемость"
         case .content: "Title"
         }
     }
 
-    func detailValue(_ i: IssueID, _ r: PageRow) -> String {
+    func detailValue(_ i: IssueID, _ r: PageRow, _ details: IssueDetails) -> String {
+        if let text = details.text(i, page: r.id) { return text }
         switch i.group {
         case .title: return r.title.isEmpty ? "—" : "\(r.title) (\(r.titleLength))"
         case .description: return r.description.isEmpty ? "—" : "\(r.description) (\(r.descriptionLength))"
@@ -424,6 +434,7 @@ struct IssueDetail: View {
             case .noInternalOutlinks: return "на себя: \(m?.outInternal ?? 0), внешних: \(m?.outExternal ?? 0)"
             default: return "входящих: \(r.inlinks), уникальных: \(r.uniqueInlinks)"
             }
+        case .urls: return r.indexability
         case .content:
             switch i {
             case .lowWordCount: return "слов: \(r.words)"
@@ -482,6 +493,30 @@ enum IssueHelp {
             "Индексируемая страница, на которую ссылаются только неиндексируемые страницы: с noindex или с canonical на другой адрес. Считаются ссылки с обойдённых страниц, только в режиме «паук». Источники — вкладка «Входящие» инспектора."
         case .noInternalOutlinks:
             "На странице нет ссылок на другие внутренние страницы. Ссылка на саму себя и внешние ссылки не в счёт. Ссылки, которые строит JavaScript, без отрисовки не видны."
+        case .tooManyInternalOutlinks, .tooManyExternalOutlinks:
+            "Считаются все ссылки <a> на странице, с повторами, как в колонках «Исходящие» таблицы «Страницы». Порог – рабочий ориентир (значение Screaming Frog), а не норма Яндекса или Google. Меняется в «Порогах и настройках»."
+        case .localhostLinks:
+            "Внешние ссылки на localhost и 127.0.0.1. Если сам сайт обходится по локальному адресу, его внутренние ссылки не в счёт."
+        case .protocolRelativeLinks:
+            "Адрес в коде начинается с «//», внутренний или внешний. В таблице – цель с протоколом этой страницы. Признак записывается с 2026-12-21, в более старых обходах проверка молчит."
+        case .blankWithoutNoopener:
+            "Только внешние ссылки: своя страница в новой вкладке не опасна. Хватает любого из значений noopener и noreferrer. Современные браузеры сами считают такую ссылку noopener (MDN, проверено 2026-12-21), поэтому это замечание, а не ошибка. Признак записывается с 2026-12-21, в более старых обходах проверка молчит."
+        case .emptyAnchors:
+            "Внутренние ссылки без текста: пустой <a>, картинка без alt, одни знаки или стрелки. Если текста нет, анкором считается alt картинки, затем aria-label и title ссылки. Ссылка страницы на саму себя не в счёт. В обходах до 2026-12-21 подписи aria-label и title у картинок-ссылок и alt у <area> не записывались, поэтому там возможны лишние срабатывания."
+        case .nonDescriptiveAnchors:
+            "Внутренние ссылки, у которых весь анкор – фраза из списка: «подробнее», «здесь», «read more». Регистр, «ё» и знаки по краям не важны. Список – предположение, меняется в «Порогах и настройках». Ссылка страницы на саму себя не в счёт."
+        case .insecureLinks:
+            "Страница открыта по https, а ссылка ведёт на этот же сайт по http://. Внешние ссылки на http:// не в счёт."
+        case .mixedContent:
+            "Картинки, скрипты, стили, iframe, видео и звук с адресом http:// на https-странице, адреса без повторов. Скрипты, стили, iframe и картинки из srcset браузер блокирует, картинки из src, видео и звук пробует загрузить по https (MDN, проверено 2026-12-21). Картинки из CSS и то, что загружает JavaScript, не видны. Данные записываются с 2026-12-21, в более старых обходах проверка молчит."
+        case .urlUnderscore, .urlDoubleSlash, .urlSpace, .urlRepeatedSegment:
+            "HTML-страницы с кодом 200. Подчёркивание, двойной слэш и повтор ищутся в пути, без параметров; пробел (%20) – во всём адресе. Повтор – одна и та же часть пути два раза подряд, числа не в счёт: /2025/12/12/ – это дата. Кириллица и заглавные буквы проблемой не считаются."
+        case .urlTooLong:
+            "Длина всего адреса в том виде, в каком он показан в таблице: кириллическая буква – один символ, а не шесть (%D0%BA). Порог – рабочий ориентир (значение Screaming Frog), а не норма Яндекса или Google. Меняется в «Порогах и настройках»."
+        case .urlParameters:
+            "HTML-страницы с кодом 200, у которых в адресе остались параметры после «Игнорировать параметры» (utm_*, yclid и другие) и Clean-param. В колонке – индексируемость: если страница уже закрыта или canonical ведёт на адрес без параметров, исправлять нечего."
+        case .urlInternalSearch:
+            "HTML-страницы с кодом 200, у которых в пути есть сегмент search (/search, /search.php) или в адресе параметр s. В колонке – индексируемость: если страница уже закрыта от индексации, исправлять нечего."
         case .urlVariantDuplicate:
             "Адреса отличаются только слэшем на конце или регистром и оба отдают 200. Нужен редирект или canonical."
         case .headingSkippedLevel:

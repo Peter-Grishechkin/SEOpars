@@ -2,7 +2,8 @@
 """Тестовый сайт для SEOpars: редиректы, 404/500, robots.txt, sitemap из двух файлов, кириллица,
 windows-1251, utm, дубли по слэшу и регистру, сирота, глубокие страницы, петля, meta refresh,
 большой sitemap (/sitemap-big.xml: 200 000 адресов в четырёх файлах, один из них .gz), ответы 429,
-HTML с неверным Content-Type, ошибки разметки head и body, содержимое, которое рисует JavaScript.
+HTML с неверным Content-Type, ошибки разметки head и body, содержимое, которое рисует JavaScript,
+ошибки исходящих ссылок и анкоров, адреса с ошибками.
 Запуск: python3 -I fixture_server.py [порт] [страниц в /gen/, по умолчанию 5000]"""
 import gzip, sys, threading, time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -25,6 +26,9 @@ def page(title, h1, body, desc="Описание страницы тестово
 {footer}</body></html>"""
 
 LOREM = "<p>" + " ".join(["слово"] * 120) + "</p>"
+
+# P-17: адрес длиннее 115 символов вместе с http://127.0.0.1:<порт>.
+LONG_PATH = "/" + "-".join(["very-long-address"] * 6)
 
 ROUTES = {
     "/": (200, page("Главная тестового сайта SEOpars — проверка парсера", "Главная",
@@ -59,7 +63,13 @@ ROUTES = {
         <a href="/two-bodies">Два body</a> <a href="/no-head-body">Без head и body</a>
         <a href="/js-catalog">Каталог на JavaScript</a> <a href="/js-shell">Приложение на JavaScript</a>
         <a href="/rate-limited">Всегда 429</a> <a href="/rate-limited-once">429 только в первый раз</a>
-        """), "text/html; charset=utf-8"),
+        <a href="/links-clean">Ссылки без ошибок</a> <a href="/links-internal">Много внутренних</a> <a href="/links-external">Много внешних</a>
+        <a href="/links-localhost">Ссылка на localhost</a> <a href="/links-no-protocol">Без протокола</a>
+        <a href="/links-blank">Без noopener</a> <a href="/anchors">Плохие анкоры</a>
+        <a href="/under_score">Подчёркивание</a> <a href="/double//slash">Двойной слэш</a> <a href="/with space">Пробел</a>
+        <a href="/repeat/repeat/">Повтор</a> <a href="{LONG_PATH}">Длинный адрес</a> <a href="/filter?color=red">Параметр</a>
+        <a href="/search">Поиск по сайту</a>
+        """.replace("{LONG_PATH}", LONG_PATH)), "text/html; charset=utf-8"),
     "/about/": (200, page("О компании — тестовый сайт SEOpars для парсера", "О компании", LOREM), "text/html; charset=utf-8"),
     "/about": (200, page("О компании — тестовый сайт SEOpars для парсера", "О компании", LOREM), "text/html; charset=utf-8"),
     "/каталог/": (200, page("Каталог товаров тестового сайта SEOpars парсер", "Каталог", LOREM + '<a href="/%d0%ba%d0%b0%d1%82%d0%b0%d0%bb%d0%be%d0%b3/">Каталог в нижнем регистре hex</a>'), "text/html; charset=utf-8"),
@@ -123,6 +133,31 @@ ROUTES = {
         "text/html; charset=utf-8"),
     "/two-bodies": (200, page("Два тега body на тестовом сайте SEOpars парсер", "Два body", '<body class="widget">' + LOREM), "text/html; charset=utf-8"),
 }
+
+# P-12 и P-747-11: по странице на проверку исходящих ссылок и анкоров. /links-clean не попадает ни в одну: внешняя ссылка
+# с noopener, внешняя с noreferrer, своя страница в новой вкладке, картинка с alt, иконка с aria-label, ссылка на саму себя
+# без текста. Картинка по http:// на http-странице – не смешанный контент: он бывает только на https, а фикстура по http.
+EXT = "https://external.example.org"
+for path, title, body in [
+    ("/links-clean", "Ссылки без ошибок", f'<a href="{EXT}/a" target="_blank" rel="noopener">Партнёр А</a> '
+        f'<a href="{EXT}/b" target="_blank" rel="nofollow noreferrer">Партнёр Б</a> <a href="/about/" target="_blank">О компании в новой вкладке</a> '
+        '<a href="/catalog/phones"><img src="/phone.png" alt="Телефоны"></a> <a href="/about/" aria-label="О нас"><svg></svg></a> '
+        '<a href="/links-clean"></a> <img src="http://external.example.org/a.png" alt="Картинка по http">'),
+    ("/links-internal", "Больше 1000 внутренних ссылок", " ".join(f'<a href="/about/">Пункт меню {i}</a>' for i in range(1, 1002))),
+    ("/links-external", "Больше 10 внешних ссылок", " ".join(f'<a href="{EXT}/{i}">Партнёр {i}</a>' for i in range(1, 11))),
+    ("/links-localhost", "Ссылка на localhost", '<a href="http://localhost:3000/dev/">Тестовая копия</a>'),
+    ("/links-no-protocol", "Ссылка без протокола", '<a href="//external.example.org/page">Партнёр</a>'),
+    ("/links-blank", "Новая вкладка без noopener", f'<a href="{EXT}/new" target="_blank" rel="nofollow">Партнёр</a>'),
+    ("/anchors", "Пустые и неинформативные анкоры", '<a href="/catalog/phones"></a> <a href="/about/"><img src="/i.png"></a> '
+        '<a href="/deep5">Подробнее →</a> <a href="/headings">здесь</a> <a href="/images">Read more</a>'),
+    # P-17: по странице на проверку адреса; чистые – /каталог/ и /catalog/phones.
+    ("/under_score", "Подчёркивание в адресе", ""), ("/double//slash", "Двойной слэш в адресе", ""), ("/with space", "Пробел в адресе", ""),
+    ("/repeat/repeat/", "Повтор сегмента в адресе", ""), (LONG_PATH, "Адрес длиннее 115 символов", ""),
+    ("/filter", "Параметр в адресе", ""), ("/search", "Внутренний поиск", ""),
+]:
+    # canonical на себя добавляет with_canonical, но без параметров, а /filter открывается с ?color=red.
+    head = f'<link rel="canonical" href="{BASE}/filter?color=red">' if path == "/filter" else ""
+    ROUTES[path] = (200, page(f"{title} – тестовый сайт SEOpars", title, LOREM + body, extra_head=head), "text/html; charset=utf-8")
 
 # № 112: без <head> и <body> — HTML это разрешает, проверка отмечает.
 ROUTES["/no-head-body"] = (200, f"""<!doctype html><html lang="ru"><meta charset="utf-8">

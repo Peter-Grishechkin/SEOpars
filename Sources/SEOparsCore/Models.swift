@@ -21,6 +21,12 @@ public struct Thresholds: Codable, Sendable, Equatable {
     public var h2Max = 70
     /// Alt картинки длиннее — замечание (порог Screaming Frog 18.4).
     public var altMax = 100
+    /// Исходящих ссылок и символов в адресе больше – проблема (P-12, P-17; пороги Screaming Frog 18.4).
+    public var outInternalMax = 1000
+    public var outExternalMax = 10
+    public var urlMax = 115
+    /// Неинформативные анкоры (P-747-11). Лежат здесь, а не в `CrawlConfig`: как и пороги, меняются без повторного обхода.
+    public var nonDescriptiveAnchors = AnchorText.nonDescriptive
 
     public init() {}
 
@@ -39,6 +45,10 @@ public struct Thresholds: Codable, Sendable, Equatable {
         h1Max = try c.decodeIfPresent(Int.self, forKey: .h1Max) ?? d.h1Max
         h2Max = try c.decodeIfPresent(Int.self, forKey: .h2Max) ?? d.h2Max
         altMax = try c.decodeIfPresent(Int.self, forKey: .altMax) ?? d.altMax
+        outInternalMax = try c.decodeIfPresent(Int.self, forKey: .outInternalMax) ?? d.outInternalMax
+        outExternalMax = try c.decodeIfPresent(Int.self, forKey: .outExternalMax) ?? d.outExternalMax
+        urlMax = try c.decodeIfPresent(Int.self, forKey: .urlMax) ?? d.urlMax
+        nonDescriptiveAnchors = try c.decodeIfPresent([String].self, forKey: .nonDescriptiveAnchors) ?? d.nonDescriptiveAnchors
     }
 }
 
@@ -272,14 +282,23 @@ public struct RelFlags: OptionSet, Codable, Sendable, Hashable {
     public static let nofollow = RelFlags(rawValue: 1)
     public static let sponsored = RelFlags(rawValue: 2)
     public static let ugc = RelFlags(rawValue: 4)
+    // Признаки разметки, а не значения rel (P-12): лежат в той же колонке `links.rel`, чтобы не заводить новую.
+    // В `title` не входят. В обходах старше 2026-12-21 их нет, и проверки молчат.
+    /// Адрес в коде без протокола: `//example.ru/`.
+    public static let protocolRelative = RelFlags(rawValue: 8)
+    /// `target="_blank"` без `noopener` и `noreferrer`.
+    public static let blankWithoutNoopener = RelFlags(rawValue: 16)
 
-    public init(relAttribute: String) {
+    public init(relAttribute: String, target: String = "", href: String = "") {
         var f: RelFlags = []
+        if href.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("//") { f.insert(.protocolRelative) }
+        if target.lowercased() == "_blank" { f.insert(.blankWithoutNoopener) }
         for token in relAttribute.lowercased().split(whereSeparator: { $0 == " " || $0 == "," || $0 == "\t" }) {
             switch token {
             case "nofollow": f.insert(.nofollow)
             case "sponsored": f.insert(.sponsored)
             case "ugc": f.insert(.ugc)
+            case "noopener", "noreferrer": f.remove(.blankWithoutNoopener)
             default: break
             }
         }
@@ -354,6 +373,11 @@ public struct HTMLInfo: Codable, Sendable, Equatable {
     public var altLengths: [Int] = []
     /// Картинки с самыми длинными alt (до 5), по убыванию длины.
     public var longestAlts: [ImageAltSample] = []
+    /// Разных адресов ресурсов, которые https-страница грузит по `http://` (P-747-12): картинки, скрипты, стили, iframe,
+    /// видео и звук. На http-странице – 0, `nil` – обход старше 2026-12-21, не считалось.
+    public var insecureResources: Int?
+    /// До 20 примеров, полными адресами.
+    public var insecureResourceSamples: [String] = []
 
     public init() {}
 
@@ -395,6 +419,8 @@ public struct HTMLInfo: Codable, Sendable, Equatable {
         imagesEmptyAltSamples = try c.decodeIfPresent([String].self, forKey: .imagesEmptyAltSamples) ?? []
         altLengths = try c.decodeIfPresent([Int].self, forKey: .altLengths) ?? []
         longestAlts = try c.decodeIfPresent([ImageAltSample].self, forKey: .longestAlts) ?? []
+        insecureResources = try c.decodeIfPresent(Int.self, forKey: .insecureResources)
+        insecureResourceSamples = try c.decodeIfPresent([String].self, forKey: .insecureResourceSamples) ?? []
     }
 
     /// Сколько картинок с alt длиннее порога.

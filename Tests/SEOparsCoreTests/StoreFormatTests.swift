@@ -98,6 +98,8 @@ enum V1File {
         h.imagesEmptyAltSamples = ["/2.png"]
         h.altLengths = [120, 7]
         h.longestAlts = [ImageAltSample(src: "/3.png", length: 120)]
+        h.insecureResources = 2
+        h.insecureResourceSamples = ["http://e.ru/a.js", "http://cdn.test/b.png"]
         var p = PageRecord(id: 0, url: "https://e.ru/Чай/", state: .fetched)
         p.statusCode = 200
         p.error = "пояснение"

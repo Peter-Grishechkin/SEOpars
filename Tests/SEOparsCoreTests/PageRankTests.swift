@@ -158,9 +158,13 @@ import Testing
         let bare = WeightReport.build(["site.test/d?utm_source=x"], data: d, analysis: a)
         #expect(bare[0].rank == 3)
 
-        #expect(AnchorText.isNonDescriptive("  Читать  ДАЛЕЕ…"))
-        #expect(AnchorText.isNonDescriptive("Ещё"))
-        #expect(!AnchorText.isNonDescriptive("Доставка по Москве"))
+        let phrases = AnchorText.phrases(AnchorText.nonDescriptive)
+        #expect(phrases.contains(AnchorText.normalized("  Читать  ДАЛЕЕ…")))
+        #expect(phrases.contains(AnchorText.normalized("Ещё")))
+        #expect(!phrases.contains(AnchorText.normalized("Доставка по Москве")))
+        // Отчёт берёт список из настроек обхода, как и проверка анкоров.
+        d.config.thresholds.nonDescriptiveAnchors = []
+        #expect(WeightReport.build(["https://site.test/d"], data: d, analysis: a)[0].nonDescriptiveAnchors == 0)
         #expect(CrawlAnalyzer.isInsecureLink(target: "http://site.test/x", site: "https://site.test/"))
         #expect(!CrawlAnalyzer.isInsecureLink(target: "http://site.test/x", site: "http://site.test/"))
     }

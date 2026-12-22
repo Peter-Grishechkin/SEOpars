@@ -46,7 +46,7 @@ struct SettingsView: View {
                 Section("Фильтры URL (регулярные выражения, по одному в строке)") {
                     LinesEditor(title: "Исключить", lines: $config.excludePatterns, placeholder: "/wp-admin/\n\\?add-to-cart=")
                     LinesEditor(title: "Обходить только", lines: $config.includePatterns, placeholder: "/blog/")
-                    LinesEditor(title: "Игнорировать параметры (* в конце — по префиксу)", lines: $config.ignoredParams, placeholder: "utm_*")
+                    LinesEditor(title: "Игнорировать параметры (* в конце — по префиксу)", lines: $config.ignoredParams, placeholder: "utm_*", isRegex: false)
                 }
                 ZoneRulesSection(rules: $config.zoneRules)
                 ThresholdsSection(thresholds: $config.thresholds)
@@ -188,6 +188,10 @@ struct ThresholdsSection: View {
             Stepper("H1: до \(thresholds.h1Max) символов", value: $thresholds.h1Max, in: 10...300, step: 5)
             Stepper("H2: до \(thresholds.h2Max) символов", value: $thresholds.h2Max, in: 10...300, step: 5)
             Stepper("Alt картинки: до \(thresholds.altMax) символов", value: $thresholds.altMax, in: 10...500, step: 10)
+            Stepper("Внутренних исходящих ссылок: до \(thresholds.outInternalMax)", value: $thresholds.outInternalMax, in: 50...10_000, step: 50)
+            Stepper("Внешних исходящих ссылок: до \(thresholds.outExternalMax)", value: $thresholds.outExternalMax, in: 1...500)
+            Stepper("Адрес: до \(thresholds.urlMax) символов", value: $thresholds.urlMax, in: 20...2000, step: 5)
+            LinesEditor(title: "Неинформативные анкоры, по одной фразе в строке", lines: $thresholds.nonDescriptiveAnchors, placeholder: "подробнее\nread more", isRegex: false)
         }
     }
 }
@@ -196,7 +200,12 @@ struct LinesEditor: View {
     let title: String
     @Binding var lines: [String]
     let placeholder: String
+    var isRegex = true
     @State private var text = ""
+
+    private static func parse(_ text: String) -> [String] {
+        text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -210,10 +219,11 @@ struct LinesEditor: View {
                             .padding(.leading, 5).allowsHitTesting(false)
                     }
                 }
-                .onChange(of: text) { _, new in
-                    lines = new.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-                }
-            if let bad = lines.first(where: { (try? NSRegularExpression(pattern: $0)) == nil }), title != "Игнорировать параметры (* в конце — по префиксу)" {
+                .accessibilityLabel(title)
+                .onChange(of: text) { _, new in lines = Self.parse(new) }
+                // Список сменился снаружи: «Сбросить настройки».
+                .onChange(of: lines) { _, new in if Self.parse(text) != new { text = new.joined(separator: "\n") } }
+            if isRegex, let bad = lines.first(where: { (try? NSRegularExpression(pattern: $0)) == nil }) {
                 Text("Ошибка в выражении: \(bad)").font(.caption).foregroundStyle(.red)
             }
         }
@@ -224,9 +234,16 @@ struct LinesEditor: View {
 /// Пороги уже сделанного обхода меняются без повторного обхода, скорость – пока он стоит и есть что продолжать (P-661).
 struct ThresholdsSheet: View {
     let session: CrawlSession
-    @State private var thresholds = Thresholds()
-    @State private var config = CrawlConfig()
+    @State private var thresholds: Thresholds
+    @State private var config: CrawlConfig
     @Environment(\.dismiss) private var dismiss
+
+    /// Значения – до первого показа: `LinesEditor` берёт текст при появлении и вписал бы список по умолчанию вместо сохранённого.
+    init(session: CrawlSession) {
+        self.session = session
+        _config = State(initialValue: session.data.config)
+        _thresholds = State(initialValue: session.data.config.thresholds)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -270,10 +287,6 @@ struct ThresholdsSheet: View {
             .padding(12)
         }
         .frame(width: 560, height: 620)
-        .onAppear {
-            config = session.data.config
-            thresholds = session.data.config.thresholds
-        }
     }
 }
 
