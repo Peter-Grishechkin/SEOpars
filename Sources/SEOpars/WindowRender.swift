@@ -175,8 +175,8 @@ enum WindowRender {
 
         /// Прочитана ли строка: у непрочитанной в первой колонке «…».
         func isRead(_ table: NSTableView, _ row: Int) -> Bool {
-            guard let text = (table.view(atColumn: 0, row: row, makeIfNecessary: false) as? NSTableCellView)?.textField?.stringValue else { return false }
-            return text != "…"
+            guard let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? LazyCell else { return false }
+            return cell.text != "…"
         }
 
         /// Списки всех таблиц показаны и видимые строки прочитаны.

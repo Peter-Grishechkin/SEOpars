@@ -44,8 +44,8 @@ public final class RowList<Row: Identifiable & Sendable> where Row.ID: Sendable 
     /// `block` – строк за одно чтение, `limit` – сколько держать в памяти.
     public init(block: Int = 100, limit: Int = 2000) { (self.block, self.limit) = (block, limit) }
 
-    /// Строка на месте `index`; nil – ещё не прочитана.
-    public func row(at index: Int) -> Row? { ids.indices.contains(index) ? cache[ids[index]]?.row : nil }
+    /// Строка на месте `index`; nil – ещё не прочитана. `_ids` – мимо наблюдения SwiftUI: таблица спрашивает строку для каждой ячейки.
+    public func row(at index: Int) -> Row? { _ids.indices.contains(index) ? cache[_ids[index]]?.row : nil }
 
     /// Показать новый список: порядок даёт `order`, строки – `load`, обе уходят с главного потока. Прежний остаётся на месте, пока не прочитаны
     /// строки, которые окажутся на экране. Если за это время начался следующий показ или задачу отменили, этот ничего не меняет.

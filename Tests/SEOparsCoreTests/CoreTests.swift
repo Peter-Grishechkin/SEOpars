@@ -778,6 +778,8 @@ extension CrawlSession {
         #expect(try store.load().config == cfg)
 
         same.updateSpeed(concurrency: 3, delayMs: 5)
+        // Настройки пишутся в фоне.
+        await same.waitUntilIdle()
         let session = try await CrawlSession.open(file, protocolClasses: [StubProtocol.self])
         #expect(session.data.config.concurrency == 3 && session.data.config.delayMs == 5)
         session.updateSpeed(concurrency: 2, delayMs: 10)

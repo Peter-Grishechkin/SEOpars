@@ -239,16 +239,15 @@ struct CrawlView: View {
                 Divider()
             }
             // Узкое окно: когда счётчики не помещаются, остаются одни названия – все восемь вкладок видны целиком.
-            ViewThatFits(in: .horizontal) {
-                CrawlTabBar(selection: $app.crawlTab, titles: CrawlTab.allCases.map(tabTitle))
-                CrawlTabBar(selection: $app.crawlTab, titles: CrawlTab.allCases.map(\.title))
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            CrawlTabBar(selection: $app.crawlTab, titles: CrawlTab.allCases.map(tabTitle), short: CrawlTab.allCases.map(\.title))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
             VSplitView {
                 // Приоритет отдаёт таблице всю свободную высоту (P-707): инспектор открывается минимальным,
                 // а высоту, выставленную делителем, NSSplitView держит сам, пока открыт этот обход.
+                // В ZStack и другой контейнер не заворачивать: фильтр, поиск и сортировку вкладки, с которой ушли, SwiftUI помнит, только пока
+                // она сама – половина VSplitView.
                 tabContent
                     .frame(minHeight: 200, maxHeight: .infinity)
                     .layoutPriority(1)
@@ -350,31 +349,63 @@ extension CrawlSession {
 
 /// Вкладки обхода сегментами по ширине своего текста (P-737). Picker(.segmented) и с .fixedSize() делает все сегменты
 /// равными самому длинному: со счётчиком «Страницы · 12345» это 1007 точек против 640 здесь.
+///
+/// Какие подписи помещаются, решает сам элемент, а не `ViewThatFits`: тот на каждый переход и каждую смену счётчиков строил бы оба варианта заново.
 struct CrawlTabBar: NSViewRepresentable {
     @Binding var selection: CrawlTab
     let titles: [String]
+    /// Подписи для узкого окна.
+    let short: [String]
 
     func makeCoordinator() -> Coordinator { Coordinator(selection: $selection) }
 
-    func makeNSView(context: Context) -> NSSegmentedControl {
-        let control = NSSegmentedControl(labels: titles, trackingMode: .selectOne,
-                                         target: context.coordinator, action: #selector(Coordinator.select))
+    func makeNSView(context: Context) -> Segments {
+        let control = Segments(labels: short, trackingMode: .selectOne, target: context.coordinator, action: #selector(Coordinator.select))
         control.segmentDistribution = .fit
         control.cell?.setAccessibilityLabel("Вкладки обхода")
+        (control.short, control.titles) = (short, titles)
         return control
     }
 
-    func updateNSView(_ control: NSSegmentedControl, context: Context) {
+    func updateNSView(_ control: Segments, context: Context) {
         context.coordinator.selection = $selection
-        // Счётчики растут во время обхода: меняются только подписи, сам элемент остаётся.
-        for (i, title) in titles.enumerated() where control.label(forSegment: i) != title {
-            control.setLabel(title, forSegment: i)
-        }
-        control.selectedSegment = CrawlTab.allCases.firstIndex(of: selection) ?? 0
+        if control.titles != titles { control.titles = titles }
+        let selected = CrawlTab.allCases.firstIndex(of: selection) ?? 0
+        if control.selectedSegment != selected { control.selectedSegment = selected }
     }
 
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSSegmentedControl, context: Context) -> CGSize? {
-        nsView.intrinsicContentSize
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: Segments, context: Context) -> CGSize? { nsView.size(in: proposal.width ?? .infinity) }
+
+    final class Segments: NSSegmentedControl {
+        var short: [String] = [] { didSet { shortSize = measure(short) } }
+        /// Счётчики растут во время обхода: меняются только подписи, сам элемент остаётся.
+        var titles: [String] = [] {
+            didSet {
+                fullSize = measure(titles)
+                fit()
+            }
+        }
+        /// Измерены один раз на набор подписей: SwiftUI спрашивает размер по нескольку раз на каждый переход.
+        private var shortSize = CGSize.zero, fullSize = CGSize.zero
+
+        func size(in width: CGFloat) -> CGSize { fullSize.width <= width ? fullSize : shortSize }
+
+        override func setFrameSize(_ newSize: NSSize) {
+            super.setFrameSize(newSize)
+            fit()
+        }
+
+        /// Точка – на округление ширины до пикселя.
+        private func fit() { show(frame.width < fullSize.width - 1 ? short : titles) }
+
+        private func measure(_ labels: [String]) -> CGSize {
+            show(labels)
+            return intrinsicContentSize
+        }
+
+        private func show(_ labels: [String]) {
+            for (i, title) in labels.enumerated() where label(forSegment: i) != title { setLabel(title, forSegment: i) }
+        }
     }
 
     @MainActor

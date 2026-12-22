@@ -24,7 +24,17 @@ struct CellText: Equatable {
 
     /// Число так же, как `Text("\(n)")`: с разделителями тысяч, принятыми в системе. Меньше нуля – ещё не посчитано (`CrawlResults.draft`).
     static func number(_ n: Int, color: StatusColor = .plain) -> CellText {
-        n < 0 ? CellText("…", color: .muted, spoken: "считается") : CellText(String.localizedStringWithFormat("%lld", n), color: color, digits: true)
+        n < 0 ? CellText("…", color: .muted, spoken: "считается") : CellText(formatted(n), color: color, digits: true)
+    }
+
+    /// Готовые строки запоминаются: чисел на экране до четырёхсот, а форматирование каждого – 13 мкс. NSCache можно звать из любого потока.
+    nonisolated(unsafe) private static let numbers = NSCache<NSNumber, NSString>()
+
+    private static func formatted(_ n: Int) -> String {
+        if let ready = numbers.object(forKey: n as NSNumber) { return ready as String }
+        let text = String.localizedStringWithFormat("%lld", n)
+        numbers.setObject(text as NSString, forKey: n as NSNumber)
+        return text
     }
 }
 
@@ -178,15 +188,15 @@ struct LazyTable<Row: Identifiable & Sendable, Key: RawRepresentable<String> & H
 
         /// Все построенные строки, а не только видимые: таблица готовит их и за краем экрана.
         private func refresh() {
-            table.enumerateAvailableRowViews { row, index in
-                for (i, column) in self.table.tableColumns.enumerated() where !column.isHidden {
-                    (row.view(atColumn: i) as? LazyCell)?.show(self.text(column, index))
-                }
+            let columns = table.tableColumns.enumerated().filter { !$0.element.isHidden }
+            table.enumerateAvailableRowViews { view, index in
+                let row = self.list?.row(at: index)
+                for (i, column) in columns { (view.view(atColumn: i) as? LazyCell)?.show(self.text(column, row)) }
             }
         }
 
-        private func text(_ column: NSTableColumn, _ index: Int) -> CellText {
-            if let row = list?.row(at: index) { return cells[column.identifier]?(row) ?? CellText("") }
+        private func text(_ column: NSTableColumn, _ row: Row?) -> CellText {
+            if let row { return cells[column.identifier]?(row) ?? CellText("") }
             return column === table.tableColumns.first { !$0.isHidden } ? CellText("…", color: .muted, spoken: "Загружается") : CellText("")
         }
 
@@ -217,7 +227,7 @@ struct LazyTable<Row: Identifiable & Sendable, Key: RawRepresentable<String> & H
         func tableView(_ tableView: NSTableView, viewFor column: NSTableColumn?, row: Int) -> NSView? {
             guard let column else { return nil }
             let cell = tableView.makeView(withIdentifier: column.identifier, owner: nil) as? LazyCell ?? LazyCell(column.identifier)
-            cell.show(text(column, row))
+            cell.show(text(column, list?.row(at: row)))
             return cell
         }
 
@@ -246,32 +256,26 @@ final class MenuTableView: NSTableView {
     }
 }
 
+/// Ячейка рисует текст сама. Поле AppKit (`NSTextField`) в каждой из шестисот ячеек – до трети времени перехода на вкладку: его создают, ставят
+/// в окно и убирают из него вместе с таблицей. Шрифт, цвета и место текста – как у поля: рисует та же `NSTextFieldCell`, одна на все ячейки.
 final class LazyCell: NSTableCellView {
-    private final class LabelCell: NSTextFieldCell {
-        var spoken: String?
-        override func accessibilityValue() -> Any? { spoken ?? stringValue }
-    }
-    private final class Label: NSTextField {
-        override class var cellClass: AnyClass? { get { LabelCell.self } set {} }
-    }
-
     private static let font = NSFont.preferredFont(forTextStyle: .body)
     private static let digits = NSFont.monospacedDigitSystemFont(ofSize: font.pointSize, weight: .regular)
-    /// Высота строки текста одна на все ячейки: спрашивать `intrinsicContentSize` у каждой – четыре пятых времени прокрутки.
+    /// Высота строки текста одна на все ячейки: измерять каждую – четыре пятых времени прокрутки.
     private static let height = (font.ascender - font.descender + font.leading).rounded(.up)
+    private static let painter: NSTextFieldCell = {
+        let cell = NSTextFieldCell(textCell: "")
+        cell.usesSingleLineMode = true
+        return cell
+    }()
 
-    private let label = Label(labelWithString: "")
     private var icon: NSImageView?
     private var shown = CellText("")
+    var text: String { shown.text }
 
     init(_ id: NSUserInterfaceItemIdentifier) {
         super.init(frame: .zero)
         identifier = id
-        label.font = Self.font
-        label.lineBreakMode = .byTruncatingTail
-        label.cell?.usesSingleLineMode = true
-        addSubview(label)
-        textField = label
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { nil }
@@ -280,9 +284,6 @@ final class LazyCell: NSTableCellView {
         guard new != shown else { return }
         let old = shown
         shown = new
-        if new.text != old.text { label.stringValue = new.text }
-        if new.digits != old.digits { label.font = new.digits ? Self.digits : Self.font }
-        if new.middle != old.middle { label.lineBreakMode = new.middle ? .byTruncatingMiddle : .byTruncatingTail }
         if new.help != old.help { toolTip = new.help }
         if new.symbol != old.symbol {
             icon?.removeFromSuperview()
@@ -295,29 +296,47 @@ final class LazyCell: NSTableCellView {
             }
             needsLayout = true
         }
-        (label.cell as? LabelCell)?.spoken = new.spoken
-        if new.color != old.color || new.symbol != old.symbol { paint() }
+        icon?.contentTintColor = color
+        needsDisplay = true
     }
 
-    override var backgroundStyle: NSView.BackgroundStyle { didSet { paint() } }
+    override var isFlipped: Bool { true }
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet {
+            icon?.contentTintColor = color
+            needsDisplay = true
+        }
+    }
 
     /// Обычный и приглушённый текст на синем выделении система сама делает белым, цветной – нет.
-    private func paint() {
-        let color = backgroundStyle == .emphasized && shown.color != .plain && shown.color != .muted ? .alternateSelectedControlTextColor : shown.color.nsColor
-        label.textColor = color
-        icon?.contentTintColor = color
+    private var color: NSColor {
+        backgroundStyle == .emphasized && shown.color != .plain && shown.color != .muted ? .alternateSelectedControlTextColor : shown.color.nsColor
     }
 
     override func layout() {
         super.layout()
-        let y = ((bounds.height - Self.height) / 2).rounded()
-        var x: CGFloat = 0
-        if let icon {
-            let size = icon.fittingSize
-            icon.frame = NSRect(x: 0, y: ((bounds.height - size.height) / 2).rounded(), width: size.width, height: size.height)
-            x = size.width + 3
-        }
-        // Поля самого NSTextField – 2 точки с каждой стороны: без сдвига текст стоял бы правее, чем в таблицах SwiftUI.
-        label.frame = NSRect(x: x - 2, y: y, width: bounds.width - x + 4, height: Self.height)
+        guard let icon else { return }
+        let size = icon.fittingSize
+        icon.frame = NSRect(x: 0, y: ((bounds.height - size.height) / 2).rounded(), width: size.width, height: size.height)
+        needsDisplay = true
     }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let cell = Self.painter, x = icon.map { $0.frame.width + 3 } ?? 0
+        cell.font = shown.digits ? Self.digits : Self.font
+        cell.lineBreakMode = shown.middle ? .byTruncatingMiddle : .byTruncatingTail
+        cell.textColor = color
+        cell.backgroundStyle = backgroundStyle
+        cell.stringValue = shown.text
+        // Поля самой NSTextFieldCell – 2 точки с каждой стороны: без сдвига текст стоял бы правее, чем в таблицах SwiftUI.
+        cell.drawInterior(withFrame: NSRect(x: x - 2, y: ((bounds.height - Self.height) / 2).rounded(), width: bounds.width - x + 4, height: Self.height), in: self)
+    }
+
+    // Для VoiceOver ячейка – строка текста, как поле.
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .staticText }
+    override func accessibilityValue() -> Any? { shown.spoken ?? shown.text }
+    /// Подсказка повторяет текст или полный адрес: слушать её на каждой ячейке незачем.
+    override func accessibilityHelp() -> String? { nil }
 }
