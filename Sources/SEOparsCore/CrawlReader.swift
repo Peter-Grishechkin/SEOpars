@@ -19,12 +19,16 @@ public final class CrawlReader: @unchecked Sendable {
     private var lastSchemaType: (name: String, found: [Bool])?
     private var urlRanks: [Int32]?
     private var anchorRanks: [Int64: Int32]?
+    // Под `scanLock`: проходы по обходу, которые нужны и внутри `short`. Замок свой: пока идёт проход, порции строк читаются.
+    let scanLock = NSLock()
     private var linkTargets: [LinkTarget]?
+    var duplicateGroups: [IssueID: DuplicateGroups] = [:]
 
     public init(_ results: CrawlResults) throws {
         self.results = results
         context = try CrawlContext(results)
         main = CrawlConnection(try results.reopen(), context)
+        main.reader = self
     }
 
     public var summary: AnalysisSummary { results.summary }
@@ -38,9 +42,13 @@ public final class CrawlReader: @unchecked Sendable {
     /// Ссылок в обходе, всех видов.
     public var linkCount: Int { context.lastLink }
 
-    private func short<T>(_ body: (CrawlConnection) throws -> T) throws -> T { try lock.withLock { try body(main) } }
+    func short<T>(_ body: (CrawlConnection) throws -> T) throws -> T { try lock.withLock { try body(main) } }
     /// Для запросов подольше: порции строк при прокрутке их не ждут.
-    private func separate() throws -> CrawlConnection { CrawlConnection(try results.reopen(), context) }
+    func separate() throws -> CrawlConnection {
+        let c = CrawlConnection(try results.reopen(), context)
+        c.reader = self
+        return c
+    }
 
     /// Берёт готовое или считает и запоминает.
     private func cached<T>(_ path: ReferenceWritableKeyPath<CrawlReader, T?>, _ make: () throws -> T) throws -> T {
@@ -53,8 +61,8 @@ public final class CrawlReader: @unchecked Sendable {
     // MARK: Проходы на всех ядрах
 
     /// Куски 0..<`count`, у каждого потока своё соединение. Отменённая задача останавливается на границе куска.
-    private func parallel<W>(_ count: Int, _ make: @Sendable (CrawlConnection) throws -> W, _ body: @Sendable (W, CrawlConnection, Int) throws -> Void) throws -> [W] {
-        try Parallel.run(count, threads: ProcessInfo.processInfo.activeProcessorCount, {
+    func parallel<W>(_ count: Int, threads: Int = ProcessInfo.processInfo.activeProcessorCount, _ make: @Sendable (CrawlConnection) throws -> W, _ body: @Sendable (W, CrawlConnection, Int) throws -> Void) throws -> [W] {
+        try Parallel.run(count, threads: threads, {
             let c = try separate()
             return (c, try make(c))
         }) { try body($0.1, $0.0, $1) }.map(\.1)
@@ -63,7 +71,7 @@ public final class CrawlReader: @unchecked Sendable {
     private final class Collected<T> { var chunks: [(Int, [T])] = [] }
 
     /// Строки таблицы по порядку id: `read` дописывает в массив свой диапазон id.
-    private func collect<T>(upTo last: Int, _ read: @Sendable (CrawlConnection, Range<Int>, inout [T]) throws -> Void) throws -> [T] {
+    func collect<T>(upTo last: Int, _ read: @Sendable (CrawlConnection, Range<Int>, inout [T]) throws -> Void) throws -> [T] {
         let size = max(500, last / 256 + 1)
         return try parallel(last / size + 1, { _ in Collected<T>() }) { w, c, i in
             var items: [T] = []
@@ -183,7 +191,10 @@ public final class CrawlReader: @unchecked Sendable {
 
     /// Значения колонки `IssueID.valueTitle` в таблице проверки.
     public func values(of issue: IssueID, _ rows: [PageRow]) throws -> [String] {
-        try short { c in
+        // До `short`: проход по обходу не держит другие порции строк.
+        if issue.duplicate != nil { _ = try duplicates(issue) }
+        if [.brokenInternalLinks, .linksToRedirects].contains(issue) { _ = try linkTargetsByURL() }
+        return try short { c in
             let details = c.issueDetails()
             return try rows.map { try c.value(issue, $0, details) }
         }
@@ -480,11 +491,15 @@ extension CrawlReader {
         }
     }
 
-    private func linkTargetsByURL() throws -> [LinkTarget] {
-        try cached(\.linkTargets) {
-            try urls(LinkTarget(state: nil, status: 0), "SELECT id, state, status FROM pages WHERE id >= ? AND id < ? ORDER BY id") {
+    /// Ответ каждого адреса обхода, по id.
+    func linkTargetsByURL() throws -> [LinkTarget] {
+        try scanLock.withLock {
+            if let linkTargets { return linkTargets }
+            let made = try urls(LinkTarget(state: nil, status: 0), "SELECT id, state, status FROM pages WHERE id >= ? AND id < ? ORDER BY id") {
                 LinkTarget(state: $0.string(1).flatMap(PageState.init(rawValue:)), status: $0.int(2))
             }
+            linkTargets = made
+            return made
         }
     }
 

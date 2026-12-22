@@ -37,7 +37,7 @@ public struct CrawlExport: Sendable {
 
     /// Одним снимком: результаты в файле должны быть те же, что у читателя.
     func snapshot(_ body: (CrawlConnection) throws -> Void) throws {
-        let c = CrawlConnection(try reader.results.reopen(), reader.context)
+        let c = try reader.separate()
         try c.results.db.exec("BEGIN")
         defer { try? c.results.db.exec("COMMIT") }
         try c.results.checkIsCurrent()

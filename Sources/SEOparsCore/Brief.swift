@@ -40,7 +40,7 @@ extension CrawlExport {
 
     /// ТЗ одним текстом, для буфера обмена. Проблемы без находок пропускаются.
     public func brief(_ issues: some Collection<IssueID>) throws -> String {
-        try brief(issues) { _, ids in "И ещё страниц: \(ids.count - Self.briefAddresses). Здесь только первые \(Self.briefAddresses), полный список – по запросу." }
+        try brief(issues) { _, _, hidden in (hidden > 0 ? "И ещё страниц: \(hidden). " : "") + "Полный список – по запросу." }
     }
 
     /// ТЗ в файл `url`, а рядом – CSV с полным списком страниц у проблем, где их больше, чем помещается в текст. Возвращает имена этих CSV.
@@ -56,12 +56,12 @@ extension CrawlExport {
         try manager.createDirectory(at: folder, withIntermediateDirectories: true)
         var written: [URL] = []
         do {
-            let text = try brief(issues) { issue, ids in
+            let text = try brief(issues) { issue, ids, hidden in
                 let csv = file(issue)
                 written.append(csv)
                 try writeIssue(issue, ids: ids, to: csv)
                 let name = csv.lastPathComponent
-                return "И ещё страниц: \(ids.count - Self.briefAddresses). Полный список – в файле [\(name)](\(name))."
+                return (hidden > 0 ? "И ещё страниц: \(hidden). " : "") + "Полный список – в файле [\(name)](\(name))."
             }
             written.append(url)
             try Data(text.utf8).write(to: url)
@@ -72,8 +72,9 @@ extension CrawlExport {
         return written.dropLast().map(\.lastPathComponent)
     }
 
-    /// `rest` – строка под первыми адресами, когда поместились не все; `ids` – страницы проблемы целиком, по убыванию входящих.
-    private func brief(_ issues: some Collection<IssueID>, rest: (IssueID, [Int32]) throws -> String) throws -> String {
+    /// `rest` – строка под адресами у проблемы, где страниц больше, чем помещается: `ids` – все, по убыванию входящих, `hidden` – сколько из них в тексте
+    /// не учтено: не названы, не отнесены к шаблону и не посчитаны в своей группе повторов.
+    private func brief(_ issues: some Collection<IssueID>, rest: (IssueID, _ ids: [Int32], _ hidden: Int) throws -> String) throws -> String {
         let t = reader.context.thresholds, summary = reader.summary
         let found = IssueID.allCases.filter { issues.contains($0) && summary.count($0) > 0 }
         let parts = [BriefAudience.developer, .content].map { who in
@@ -104,24 +105,87 @@ extension CrawlExport {
                         : "повторный обход SEOpars с теми же настройками не находит этих страниц в проверке «\(title)»."))
 
                     let ids = try reader.order(issue: issue, sort: [ColumnSort(.uniqueInlinks, descending: true)])
-                    var rows = try ids.prefix(Self.briefAddresses).compactMap { id in try c.pageRow(id).map { (url: $0.url, value: try c.value(issue, $0, details)) } }
-                    // «Индексируется» у каждой страницы ничего не добавляет, а рядом с «noindex» у соседней – да.
-                    if rows.allSatisfy({ $0.value == Indexability.indexable.title }) { rows = rows.map { ($0.url, "") } }
-                    let values = rows.map { BriefText.value($0.value, origin: reader.origin) }
-                    let what = issue.valueTitle
-                    // «Самая похожая страница» посреди строки – со строчной, «Title», «H1» и «Content-Type» – как есть.
-                    let isRussian = what.unicodeScalars.first.map { ("А"..."Я").contains($0) } ?? false
-                    let hasLengths = [.title, .description].contains(issue.group) || [.h1TooLong, .h2TooLong, .h2Duplicate, .imagesLongAlt].contains(issue)
-                    out.append("**Страницы**" + (values.contains { !$0.isEmpty }
-                        ? ", после адреса – \(isRussian ? what.prefix(1).lowercased() + what.dropFirst() : what)" + (hasLengths ? ", в скобках – длина" : "") : "") + ":")
-                    out.append(rows.indices.map { i in
-                        "\(i + 1). \(BriefText.link(rows[i].url, origin: reader.origin))" + (values[i].isEmpty ? "" : (values[i].hasPrefix("→") ? " " : " – ") + values[i])
-                    }.joined(separator: "\n"))
-                    if ids.count > Self.briefAddresses { out.append(try rest(issue, ids)) }
+                    let hidden = try issue.duplicate != nil ? listGroups(issue, ids, c, &out) : listPages(issue, ids, c, details, &out)
+                    if ids.count > Self.briefAddresses { out.append(try rest(issue, ids, hidden)) }
                 }
             }
         }
         return out.joined(separator: "\n\n") + "\n"
+    }
+
+    /// Адреса проблемы, а то, что повторяется на многих страницах, – отдельно и один раз (P-747-28). Возвращает, сколько страниц осталось за текстом.
+    private func listPages(_ issue: IssueID, _ ids: [Int32], _ c: CrawlConnection, _ details: IssueDetails, _ out: inout [String]) throws -> Int {
+        let origin = reader.origin, template = try reader.template(of: issue, ids), own = template?.own ?? ids
+        let common = Set((template?.items ?? []).map(\.name))
+        if let items = template?.items {
+            out.append("**Повторяется на многих страницах** – похоже, это шаблон: меню, подвал или общий блок. Там и исправляйте, один раз:")
+            out.append(try items.prefix(Self.briefAddresses).map { item in
+                "- \(BriefText.value(item.name, origin: origin)) – на страницах: \(item.pages)" + (item.zoneTitles.isEmpty ? "" : " (\(item.zoneTitles.joined(separator: ", ")))")
+                    + ", например \(BriefText.link(URLNormalizer.display(try c.url(item.example)), origin: origin))"
+            }.joined(separator: "\n") + (items.count > Self.briefAddresses ? "\n- и ещё пунктов: \(items.count - Self.briefAddresses)" : ""))
+            if own.isEmpty { return 0 }
+        }
+        var rows = try own.prefix(Self.briefAddresses).compactMap { id in
+            try c.pageRow(id).map { row in
+                (url: row.url, value: try common.isEmpty ? c.value(issue, row, details) : c.items(issue, id, details, limit: .max)?.own(without: common)?.text ?? "")
+            }
+        }
+        // «Индексируется» у каждой страницы ничего не добавляет, а рядом с «noindex» у соседней – да.
+        if rows.allSatisfy({ $0.value == Indexability.indexable.title }) { rows = rows.map { ($0.url, "") } }
+        let values = rows.map { BriefText.value($0.value, origin: origin) }
+        let what = issue.valueTitle
+        // «Самая похожая страница» посреди строки – со строчной, «Title», «H1» и «Content-Type» – как есть.
+        let isRussian = what.unicodeScalars.first.map { ("А"..."Я").contains($0) } ?? false
+        let hasLengths = [.title, .description].contains(issue.group) || [.h1TooLong, .h2TooLong, .imagesLongAlt].contains(issue)
+        out.append((template == nil ? "**Страницы**" : "**Страницы, где есть и другое:** \(own.count)") + (values.contains { !$0.isEmpty }
+            ? ", после адреса – \(isRussian ? what.prefix(1).lowercased() + what.dropFirst() : what)" + (hasLengths ? ", в скобках – длина" : "") : "") + ":")
+        out.append(rows.indices.map { i in
+            "\(i + 1). \(BriefText.link(rows[i].url, origin: origin))" + (values[i].isEmpty ? "" : (values[i].hasPrefix("→") ? " " : " – ") + values[i])
+        }.joined(separator: "\n"))
+        return own.count - rows.count
+    }
+
+    /// Повторы – группами (P-747-27): в сплошном списке одинаковые страницы стояли бы далеко друг от друга. Сначала группа, где страница с наибольшим
+    /// числом входящих.
+    private func listGroups(_ issue: IssueID, _ ids: [Int32], _ c: CrawlConnection, _ out: inout [String]) throws -> Int {
+        let all = try reader.duplicates(issue)
+        var groups: [Int] = [], seen: Set<Int> = []
+        for id in ids { if let g = all.group(of: id), seen.insert(g).inserted { groups.append(g) } }
+        // Одна группа на тысячи страниц не должна занять всё место, но если групп мало, адресов в каждой больше.
+        let most = ids.count <= Self.briefAddresses ? Int.max : max(10, Self.briefAddresses / max(1, groups.count))
+        var shown = 0, counted = 0, lines: [String] = [], number = 0
+        for g in groups {
+            let pages = all.pages(g), left = Self.briefAddresses - shown
+            // Группа из одного адреса ни о чём не говорит.
+            guard left >= 2 else { break }
+            number += 1
+            let taken = pages.prefix(min(most, left)), first = try c.pageRow(pages.first!)
+            let same: String? = switch issue {
+            case .titleDuplicate: first?.title
+            case .descriptionDuplicate: first?.description
+            case .h1Duplicate: first?.h1
+            case .h2Duplicate: first?.h2
+            default: nil
+            }
+            // В кавычках: заголовок «- Акция» или «# 1» в начале пункта стал бы разметкой.
+            let name = same.map { $0.isEmpty ? "" : "«\(BriefText.value($0, origin: reader.origin))» – " } ?? ""
+            lines.append("\(number). \(name)страниц: \(pages.count)")
+            lines += try taken.map { "   - \(BriefText.link(URLNormalizer.display(try c.url($0)), origin: reader.origin))" }
+            if pages.count > taken.count { lines.append("   - и ещё страниц: \(pages.count - taken.count)") }
+            shown += taken.count
+            counted += pages.count
+        }
+        let what = switch issue {
+        case .titleDuplicate: "у каждой группы один title"
+        case .descriptionDuplicate: "у каждой группы один description"
+        case .h1Duplicate: "у каждой группы один H1"
+        case .h2Duplicate: "у каждой группы один первый H2"
+        case .duplicateContent: "в каждой группе текст один и тот же"
+        default: "в каждой группе – варианты одного адреса"
+        }
+        out.append("**Группы страниц: \(groups.count)**, \(what):")
+        out.append(lines.joined(separator: "\n"))
+        return ids.count - counted
     }
 
     /// `queued` – сколько адресов ждут обхода; nil – обход закончен.

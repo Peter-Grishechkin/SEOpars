@@ -451,17 +451,24 @@ public final class IssueDetails {
         var url: (Int32) throws -> String
         /// Ссылки страницы по порядку записи.
         var outlinks: (Int32) throws -> [LinkRecord]
+        /// Такая же страница и сколько их всего (`DuplicateGroups.twin`).
+        var twin: (IssueID, Int32) throws -> (page: Int32, total: Int)?
     }
     private let source: Source
     private let links: LinkChecks
     private var anchors = LinkChecks.KnownAnchors()
     private var addresses: [Int32: LinkChecks.Address] = [:]
+    /// Прошлая «такая же страница»: у шаблонного сайта она одна на всех.
+    private var lastTwin: (id: Int32, name: String)?
     /// Сколько разных целей перечислять.
-    static let maxShown = 10
+    static let maxShown = IssueItems.maxShown
 
     public convenience init(_ data: CrawlData, _ analysis: CrawlAnalysis) {
-        self.init(.init(page: data.page, metrics: { analysis.metrics[$0] }, url: data.url, outlinks: { (analysis.outlinks[$0] ?? []).map { data.links[$0] } }),
-                  data.config.thresholds)
+        var groups: [IssueID: DuplicateGroups] = [:]
+        self.init(.init(page: data.page, metrics: { analysis.metrics[$0] }, url: data.url, outlinks: { (analysis.outlinks[$0] ?? []).map { data.links[$0] } }) { issue, id in
+            if groups[issue] == nil { groups[issue] = DuplicateGroups(data, analysis, issue) }
+            return groups[issue]?.twin(of: id)
+        }, data.config.thresholds)
     }
 
     init(_ source: Source, _ t: Thresholds) {
@@ -480,28 +487,20 @@ public final class IssueDetails {
         switch issue {
         case .tooManyInternalOutlinks, .tooManyExternalOutlinks, .mixedContent, .nearDuplicateContent, .brokenAnchors, .lowWordCount,
              .jsonLDInvalid, .schemaFieldMissing: true
-        default: issue.group == .urls || LinkChecks.ids.contains(issue)
+        default: issue.group == .urls || issue.duplicate != nil || LinkChecks.ids.contains(issue)
         }
     }
 
     func details(_ issue: IssueID, page id: Int32) throws -> String? {
+        if issue.duplicate != nil { return try twin(issue, id) }
+        if let items = try items(issue, page: id) { return items.text }
         guard Self.has(issue), let p = try source.page(id), let m = try source.metrics(id) else { return nil }
         switch issue {
         case .tooManyInternalOutlinks: return "внутренних: \(m.outInternal)"
         case .tooManyExternalOutlinks: return "внешних: \(m.outExternal)"
-        case .mixedContent:
-            let samples = p.html?.insecureResourceSamples ?? []
-            let total = p.html?.insecureResources ?? 0
-            return Self.list(total, samples.prefix(Self.maxShown).map(URLNormalizer.display), of: total)
         case .nearDuplicateContent:
             guard let near = m.nearDuplicate else { return nil }
             return "\(near.percent) % – \(URLNormalizer.display(try source.url(near.page)))"
-        case .brokenAnchors:
-            let broken = try (p.html?.fragmentLinks ?? []).filter { PageAnchors.isBroken($0, target: try source.page($0.target)) }
-            let shown = try broken.prefix(Self.maxShown).map { l in
-                (l.target == id ? "" : URLNormalizer.display(try source.url(l.target))) + "#" + (l.fragment.removingPercentEncoding ?? l.fragment)
-            }
-            return Self.list(broken.count, shown, of: broken.count)
         case .lowWordCount: return p.html.map { "слов: \($0.wordsSummary)" }
         case .jsonLDInvalid:
             let errors = (p.html?.jsonLDErrors ?? []).filter { !$0.reason.isLimit }
@@ -513,7 +512,34 @@ public final class IssueDetails {
         case .urlRepeatedSegment: return "повтор: \(URLChecks.repeatedPart(CrawlScope.path(of: URLNormalizer.display(p.url))) ?? "")"
         // Закрытую страницу видно сразу: у неё исправлять нечего.
         case _ where issue.group == .urls: return m.indexability.title
-        default: return try linkTargets(issue, page: id)
+        default: return nil
+        }
+    }
+
+    /// «как у https://e.ru/a, всего одинаковых: 4».
+    private func twin(_ issue: IssueID, _ id: Int32) throws -> String? {
+        guard let (page, total) = try source.twin(issue, id) else { return nil }
+        if lastTwin?.id != page { lastTwin = (page, URLNormalizer.display(try source.url(page))) }
+        return (issue == .urlVariantDuplicate ? "" : "как у ") + lastTwin!.name + (total > 2 ? ", всего одинаковых: \(total)" : "")
+    }
+
+    /// Находки по штукам – у проверок ссылок, смешанного контента и якорей; остальные – `CrawlConnection.items`. Имён не больше `limit`.
+    func items(_ issue: IssueID, page id: Int32, limit: Int = maxShown) throws -> IssueItems? {
+        switch issue {
+        case .mixedContent:
+            guard let h = try source.page(id)?.html else { return nil }
+            return IssueItems(total: h.insecureResources ?? 0, items: h.insecureResourceSamples.prefix(limit).map { .init(name: URLNormalizer.display($0)) })
+        case .brokenAnchors:
+            let broken = try (source.page(id)?.html?.fragmentLinks ?? []).filter { PageAnchors.isBroken($0, target: try source.page($0.target)) }
+            return IssueItems(total: broken.count, items: try broken.prefix(limit).map { l in
+                .init(name: (l.target == id ? "" : URLNormalizer.display(try source.url(l.target))) + "#" + (l.fragment.removingPercentEncoding ?? l.fragment))
+            })
+        case _ where LinkChecks.ids.contains(issue):
+            let from = try address(id)
+            return try targets(id, withAnchors: issue == .nonDescriptiveAnchors, limit: limit) {
+                links.mask($0, source: from, target: try address($0.target), &anchors) & LinkChecks.bit(issue) != 0
+            }
+        default: return nil
         }
     }
 
@@ -522,31 +548,29 @@ public final class IssueDetails {
         var anchor: String
     }
 
-    /// «3: «подробнее» → e.ru/a | «здесь» → e.ru/b ×2».
-    private func linkTargets(_ issue: IssueID, page id: Int32) throws -> String {
-        let from = try address(id)
-        return try targets(id, withAnchors: issue == .nonDescriptiveAnchors) {
-            links.mask($0, source: from, target: try address($0.target), &anchors) & LinkChecks.bit(issue) != 0
-        }
-    }
-
-    /// Куда ведут ссылки страницы, подходящие под `matches`: «3: e.ru/a | e.ru/b ×2».
-    func targets(_ id: Int32, withAnchors: Bool = false, _ matches: (LinkRecord) throws -> Bool) throws -> String {
-        var counts: [Found: Int] = [:]
-        var order: [Found] = []
+    /// Куда ведут ссылки страницы, подходящие под `matches`. С анкором – «подробнее» → e.ru/a.
+    func targets(_ id: Int32, withAnchors: Bool = false, limit: Int = maxShown, _ matches: (LinkRecord) throws -> Bool) throws -> IssueItems {
+        var place: [Found: Int] = [:]
+        var found: [(link: Found, count: Int, zones: UInt8)] = []
         for l in try source.outlinks(id) where try matches(l) {
-            let f = Found(target: l.target, anchor: withAnchors ? l.anchor : "")
-            if counts.updateValue(counts[f, default: 0] + 1, forKey: f) == nil { order.append(f) }
+            let f = Found(target: l.target, anchor: withAnchors ? l.anchor : ""), n = place[f] ?? found.count
+            if n == found.count {
+                place[f] = n
+                found.append((f, 0, 0))
+            }
+            found[n].count += 1
+            found[n].zones |= 1 << l.zone.rawValue
         }
-        let shown = try order.prefix(Self.maxShown).map { f in
-            (withAnchors ? "«\(f.anchor)» → " : "") + URLNormalizer.display(try source.url(f.target)) + (counts[f]! > 1 ? " ×\(counts[f]!)" : "")
-        }
-        return Self.list(counts.values.reduce(0, +), shown, of: order.count)
+        return IssueItems(total: found.reduce(0) { $0 + $1.count }, items: try found.prefix(limit).map { f in
+            .init(name: (withAnchors ? "«\(f.link.anchor)» → " : "") + URLNormalizer.display(try source.url(f.link.target)), count: f.count, zones: f.zones)
+        }, distinct: found.count)
     }
 
     private func address(_ id: Int32) throws -> LinkChecks.Address {
         if let a = addresses[id] { return a }
         let a = LinkChecks.Address(try source.url(id))
+        // Меню повторяется на каждой странице, остальное – редко: без предела здесь собрались бы адреса всего обхода.
+        if addresses.count >= 20_000 { addresses.removeAll(keepingCapacity: true) }
         addresses[id] = a
         return a
     }

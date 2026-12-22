@@ -6,7 +6,15 @@ final class CrawlConnection {
     let results: CrawlResults
     let context: CrawlContext
     let decoder = JSONDecoder()
+    /// Чей это обход: у читателя группы повторов и ответы адресов, одни на все соединения. Ставит `CrawlReader.separate`.
+    weak var reader: CrawlReader?
+    private func owner() throws -> CrawlReader {
+        guard let reader else { throw StoreError(description: "Соединение с обходом открыто без читателя") }
+        return reader
+    }
     private var statements: [String: (st: Statement, row: NamedRow)] = [:]
+    /// Ответы адресов – у читателя, на все соединения один массив. Запрос на каждую ссылку страницы был самым долгим в выгрузке битых ссылок и ссылок на редирект.
+    private lazy var targets = Result { try owner().linkTargetsByURL() }
 
     init(_ results: CrawlResults, _ context: CrawlContext) {
         self.results = results
@@ -165,7 +173,8 @@ final class CrawlConnection {
             last = (id, found.0, found.1)
             return last
         }
-        return IssueDetails(.init(page: { try load($0)?.page }, metrics: { try load($0)?.metrics }, url: url, outlinks: outlinks), context.thresholds)
+        return IssueDetails(.init(page: { try load($0)?.page }, metrics: { try load($0)?.metrics }, url: url, outlinks: outlinks,
+                                  twin: { [weak self] issue, id in try self?.owner().duplicates(issue).twin(of: id) }), context.thresholds)
     }
 
     private func facts(_ id: Int32) throws -> (PageRecord, PageMetrics)? {
@@ -207,44 +216,89 @@ final class CrawlConnection {
 
     private static func quoted(_ heading: String) -> String { heading.isEmpty ? "(пустой)" : "«\(heading)»" }
 
+    /// Находки проверки на странице по штукам; nil – у проверки они не перечисляются. Имён не больше `limit`.
+    func items(_ i: IssueID, _ id: Int32, _ details: IssueDetails, limit: Int = IssueItems.maxShown) throws -> IssueItems? {
+        guard IssueItems.has(i) else { return nil }
+        if let items = try details.items(i, page: id, limit: limit) { return items }
+        /// Число и список из одной строки `pages`: вся запись страницы с её шестью десятками полей разбирается в разы дольше.
+        func number(_ column: String) throws -> Int { try count("SELECT \(column) FROM pages WHERE id = ?", [id]) }
+        func list<T: Decodable>(_ column: String) throws -> [T] {
+            try first("SELECT \(column) FROM pages WHERE id = ?", [id]) { r in try r.data(column).map { try decoder.decode([T].self, from: $0) } } ?? []
+        }
+        func target(_ id: Int32) throws -> LinkTarget {
+            let all = try targets.get()
+            return all.indices.contains(Int(id)) ? all[Int(id)] : LinkTarget(state: nil, status: 0)
+        }
+        /// Внутренние ссылки `<a>` страницы – как в счётчиках `StoreAnalyzer`.
+        func own(_ matches: (LinkRecord) throws -> Bool) throws -> IssueItems {
+            try details.targets(id, limit: limit) { l in try !l.external && (l.kind == .anchor || l.kind == .image) && matches(l) }
+        }
+        /// Повторы – один раз. Картинка прямо в коде (data:) – килобайты, хватит начала.
+        func images(_ total: Int, _ samples: [String]) -> IssueItems {
+            var items: [IssueItems.Item] = []
+            for src in samples {
+                let name = src.isEmpty ? "(нет src)" : src.hasPrefix("data:") ? src.prefix(40) + "…" : src
+                if let n = items.firstIndex(where: { $0.name == name }) { items[n].count += 1 } else { items.append(.init(name: name)) }
+            }
+            return IssueItems(total: total, items: items)
+        }
+        func headings(_ all: [String]) -> IssueItems { IssueItems(total: all.count, items: all.map { .init(name: $0) }) }
+        switch i {
+        // Сами ссылки, а не только их число: исправлять будут по этому списку.
+        case .brokenInternalLinks: return try own { try target($0.target).isBroken }
+        case .linksToRedirects:
+            return try own { l in
+                let t = try target(l.target)
+                return t.isRedirect && !t.isBroken
+            }
+        case .internalNofollow: return try own { $0.rel.contains(.nofollow) }
+        case .imagesWithoutAlt:
+            return images(try number("images_without_alt"), try list("images_without_alt_samples"))
+        case .imagesEmptyAlt:
+            return images(try number("images_empty_alt"), try list("images_empty_alt_samples"))
+        case .imagesLongAlt:
+            let max = context.thresholds.altMax, all: [Int] = try list("alt_lengths"), longest: [ImageAltSample] = try list("longest_alts")
+            return images(all.count { $0 > max }, longest.filter { $0.length > max }.map { "\($0.src) (\($0.length))" })
+        case .headingSkippedLevel:
+            let all: [Heading] = try list("headings")
+            return headings(zip(all, all.dropFirst()).filter { $1.level > $0.level + 1 }.map { "H\($0.level) → H\($1.level) \(Self.quoted($1.text))" })
+        case .headingEmpty:
+            // Самого заголовка на странице не видно: место – по прошлому.
+            let all: [Heading] = try list("headings")
+            return headings(all.indices.filter { all[$0].level > 1 && all[$0].text.isEmpty }.map { n in
+                "H\(all[n].level)" + (all[..<n].last { !$0.text.isEmpty }.map { " после «\($0.text)»" } ?? "")
+            })
+        case .headingBeforeH1:
+            let all: [Heading] = try list("headings")
+            return headings(all.prefix { $0.level > 1 }.map { "H\($0.level) \(Self.quoted($0.text))" })
+        default: return nil
+        }
+    }
+
     /// Значение в таблице проверки и в её CSV: подробности, а где их нет – то, на что проверка смотрела.
     func value(_ i: IssueID, _ r: PageRow, _ details: IssueDetails) throws -> String {
-        if let text = try details.details(i, page: r.id) { return text }
+        let found = try details.details(i, page: r.id)
+        // Что повторяется, видно по самой строке, а где ещё – в подробностях.
+        let twin = i.duplicate == nil ? "" : found.map { " – " + $0 } ?? ""
+        if let found, i.duplicate == nil || [.duplicateContent, .urlVariantDuplicate].contains(i) { return found }
+        if let items = try items(i, r.id, details) { return items.text }
         func html() throws -> HTMLInfo? { try record(r.id)?.html }
-        /// Внутренние ссылки `<a>` страницы – как в счётчиках `StoreAnalyzer`.
-        func own(_ matches: (LinkRecord) throws -> Bool) throws -> String {
-            try details.targets(r.id) { l in try !l.external && (l.kind == .anchor || l.kind == .image) && matches(l) }
-        }
-        func listed(_ all: [String]) -> String { IssueDetails.list(all.count, Array(all.prefix(IssueDetails.maxShown)), of: all.count) }
-        /// «5: a.jpg | b.jpg | ещё 2», повторы – один раз. Картинка прямо в коде (data:) – килобайты, хватит начала.
-        func images(_ total: Int, _ samples: [String]) -> String {
-            let names = samples.map { $0.isEmpty ? "(нет src)" : $0.hasPrefix("data:") ? $0.prefix(40) + "…" : $0 }
-            var shown: [String] = []
-            for name in names where shown.count < IssueDetails.maxShown && !shown.contains(name) { shown.append(name) }
-            return IssueDetails.list(total, shown, of: shown.count + total - names.count(where: shown.contains))
-        }
+        func listed(_ all: [String]) -> String { IssueItems(total: all.count, items: all.map { .init(name: $0) }).text }
         switch i.group {
-        case .title: return r.title.isEmpty ? "—" : "\(r.title) (\(r.titleLength))"
-        case .description: return r.description.isEmpty ? "—" : "\(r.description) (\(r.descriptionLength))"
+        case .title: return (r.title.isEmpty ? "—" : "\(r.title) (\(r.titleLength))") + twin
+        case .description: return (r.description.isEmpty ? "—" : "\(r.description) (\(r.descriptionLength))") + twin
         case .h1, .headings:
             // Остальным хватает строки таблицы, заголовки страницы им читать незачем.
-            let needsAll: Set<IssueID> = [.h1Multiple, .h1Empty, .h1TooLong, .h2TooLong, .headingSkippedLevel, .headingEmpty, .headingBeforeH1]
+            let needsAll: Set<IssueID> = [.h1Multiple, .h1Empty, .h1TooLong, .h2TooLong]
             let all = needsAll.contains(i) ? try html()?.headings ?? [] : []
             func long(_ level: Int, _ max: Int) -> String { listed(all.filter { $0.level == level && $0.text.count > max }.map { "\($0.text) (\($0.text.count))" }) }
             switch i {
             case .h1Multiple, .h1Empty: return listed(all.filter { $0.level == 1 }.map { Self.quoted($0.text) })
             case .h1TooLong: return long(1, context.thresholds.h1Max)
             case .h2TooLong: return long(2, context.thresholds.h2Max)
-            case .h2Duplicate: return "\(r.h2) (\(r.h2.count))"
+            case .h2Duplicate: return "\(r.h2) (\(r.h2.count))" + twin
             case .h2Missing: return r.h2Count == 0 ? "H2: 0" : "только вне текста страницы: \(r.h2Count)"
-            case .headingSkippedLevel: return listed(zip(all, all.dropFirst()).filter { $1.level > $0.level + 1 }.map { "H\($0.level) → H\($1.level) \(Self.quoted($1.text))" })
-            case .headingEmpty:
-                // Самого заголовка на странице не видно: место – по прошлому.
-                return listed(all.indices.filter { all[$0].level > 1 && all[$0].text.isEmpty }.map { n in
-                    "H\(all[n].level)" + (all[..<n].last { !$0.text.isEmpty }.map { " после «\($0.text)»" } ?? "")
-                })
-            case .headingBeforeH1: return listed(all.prefix { $0.level > 1 }.map { "H\($0.level) \(Self.quoted($0.text))" })
-            default: return r.h1
+            default: return r.h1 + twin
             }
         case .responses:
             switch i {
@@ -268,20 +322,16 @@ final class CrawlConnection {
         case .hreflang:
             switch i {
             // Язык – анкор такой ссылки. Правила – как у `StoreAnalyzer`.
-            case .hreflangTargetNon200: return try details.targets(r.id, withAnchors: true) { try $0.kind == .hreflang && response($0.target)?.isWrongForHreflang ?? false }
+            case .hreflangTargetNon200: return try details.targets(r.id, withAnchors: true) { try $0.kind == .hreflang && response($0.target)?.isWrongForHreflang ?? false }.text
             case .hreflangNoReturn:
                 return try details.targets(r.id, withAnchors: true) { l in
                     guard l.kind == .hreflang, l.target != r.id, try step(l.target)?.isContentPage ?? false else { return false }
                     return try !outlinks(l.target).contains { $0.kind == .hreflang && $0.target == r.id }
-                }
+                }.text
             default: return (try html()?.hreflang ?? []).map(\.lang).joined(separator: ", ")
             }
         case .links:
             switch i {
-            // Сами ссылки, а не только их число: исправлять будут по этому списку.
-            case .brokenInternalLinks: return try own { try response($0.target)?.isBroken ?? false }
-            case .linksToRedirects: return try own { try response($0.target).map { $0.isRedirect && !$0.isBroken } ?? false }
-            case .internalNofollow: return try own { $0.rel.contains(.nofollow) }
             // У тупика все внутренние исходящие – ссылки на себя.
             case .deepPages: return "кликов: \(r.depthText)"
             case .noInternalOutlinks: return "на себя: \(r.outInternal), внешних: \(r.outExternal)"
@@ -290,11 +340,6 @@ final class CrawlConnection {
         case .urls: return r.indexability
         case .content:
             switch i {
-            case .imagesWithoutAlt: return images(r.imagesWithoutAlt, try html()?.imagesWithoutAltSamples ?? [])
-            case .imagesEmptyAlt: return images(r.imagesEmptyAlt, try html()?.imagesEmptyAltSamples ?? [])
-            case .imagesLongAlt:
-                let max = context.thresholds.altMax
-                return images(r.imagesLongAlt, (try html()?.longestAlts ?? []).filter { $0.length > max }.map { "\($0.src) (\($0.length))" })
             case .jsRenderedContent: return try html()?.jsRenderingSummary ?? ""
             default: return r.title
             }
@@ -314,6 +359,8 @@ extension IssueID {
         case .jsRenderedContent: return "Признаки"
         case .mixedContent: return "Ресурсы"
         case .nearDuplicateContent: return "Самая похожая страница"
+        case .duplicateContent: return "Такой же текст"
+        case .urlVariantDuplicate: return "Другой вариант адреса"
         case .lowWordCount: return "Слова"
         case .urlTooLong: return "Длина"
         case .urlRepeatedSegment: return "Повтор"

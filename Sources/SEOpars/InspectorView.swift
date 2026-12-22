@@ -28,6 +28,8 @@ struct InspectorView: View {
     @State private var details: CrawlReader.PageDetails?
     /// `other`, из которого прочитана `details`: номера страниц у обходов свои.
     @State private var source: CrawlReader?
+    /// С какими страницами совпали title, H1, текст (P-747-27). Приходит следом: в первый раз это проход по обходу.
+    @State private var duplicates: [(name: String, text: String)] = []
     /// Почему выбранную страницу не показать.
     @State private var problem: String?
 
@@ -62,7 +64,7 @@ struct InspectorView: View {
                 .padding(8)
                 Group {
                     switch shownTab {
-                    case .summary: SummaryPane(session: session, summary: source?.summary ?? session.summary, fields: (source?.config ?? session.config).customFields, details: details)
+                    case .summary: SummaryPane(session: session, summary: source?.summary ?? session.summary, fields: (source?.config ?? session.config).customFields, details: details, duplicates: duplicates)
                     case .headings: HeadingsPane(page: page)
                     case .inlinks: LinksPane(session: session, other: source, page: page.id, incoming: true, pageId: $pageId).id(source.map(ObjectIdentifier.init))
                     case .outlinks: LinksPane(session: session, other: source, page: page.id, incoming: false, pageId: $pageId).id(source.map(ObjectIdentifier.init))
@@ -96,7 +98,11 @@ struct InspectorView: View {
         do {
             let found = try await reader.background { try $0.page(id) }
             guard !Task.isCancelled else { return }
+            if found?.page.id != details?.page.id || other !== source { duplicates = [] }
             (details, source, problem) = (found, other, found == nil ? "Этот адрес не обойдён" : nil)
+            // Не прочитались – остальное в «Сводке» верно и без них.
+            guard let found, let notes = try? await reader.background({ try $0.duplicateNotes(found) }), !Task.isCancelled else { return }
+            duplicates = notes
         } catch {
             if !Task.isCancelled { (details, problem) = (nil, "Не удалось прочитать страницу: \(error)") }
         }
@@ -142,6 +148,7 @@ struct SummaryPane: View {
     /// Свои поля того же обхода (P-1066).
     let fields: [CustomField]
     let details: CrawlReader.PageDetails
+    let duplicates: [(name: String, text: String)]
 
     var body: some View {
         let m = details.metrics
@@ -257,6 +264,7 @@ struct SummaryPane: View {
         if let errors = h.jsonLDErrorsSummary { add("Ошибки JSON-LD", errors) }
         if let faults = h.schemaFaultsSummary { add("Нет полей", faults) }
         add("Слов", h.wordsSummary)
+        if !duplicates.isEmpty { add("Повторы", duplicates.map { "\($0.name) – \($0.text)" }.joined(separator: "\n")) }
         if let near = m.nearDuplicate { add("Почти дубль", "\(near.percent) % текста – \(URLNormalizer.display(details.nearDuplicateURL ?? ""))") }
         add("Хеш текста", h.contentHash)
         add("Картинки", "\(h.imagesCount), без alt: \(h.imagesWithoutAlt), пустой alt: \(h.imagesEmptyAlt), alt длиннее \(t.altMax): \(h.longAltCount(max: t.altMax))")

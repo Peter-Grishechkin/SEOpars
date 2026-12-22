@@ -372,7 +372,7 @@ public final class CrawlComparison: @unchecked Sendable {
 
     /// Соединение с обходом для одного потока. Сменились результаты анализа в файле – ошибка, а не смесь двух анализов.
     fileprivate static func connect(_ reader: CrawlReader) throws -> CrawlConnection {
-        let c = CrawlConnection(try reader.results.reopen(), reader.context)
+        let c = try reader.separate()
         try c.results.checkIsCurrent()
         // Обе таблицы читаются по порядку, большой кеш страниц файла не нужен, а соединений – по два на поток.
         try c.results.db.exec("PRAGMA cache_size = -500")

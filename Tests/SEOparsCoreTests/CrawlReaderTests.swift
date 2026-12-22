@@ -340,11 +340,18 @@ import Testing
 
     /// `IssueDetail.detailValue` из OtherViews.swift.
     static func detailValue(_ i: IssueID, _ r: PageRow, _ p: Pair) -> String {
-        if let text = IssueDetails(p.data, p.analysis).text(i, page: r.id) { return text }
+        let details = IssueDetails(p.data, p.analysis).text(i, page: r.id)
+        switch i {
+        case .titleDuplicate: return "\(r.title) (\(r.titleLength)) – \(details ?? "")"
+        case .descriptionDuplicate: return "\(r.description) (\(r.descriptionLength)) – \(details ?? "")"
+        case .h1Duplicate: return "\(r.h1) – \(details ?? "")"
+        case .h2Duplicate: return "\(r.h2) (\(r.h2.count)) – \(details ?? "")"
+        default: if let details { return details }
+        }
         let page = p.data.page(r.id), m = p.analysis.metrics[r.id], headings = page?.html?.headings ?? []
         func quoted(_ s: String) -> String { s.isEmpty ? "(пустой)" : "«\(s)»" }
         func listed(_ all: [String]) -> String { "\(all.count): " + (all.prefix(10) + (all.count > 10 ? ["ещё \(all.count - 10)"] : [])).joined(separator: " | ") }
-        func links(anchors: Bool = false, _ matches: (LinkRecord) -> Bool) -> String { (try? IssueDetails(p.data, p.analysis).targets(r.id, withAnchors: anchors, matches)) ?? "" }
+        func links(anchors: Bool = false, _ matches: (LinkRecord) -> Bool) -> String { (try? IssueDetails(p.data, p.analysis).targets(r.id, withAnchors: anchors, matches).text) ?? "" }
         func own(_ matches: (LinkRecord) -> Bool) -> String { links { !$0.external && [.anchor, .image].contains($0.kind) && matches($0) } }
         func images(_ total: Int, _ samples: [String]) -> String {
             let names = samples.map { $0.isEmpty ? "(нет src)" : $0 }, distinct = names.indices.filter { names.firstIndex(of: names[$0]) == $0 }.map { names[$0] }

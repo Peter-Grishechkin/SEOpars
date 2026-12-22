@@ -246,7 +246,7 @@ import Testing
     @Test func copied() throws {
         try StoreAnalyzerTests.inTemporaryDirectory { dir in
             let export = CrawlExport(try Self.reader(Self.crawl(), in: dir)), text = try export.brief([.titleMissing])
-            #expect(text.contains("И ещё страниц: 10. Здесь только первые 50, полный список – по запросу.") && !text.contains(".csv"))
+            #expect(text.contains("И ещё страниц: 10. Полный список – по запросу.") && !text.contains(".csv"))
             #expect(text.contains("- Исполнитель:\n") && !text.contains("## Программисту") && text.contains("## Контент-менеджеру"))
             #expect(try export.brief([.h1Missing]).hasSuffix("Проблем не найдено.\n"))
             #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { !$0.contains("seocrawl") } == [])
@@ -284,6 +284,117 @@ import Testing
         }
     }
 
+    // MARK: Повторы и шаблон
+
+    /// Группа повторов целиком, самая заметная страница – первой; у каждой страницы видно, с какой она совпала и сколько их.
+    @Test func duplicatesAreGrouped() throws {
+        try StoreAnalyzerTests.inTemporaryDirectory { dir in
+            var d = Self.crawl()
+            for (i, id) in [10, 20, 30, 40, 50].enumerated() {
+                d.pages[id].html?.titles = [i < 3 ? "- Чай *улун*" : "Пуэр"]
+                d.pages[id].html?.contentHash = i < 2 ? "a" : ""
+            }
+            for source: Int32 in [5, 6, 7] { d.links.append(LinkRecord(source: source, target: 30, anchor: "чай", rel: [], kind: .anchor, zone: .content, external: false)) }
+            let reader = try Self.reader(d, in: dir), text = try CrawlExport(reader).brief([.titleDuplicate, .duplicateContent])
+            #expect(text.contains("""
+                **Группы страниц: 1**, в каждой группе текст один и тот же:
+
+                1. страниц: 2
+                   - [/p7](https://e.com/p7)
+                   - [/p17](https://e.com/p17)
+                """), "\(text)")
+            #expect(text.contains("""
+                **Группы страниц: 2**, у каждой группы один title:
+
+                1. «- Чай \\*улун\\*» – страниц: 3
+                   - [/p27](https://e.com/p27)
+                   - [/p7](https://e.com/p7)
+                   - [/p17](https://e.com/p17)
+                2. «Пуэр» – страниц: 2
+                """), "\(text)")
+            #expect(try reader.values(of: .titleDuplicate, reader.rows([10, 30, 40])) == [
+                "- Чай *улун* (12) – как у https://e.com/p27, всего одинаковых: 3", "- Чай *улун* (12) – как у https://e.com/p7, всего одинаковых: 3", "Пуэр (4) – как у https://e.com/p47",
+            ])
+            let page = try reader.page(10), notes = try reader.duplicateNotes(#require(page))
+            #expect(notes.map { "\($0.name): \($0.text)" } == ["Title: как у https://e.com/p27, всего одинаковых: 3", "Текст: как у https://e.com/p17"])
+        }
+    }
+
+    /// Одна группа на все страницы места не занимает: первые адреса и сколько ещё. У следующих групп адреса тоже есть.
+    @Test func bigGroupIsCut() throws {
+        try StoreAnalyzerTests.inTemporaryDirectory { dir in
+            var d = Self.crawl()
+            for id in 3..<63 { d.pages[id].html?.titles = [id < 60 ? "Чай" : "Пуэр"] }
+            let text = try CrawlExport(Self.reader(d, in: dir)).brief([.titleDuplicate]), lines = text.components(separatedBy: "\n")
+            #expect(lines.count { $0.hasPrefix("   - [") } == 28 && lines.contains("   - и ещё страниц: 32") && lines.contains("1. «Пуэр» – страниц: 3"), "\(text)")
+            #expect(text.hasSuffix("\n\nПолный список – по запросу.\n"))
+        }
+    }
+
+    /// Битая ссылка меню и картинка подвала – по одному пункту, страницы со своей ошибкой – отдельно и только с ней. CSV – прежний, со всем.
+    @Test func templateIsOneItem() throws {
+        try StoreAnalyzerTests.inTemporaryDirectory { dir in
+            var d = Self.crawl()
+            let lost = Int32(d.urls.count)
+            d.urls.append("https://e.com/lost")
+            var p = PageRecord(id: lost, url: "https://e.com/lost", state: .fetched)
+            p.statusCode = 500
+            d.pageIndex[lost] = d.pages.count
+            d.pages.append(p)
+            func link(_ from: Int32, _ to: Int32, _ zone: LinkZone) { d.links.append(LinkRecord(source: from, target: to, anchor: "чай", rel: [], kind: .anchor, zone: zone, external: false)) }
+            for id: Int32 in 3..<63 {
+                link(id, 1, .nav)
+                link(id, 1, .footer)
+                d.pages[Int(id)].html?.imagesWithoutAlt = id == 9 ? 3 : 1
+                d.pages[Int(id)].html?.imagesWithoutAltSamples = id == 9 ? ["/logo.svg", "/own.jpg", "/own.jpg"] : ["/logo.svg"]
+            }
+            link(8, lost, .content)
+            let export = CrawlExport(try Self.reader(d, in: dir)), text = try export.brief([.brokenInternalLinks, .imagesWithoutAlt])
+            #expect(text.contains("""
+                **Повторяется на многих страницах** – похоже, это шаблон: меню, подвал или общий блок. Там и исправляйте, один раз:
+
+                - [/нет](https://e.com/%D0%BD%D0%B5%D1%82) – на страницах: 61 (контент, меню, подвал), например [https://e.com/](https://e.com/)
+
+                **Страницы, где есть и другое:** 1, после адреса – ссылки:
+
+                1. [/p5](https://e.com/p5) – 1: [/lost](https://e.com/lost)
+
+                Полный список – по запросу.
+                """), "\(text)")
+            #expect(text.contains("- /logo.svg – на страницах: 60, например [/p59](https://e.com/p59)\n"), "\(text)")
+            #expect(text.contains("1. [/p6](https://e.com/p6) – 2: /own.jpg\n"), "\(text)")
+            let row = try export.reader.rows([9])
+            #expect(try export.reader.values(of: .imagesWithoutAlt, row) == ["3: /logo.svg | /own.jpg"])
+
+            // Обход хранит 20 картинок: здесь все они – шаблон, но без alt на странице 25. Что это за остальные, неизвестно, и страница не теряется.
+            let icons = IssueItems(total: 25, items: (0..<20).map { .init(name: "\($0).svg") })
+            #expect(icons.own(without: Set(icons.items.map(\.name)))?.text == "5: ещё 5")
+            #expect(IssueItems(total: 3, items: [.init(name: "a", count: 3)]).own(without: ["a"]) == nil)
+
+            // Доли: меню – от 5 %, остальное – от 20 %, и не меньше 10 страниц.
+            #expect(IssueTemplate.isTemplate(pages: 10, inMenu: 5, of: 200) && !IssueTemplate.isTemplate(pages: 10, inMenu: 4, of: 200))
+            #expect(IssueTemplate.isTemplate(pages: 40, inMenu: 0, of: 200) && !IssueTemplate.isTemplate(pages: 9, inMenu: 9, of: 9))
+        }
+    }
+
+    /// В шаблоне больше пунктов, чем помещается: сколько осталось, видно.
+    @Test func bigTemplateIsCounted() throws {
+        try StoreAnalyzerTests.inTemporaryDirectory { dir in
+            var d = Self.crawl()
+            for n in 0..<60 {
+                let id = Int32(d.urls.count)
+                d.urls.append("https://e.com/old\(n)")
+                var p = PageRecord(id: id, url: d.urls[Int(id)], state: .fetched)
+                p.statusCode = 404
+                d.pageIndex[id] = d.pages.count
+                d.pages.append(p)
+                for source: Int32 in 3..<63 { d.links.append(LinkRecord(source: source, target: id, anchor: "чай", rel: [], kind: .anchor, zone: .nav, external: false)) }
+            }
+            let text = try CrawlExport(Self.reader(d, in: dir)).brief([.brokenInternalLinks]), lines = text.components(separatedBy: "\n")
+            #expect(lines.count { $0.contains(" – на страницах: 60 (меню)") } == 50 && lines.contains("- и ещё пунктов: 10"), "\(text)")
+        }
+    }
+
     /// `report --brief` даёт то же, что окно: по умолчанию – ошибки и предупреждения. Готовый файл не трогает.
     @Test func cli() throws {
         try StoreAnalyzerTests.inTemporaryDirectory { dir in
@@ -316,8 +427,9 @@ import Testing
                     let (who, section) = found[0]
                     #expect(who.hasPrefix(issue.audience.title), "\(issue), seed \(seed)")
                     #expect(section.contains("**\(issue.severity.title) · страниц: \(pages.count)**"), "\(issue), seed \(seed)")
-                    let listed = section.components(separatedBy: "\n").count { $0.range(of: "^[0-9]+\\. \\[", options: .regularExpression) != nil }
-                    #expect(listed == min(50, pages.count), "\(issue), seed \(seed)")
+                    // Повторы – группами, поэтому адреса там пунктами второго уровня. Общее для многих страниц – отдельно, и сами страницы тогда не перечисляются.
+                    let listed = section.components(separatedBy: "\n").count { $0.range(of: issue.duplicate == nil ? "^[0-9]+\\. \\[" : "^   - \\[", options: .regularExpression) != nil }
+                    #expect(section.contains("Повторяется на многих страницах") ? listed < pages.count : listed == min(50, pages.count), "\(issue), seed \(seed)")
                     #expect(csv.contains("issue-\(issue.rawValue).csv") == (pages.count > 50), "\(issue), seed \(seed)")
                 }
                 #expect(parts.flatMap { $0.dropFirst() }.count == p.analysis.issues.values.count { !$0.isEmpty }, "seed \(seed)")
