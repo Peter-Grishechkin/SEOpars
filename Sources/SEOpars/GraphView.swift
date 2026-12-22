@@ -3,10 +3,29 @@ import SwiftUI
 
 // MARK: - Вкладка «Граф» (P-18, P-706)
 
-/// Что Пётр сделал с графом руками: свёрнутые разделы (по названию) и сдвинутые узлы (по id страницы или группы).
-/// Живёт в экране обхода, а не во вкладке: при уходе на другую вкладку вид графа не теряется.
+/// Готовый граф с подсказками и то, что Пётр сделал с ним руками: свёрнутые разделы (по названию) и сдвинутые узлы (по id страницы или группы).
+/// Живёт в экране обхода, а не во вкладке: ушли на другую вкладку и вернулись – граф на месте сразу. Состояние самой вкладки SwiftUI при этом то держит,
+/// то нет.
 @MainActor @Observable
 final class GraphArrangement {
+    /// Раскладка как посчитана и она же со свёрнутыми разделами и сдвинутыми узлами.
+    fileprivate(set) var base: GraphSnapshot?
+    fileprivate(set) var snapshot: GraphSnapshot?
+    fileprivate(set) var insight: LinkInsight?
+    /// Для чего посчитаны раскладка и подсказки.
+    fileprivate var laidOut: LayoutKey?
+    fileprivate var counted: InsightKey?
+
+    struct LayoutKey: Equatable {
+        var version: SiteGraph.Version?
+        var limit: Int
+        var root: String
+    }
+    struct InsightKey: Equatable {
+        var version: SiteGraph.Version
+        var thresholds: Thresholds
+    }
+
     /// Раздел, который открыт вместо всего сайта: `/` – весь сайт.
     var root = "/"
     /// Раздел, чей граф сейчас на экране: пока новый считается, руками двигают ещё прежний.
@@ -33,11 +52,14 @@ final class GraphArrangement {
     /// Раскладка другая (выбрали другое число страниц, обход продолжили) – группы построены заново, и прежние места узлов
     /// к ним не относятся. Та же самая, после смены вкладки, – сдвиги остаются.
     func adopt(_ s: GraphSnapshot) {
+        base = s
         shown = s.root
         let signature = s.signature
         if arranged[shown]?.signature != signature { moved = [:] }
         arranged[shown, default: Arranged()].signature = signature
     }
+
+    fileprivate func forget() { (base, snapshot, insight, laidOut, counted) = (nil, nil, nil, nil, nil) }
 
     func toggle(_ name: String, in base: GraphSnapshot) {
         guard collapsed.remove(name) != nil else {
@@ -65,13 +87,23 @@ struct LinkGraphView: View {
     @AppStorage("graphPanelTab") private var panelTab = InsightTab.advice
     /// Замер частоты кадров в окне: в интерфейсе его нет, включается `defaults write` (README).
     @AppStorage("graphFrameMeter") private var showFrameRate = false
-    /// Раскладка как посчитана и она же со свёрнутыми разделами и сдвинутыми узлами.
-    @State private var base: GraphSnapshot?
-    @State private var snapshot: GraphSnapshot?
-    @State private var insight: LinkInsight?
-    @State private var computing = false
-    /// Расчёт идёт заметное время – поверх графа плашка. На быстрых расчётах она бы только мигала.
-    @State private var showLoader = false
+    /// Страницы и итоги по ссылкам: на 500 тысячах страниц – 155 МБ, поэтому только пока вкладка открыта.
+    @State private var graph: SiteGraph?
+    /// Считается граф, которого ещё нет на экране; считаются подсказки.
+    @State private var isLayingOut = false
+    @State private var isCounting = false
+    @State private var problem: String?
+
+    private var base: GraphSnapshot? { arrangement.base }
+    private var snapshot: GraphSnapshot? { arrangement.snapshot }
+    private var insight: LinkInsight? { arrangement.insight }
+
+    private struct ResultsKey: Equatable {
+        var isReady: Bool
+        var revision: Int?
+        var step: Int
+        var thresholds: Thresholds?
+    }
 
     static let limits = [100, 300, 500, 1000]
 
@@ -84,51 +116,88 @@ struct LinkGraphView: View {
                 Divider()
             }
             content
-                .overlay { if showLoader, session.analysisIsFinal || snapshot == nil { loader } }
+                .overlay { if isLayingOut, session.analysisIsFinal || snapshot == nil { loader.afterDelay() } }
         }
-        .task(id: layoutKey) { await rebuild() }
-        .task(id: computing) {
-            if computing { try? await Task.sleep(for: .milliseconds(300)) }
-            if !Task.isCancelled { showLoader = computing }
+        .task(id: resultsKey) { await load() }
+        .task(id: layoutKey) { await layOut() }
+        .onChange(of: OnScreen(layout: snapshot?.layoutId, isBusy: isLayingOut || isCounting), initial: true) { Self.onScreen = $1 }
+        .onDisappear { (graph, Self.onScreen) = (nil, OnScreen()) }
+    }
+
+    /// Что на вкладке сейчас: для замеров в `--render-window`.
+    struct OnScreen: Equatable {
+        var layout: UUID?
+        var isBusy = false
+    }
+    static var onScreen = OnScreen()
+
+    /// Во время обхода – ступенями по 25 % страниц и с новыми порогами, после – с каждыми новыми результатами.
+    private var resultsKey: ResultsKey {
+        let summary = session.summary, step = Int(log(Double(max(summary?.pages ?? 0, 1))) / log(1.25))
+        return ResultsKey(isReady: summary != nil, revision: session.analysisIsFinal ? session.revision : nil, step: step, thresholds: summary?.thresholds)
+    }
+    private var layoutKey: GraphArrangement.LayoutKey { .init(version: graph?.version, limit: limit, root: arrangement.root) }
+
+    /// Страницы и подсказки. Сменились только пороги – ссылки заново не читаются, и граф на экране тот же. Прежние граф и подсказки стоят, пока не
+    /// готовы новые.
+    private func load() async {
+        guard let reader = session.reader, let summary = session.summary, summary.graph != nil else {
+            (graph, isLayingOut, isCounting, problem) = (nil, false, false, nil)
+            arrangement.forget()
+            return
+        }
+        let key = GraphArrangement.InsightKey(version: SiteGraph.Version(reader.results), thresholds: summary.thresholds), old = graph
+        if key.version != arrangement.laidOut?.version { isLayingOut = true }
+        (isCounting, problem) = (key != arrangement.counted, nil)
+        do {
+            let new = try await reader.background { try old?.updated(for: $0.results) ?? SiteGraph($0.results) }
+            try Task.checkCancellation()
+            // С этого места `layOut` строит снимок, не дожидаясь подсказок.
+            graph = new
+            guard isCounting else { return }
+            let found = try await new?.background { try LinkInsight($0) }
+            try Task.checkCancellation()
+            (arrangement.insight, arrangement.counted, isCounting) = (found, key, false)
+        } catch {
+            fail(error)
         }
     }
 
-    /// Во время обхода – ступенями по 25 % страниц, после – при любом изменении.
-    private var layoutKey: String {
-        let a = session.analysis
-        let limit = "\(limit) \(arrangement.root)"
-        if session.analysisIsFinal { return "\(limit) final \(a.pageCount) \(a.linkCount)" }
-        let step = Int(log(Double(max(a.pageCount, 1))) / log(1.25))
-        return "\(limit) live \(step)"
+    /// Снимок графа: другое число страниц, другой раздел или новые страницы. Подсказок не касается.
+    private func layOut() async {
+        let key = layoutKey
+        guard let graph else { return }
+        isLayingOut = key != arrangement.laidOut
+        guard isLayingOut else { return }
+        problem = nil
+        do {
+            let new = try await graph.background { try GraphLayout.snapshot($0, limit: key.limit, root: key.root) }
+            try Task.checkCancellation()
+            if new.nodes.isEmpty, key.root != "/" {
+                // Раздела больше нет: обход продолжили или открыли заново.
+                arrangement.root = "/"
+                return
+            }
+            arrangement.laidOut = key
+            arrangement.adopt(new)
+            arrange { _ in }
+            isLayingOut = false
+        } catch {
+            fail(error)
+        }
     }
 
-    private func rebuild() async {
-        let (data, analysis, limit, root) = (session.data, session.analysis, limit, arrangement.root)
-        guard analysis.pageRank != nil else {
-            (base, snapshot, insight, computing) = (nil, nil, nil, false)
-            return
-        }
-        computing = true
-        async let graph = Task.detached(priority: .userInitiated) { GraphLayout.snapshot(data, analysis, limit: limit, root: root) }.value
-        async let found = Task.detached(priority: .userInitiated) { LinkInsight(data, analysis) }.value
-        let (g, i) = await (graph, found)
-        guard !Task.isCancelled else { return }
-        if let g, g.nodes.isEmpty, root != "/" {
-            // Раздела больше нет: обход продолжили или открыли заново.
-            arrangement.root = "/"
-            return
-        }
-        (base, insight) = (g, i)
-        if let g { arrangement.adopt(g) }
-        arrange { _ in }
-        computing = false
+    /// Отменённый расчёт – не ошибка: вместо него уже идёт новый или вкладку закрыли.
+    private func fail(_ error: any Error) {
+        guard !Task.isCancelled, !(error is CancellationError) else { return }
+        (problem, isLayingOut, isCounting) = ("Не удалось прочитать файл обхода: \(error)", false, false)
     }
 
     /// Меняет вид и сразу собирает его: через onChange отпущенный узел на кадр вернулся бы на старое место.
     private func arrange(_ change: (GraphSnapshot) -> Void) {
         guard let base else { return }
         change(base)
-        snapshot = base.arranged(collapsed: arrangement.collapsed, moved: arrangement.moved)
+        arrangement.snapshot = base.arranged(collapsed: arrangement.collapsed, moved: arrangement.moved)
     }
 
     private var controls: some View {
@@ -145,7 +214,7 @@ struct LinkGraphView: View {
                     .foregroundStyle(.secondary).lineLimit(1)
                     .help("Связей между показанными страницами: \(s.edges.count). Сирот на графе нет: они в подсказках")
             }
-            if computing { ProgressView().controlSize(.small) }
+            if isLayingOut || isCounting { ProgressView().controlSize(.small) }
             if !session.analysisIsFinal, snapshot != nil {
                 Image(systemName: "hourglass").foregroundStyle(.secondary)
                     .help("Предварительно: обход не завершён")
@@ -163,7 +232,7 @@ struct LinkGraphView: View {
     }
 
     private var loader: some View {
-        let pages = min(limit, session.analysis.pageRank?.graph.nodeCount ?? limit)
+        let pages = min(limit, session.summary?.graph?.pages ?? limit)
         return VStack(spacing: 8) {
             ProgressView()
             Text("Строим граф…").font(.headline)
@@ -204,6 +273,8 @@ struct LinkGraphView: View {
     @ViewBuilder private var content: some View {
         if session.config.mode == .list {
             placeholder("Для списка URL графа нет: нужен обход сайта по ссылкам.")
+        } else if let problem {
+            placeholder(problem)
         } else if let s = snapshot {
             HStack(spacing: 0) {
                 GraphPicture(snapshot: s, origin: session.displayOrigin, weightScale: scale,
@@ -214,27 +285,40 @@ struct LinkGraphView: View {
                     // У другого раздела и другого числа страниц свои группы: масштаб, сдвиг и выделение – с начала.
                     .id("\(s.root) \(s.limit)")
                     .overlay(alignment: .topTrailing) { if showFrameRate { FrameRateLabel().padding(8) } }
-                if showPanel, let insight {
+                // Место панели занято сразу: на больших обходах подсказки готовы на секунды позже графа, и он не должен сдвигаться.
+                if showPanel, insight != nil || isCounting {
                     Divider()
                     VStack(spacing: 0) {
                         Picker("Панель", selection: $panelTab) {
-                            Text(insight.advice.isEmpty ? "Подсказки" : "Подсказки · \(insight.advice.count)").tag(InsightTab.advice)
+                            Text(insight.map { $0.advice.isEmpty ? "Подсказки" : "Подсказки · \($0.advice.count)" } ?? "Подсказки").tag(InsightTab.advice)
                             Text("Структура").tag(InsightTab.structure)
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
                         .padding(.horizontal, 12)
                         .padding(.top, 8)
-                        ScrollView {
-                            InsightContent(tab: panelTab, insight: insight, sitemapLoaded: !session.data.sitemapIds.isEmpty, weightScale: scale,
-                                           graphPages: s.total, origin: session.displayOrigin, selection: $selection)
+                        if let insight {
+                            ScrollView {
+                                InsightContent(tab: panelTab, insight: insight, sitemapLoaded: arrangement.counted?.version.hasSitemap ?? false, weightScale: scale,
+                                               graphPages: s.total, origin: session.displayOrigin, selection: $selection)
+                            }
+                        } else {
+                            ProgressView("Считаем подсказки…").controlSize(.small).font(.callout).afterDelay()
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
                     }
                     .frame(width: InsightContent.width)
                     .background(Color(nsColor: .windowBackgroundColor))
                 }
             }
-        } else if computing || session.isRunning {
+        } else if session.reader != nil, session.summary == nil {
+            // Страницы уже видны, а проверки, по которым строится граф, ещё считаются.
+            if session.lastError == nil {
+                ProgressView("Считаем проверки, после них появится граф…").afterDelay().frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                placeholder("Проверки не посчитались, поэтому графа нет.")
+            }
+        } else if isLayingOut || session.isRunning || !session.analysisIsFinal {
             placeholder("")
         } else {
             placeholder("Граф появится после обхода первых страниц.")
@@ -244,6 +328,29 @@ struct LinkGraphView: View {
     private func placeholder(_ text: String) -> some View {
         Text(text).foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+}
+
+private extension View {
+    /// Появляется, только если ждать дольше 0,3 с: на быстрых расчётах плашка бы мигала.
+    func afterDelay() -> some View { modifier(AfterDelay()) }
+}
+
+private struct AfterDelay: ViewModifier {
+    @State private var isShown = false
+
+    func body(content: Content) -> some View {
+        content.opacity(isShown ? 1 : 0)
+            .task {
+                try? await Task.sleep(for: .milliseconds(300))
+                isShown = !Task.isCancelled
+            }
+            .onDisappear { isShown = false }
+    }
+}
+
+private extension SiteGraph {
+    /// Расчёт не в главном потоке. Отмена задачи прерывает и его.
+    func background<T: Sendable>(_ body: @Sendable (SiteGraph) throws -> T) async throws -> T { try body(self) }
 }
 
 /// Путь к открытому разделу: «Весь сайт › /catalog/ › /catalog/phones/».
@@ -1255,19 +1362,21 @@ enum GraphRender {
             return 1
         }
         do {
-            let data = CrawlData(stored: try CrawlStore.open(at: URL(fileURLWithPath: args[0]), readOnly: true).load())
-            let analysis = CrawlAnalyzer.analyze(data)
+            let file = URL(fileURLWithPath: args[0])
+            // Сам файл не меняется: нет в нём результатов – они во временной базе.
+            let results = try CrawlResults.saved(in: file) ?? StoreAnalyzer.analyze(file, preliminary: true)
             let dark = args.contains("тёмная")
             let t0 = ContinuousClock.now
-            guard let base = GraphLayout.snapshot(data, analysis, limit: args.count > 2 ? Int(args[2]) ?? 500 : 500, root: args.dropFirst(2).first { $0.hasPrefix("/") } ?? "/"),
-                  case let t1 = ContinuousClock.now, let insight = LinkInsight(data, analysis) else {
+            let graph = try SiteGraph(results), limit = args.count > 2 ? Int(args[2]) ?? 500 : 500, root = args.dropFirst(2).first { $0.hasPrefix("/") } ?? "/"
+            let base = try graph.map { try GraphLayout.snapshot($0, limit: limit, root: root) }, t1 = ContinuousClock.now
+            guard let graph, let base, let insight = try LinkInsight(graph) else {
                 FileHandle.standardError.write(Data("Веса нет: обход в режиме списка URL или без страниц с кодом 200\n".utf8))
                 return 1
             }
             print("Раскладка: \(t1 - t0), тип структуры и подсказки: \(ContinuousClock.now - t1)")
             let collapsed = args.contains("разделы") ? Set(base.nodes.map { base.sectionName($0.section) }) : []
             let s = base.arranged(collapsed: collapsed, moved: [:])
-            let origin = data.startId.flatMap { CrawlScope.origin(of: data.url($0)) }.map(URLNormalizer.display) ?? ""
+            let origin = try CrawlReader(results).origin
             let selected = s.nodes.first?.pageId
             // «узкий» – граф в окне наименьшей ширины (1100) с боковой панелью. Под холстом – строка разделов, около 25 точек.
             let width: CGFloat = args.contains("узкий") ? 540 : 1200
@@ -1280,7 +1389,7 @@ enum GraphRender {
                              selection: .constant(selected), initialRaster: EdgeRaster.render(s, key: key, pixelsPerPoint: 2))
                 }
                 .frame(width: width, height: 800)
-                InsightContent(tab: args.contains("структура") ? .structure : .advice, insight: insight, sitemapLoaded: !data.sitemapIds.isEmpty, weightScale: .average, graphPages: s.total, origin: origin, selection: .constant(selected))
+                InsightContent(tab: args.contains("структура") ? .structure : .advice, insight: insight, sitemapLoaded: graph.version.hasSitemap, weightScale: .average, graphPages: s.total, origin: origin, selection: .constant(selected))
                     .frame(height: 800, alignment: .top)
                     .clipped()
             }

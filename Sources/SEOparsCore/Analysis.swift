@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - Данные обхода в памяти
 
-/// Всё, что известно об обходе. Значение (struct), чтобы анализ шёл на снимке в фоне.
+/// Весь обход в памяти. Окно и CLI работают по файлу (`CrawlReader`); отсюда – только вкладка «Граф» и образец для тестов (`CrawlAnalyzer`).
 public struct CrawlData: Sendable {
     public var config: CrawlConfig
     public var urls: [String] = []
@@ -35,24 +35,6 @@ public struct CrawlData: Sendable {
         }
     }
 
-    /// Дописывает новое из файла обхода; `c.urls` начинаются с id, равного `urls.count`.
-    mutating func apply(_ c: StoredChanges) {
-        urls += c.urls
-        for p in c.pages {
-            if let i = pageIndex[p.id] { pages[i] = p }
-            else {
-                pageIndex[p.id] = pages.count
-                pages.append(p)
-            }
-        }
-        links += c.links
-        guard let s = c.start else { return }
-        sitemapIds.formUnion(s.sitemapIds)
-        addSitemapFiles(s.sitemapFiles)
-        startId = s.startId
-        robotsText = s.robotsText
-    }
-
     public func url(_ id: Int32) -> String {
         let i = Int(id)
         return i >= 0 && i < urls.count ? urls[i] : ""
@@ -60,13 +42,6 @@ public struct CrawlData: Sendable {
 
     public func page(_ id: Int32) -> PageRecord? {
         pageIndex[id].map { pages[$0] }
-    }
-
-    /// Слова и хеши обхода – по всему тексту страницы, без области контента (P-5): обход старше 2026-12-21 или список исключений
-    /// пуст. `nil` – страниц с HTML ещё нет.
-    public var countsWholeText: Bool? {
-        guard let h = pages.first(where: { $0.html != nil })?.html else { return nil }
-        return h.totalWords == nil || config.contentExclusion.summary.isEmpty
     }
 }
 
@@ -114,12 +89,13 @@ public enum Indexability: Sendable, Equatable, Hashable {
 public struct IssueCounts: Sendable, Equatable {
     public var errors = 0, warnings = 0, notices = 0
 
-    public init(_ issues: [IssueID: [Int32]]) {
-        for (id, pages) in issues {
+    /// `count` – сколько страниц с проблемой.
+    public init(_ count: (IssueID) -> Int) {
+        for id in IssueID.allCases {
             switch id.severity {
-            case .error: errors += pages.count
-            case .warning: warnings += pages.count
-            case .notice: notices += pages.count
+            case .error: errors += count(id)
+            case .warning: warnings += count(id)
+            case .notice: notices += count(id)
             }
         }
     }

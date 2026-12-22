@@ -49,10 +49,13 @@ struct SidebarView: View {
                         HStack(spacing: 6) {
                             Text(item.createdAt.formatted(date: .abbreviated, time: .shortened))
                             Text("· \(pages) стр.")
-                            if state != .finished {
+                            if item.isOutdated {
+                                Text("· старый формат").foregroundStyle(StatusColor.warning)
+                            } else if state != .finished {
                                 Text("· \(state.title)")
                             }
                         }
+                        .help(item.isOutdated ? "Обход сделан в SEOpars 0.9.0 или старше, эта версия такие файлы не открывает. Сам файл не меняется." : "")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     }
@@ -227,18 +230,8 @@ struct CrawlView: View {
         @Bindable var app = app
         VStack(spacing: 0) {
             // Сайт не пускает робота (P-23-4, P-765): над всеми вкладками, потому что без этого таблицы читаются как «сайт сломан».
-            if let notice = session.accessNotice {
-                Label {
-                    Text(notice).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                } icon: {
-                    Image(systemName: "hand.raised.fill").foregroundStyle(StatusColor.warningIcon).accessibilityHidden(true)
-                }
-                .font(.callout)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                Divider()
-            }
+            if let notice = session.accessNotice { Banner(text: notice, symbol: "hand.raised.fill") }
+            if let notice = session.fileNotice { Banner(text: notice, symbol: "lock.fill") }
             // На «Обзоре» плитки повторяют счётчики (P-730-9), строка там не нужна.
             if app.crawlTab != .overview {
                 StatsBar(session: session)
@@ -263,6 +256,7 @@ struct CrawlView: View {
                         .frame(minHeight: 160, maxHeight: .infinity)
                 }
             }
+            ExportProgress()
         }
         // Адрес и состояние – в заголовке окна, кнопки – в системной панели инструментов (P-730-2).
         .navigationTitle(windowTitle)
@@ -287,13 +281,14 @@ struct CrawlView: View {
     func tabTitle(_ t: CrawlTab) -> String {
         switch t {
         case .pages:
-            return "\(t.title) · \(session.rows.count)"
+            return "\(t.title) · \(session.reader?.pageCount ?? 0)"
         case .issues:
             // Только ошибки (P-730-8): разбивка по трём уровням – над списком проверок.
-            let n = IssueCounts(session.analysis.issues).errors
+            let n = session.summary.map { s in IssueCounts { s.count($0) }.errors } ?? 0
             return n > 0 ? "\(t.title) · \(n)" : t.title
         case .redirects:
-            return session.redirectRows.isEmpty ? t.title : "\(t.title) · \(session.redirectRows.count)"
+            let n = session.summary?.count(.redirect3xx) ?? 0
+            return n > 0 ? "\(t.title) · \(n)" : t.title
         default:
             return t.title
         }
@@ -302,7 +297,7 @@ struct CrawlView: View {
     @ViewBuilder var tabContent: some View {
         switch app.crawlTab {
         case .overview: OverviewView(session: session)
-        case .pages: PagesTableView(session: session, kind: .pages, selection: $selectedPage)
+        case .pages: PagesTableView(session: session, kind: .pages, selection: $selectedPage, filter: app.pagesFilterToShow)
         case .meta: PagesTableView(session: session, kind: .meta, selection: $selectedPage)
         case .headings: PagesTableView(session: session, kind: .headings, selection: $selectedPage)
         case .links: LinksView(session: session, selection: $selectedPage)
@@ -310,6 +305,44 @@ struct CrawlView: View {
         case .redirects: RedirectsView(session: session, selection: $selectedPage)
         case .issues: IssuesView(session: session, selection: $selectedPage)
         }
+    }
+}
+
+/// Предупреждение над вкладками обхода.
+struct Banner: View {
+    let text: String
+    let symbol: String
+
+    var body: some View {
+        Label {
+            Text(text).textSelection(.enabled)
+        } icon: {
+            Image(systemName: symbol).foregroundStyle(StatusColor.warningIcon).accessibilityHidden(true)
+        }
+        .font(.callout)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        // Не `fixedSize`: с ним наименьшая высота окна считалась бы по тексту в столбик шириной в слово, и содержимое уезжало бы за верхний край.
+        // Приоритет отдаёт тексту все его строки раньше таблицы.
+        .layoutPriority(1)
+        Divider()
+    }
+}
+
+extension CrawlSession {
+    /// Файл обхода нельзя менять или результаты проверок в него не записались.
+    var fileNotice: String? {
+        if let readOnlyReason { return "Обход открыт только для просмотра: продолжить его нельзя, новые пороги и результаты проверок не сохранятся. \(readOnlyReason)" }
+        return notSaved.map { "Результаты проверок не записались в файл обхода, при следующем открытии они посчитаются заново. \($0)" }
+    }
+
+    /// Почему числа ещё не окончательные; nil – окончательные.
+    var provisionalText: String? {
+        if analysisIsFinal { return nil }
+        if isRunning { return "Обход не завершён: дубли, сироты и глубина – промежуточные" }
+        if lastError != nil { return "Проверки не посчитались: причина – в журнале на «Обзоре»" }
+        return reader == nil ? "Открываю файл обхода…" : "Проверки считаются: проблемы, входящие, глубина и вес появятся через несколько секунд"
     }
 }
 
@@ -406,25 +439,23 @@ struct StatsBar: View {
                     .fixedSize()
             }
             Spacer(minLength: 8)
-            if !session.analysisIsFinal {
+            if let note = session.provisionalText {
                 // Узкое окно: вместо текста остаётся значок, текст — в подсказке и для VoiceOver (HANDOFF §10, вопрос 3).
                 ViewThatFits(in: .horizontal) {
-                    Label(Self.provisionalText, systemImage: "hourglass").lineLimit(1)
+                    Label(note, systemImage: "hourglass").lineLimit(1)
                     Image(systemName: "hourglass")
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .help(Self.provisionalText)
+                .help(note)
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(Self.provisionalText)
+                .accessibilityLabel(note)
             }
         }
         .font(.callout)
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
     }
-
-    static let provisionalText = "Обход не завершён: дубли, сироты и глубина — промежуточные"
 
     func stat(_ title: String, _ value: Int, _ color: StatusColor = .plain) -> some View {
         HStack(spacing: 4) {

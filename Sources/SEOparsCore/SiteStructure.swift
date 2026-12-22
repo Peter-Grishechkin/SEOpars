@@ -11,75 +11,19 @@ public struct PageNote: Sendable, Identifiable, Equatable {
     public var note: String
 }
 
-/// Ссылки вне меню между HTML-страницами с кодом 200: по ним судят о схеме перелинковки. Сквозные ссылки есть на
-/// каждой странице, и с ними любой сайт с меню – «сетка».
-struct ContentGraph {
-    /// Узел → узел `LinkGraph`.
-    var nodes: [Int] = []
-    var section: [String] = []
-    /// Исходящие: уникальные цели без nofollow, редиректы – к конечной странице.
-    var out: [[Int32]] = []
-    var incoming: [[Int32]] = []
-    /// Все цели узла, включая меню, шапку и подвал.
-    var outAll: [[Int32]] = []
-    /// Стартовая страница, а если её нет среди страниц с кодом 200 – самая весомая.
-    var root = 0
-    var edgeCount = 0
-
-    /// Ссылка вне меню, шапки и подвала по разметке, но на адрес, куда ссылается больше этой доли страниц, –
-    /// тоже сквозная. Проверяется только для зоны «не определено»: у хаба в тексте ссылки от всех спиц – норма.
-    static let sitewideShare = 0.5
-
-    init?(_ data: CrawlData, _ a: CrawlAnalysis) {
-        guard let pr = a.pageRank else { return nil }
-        let g = pr.graph, preset = data.config.userAgentPreset
-        var slot = [Int32](repeating: -1, count: g.nodeCount)
-        for n in 0..<g.nodeCount where data.page(g.pages[n])?.isContentPage == true {
-            slot[n] = Int32(nodes.count)
-            nodes.append(n)
-            section.append(GraphLayout.section(of: data.url(g.pages[n])))
-        }
-        let count = nodes.count
-        guard count > 0 else { return nil }
-        root = data.startId.flatMap { g.node(forURL: $0) }.map { Int(slot[$0]) } ?? -1
-        if root < 0 { root = nodes.indices.max { pr.weight[nodes[$0]] < pr.weight[nodes[$1]] } ?? 0 }
-
-        /// Ссылки узла без nofollow: цель и зона.
-        func links(_ i: Int) -> [(to: Int32, zone: LinkZone)] {
-            let id = g.pages[nodes[i]]
-            guard let page = data.page(id), !CrawlAnalyzer.hasNofollow(page, preset: preset) else { return [] }
-            return (a.outlinks[id] ?? []).compactMap { k in
-                let l = data.links[k]
-                guard l.kind == .anchor || l.kind == .image, !l.external, l.rel.isDisjoint(with: [.nofollow, .sponsored, .ugc]),
-                      let t = g.node(forURL: l.target), slot[t] >= 0, Int(slot[t]) != i else { return nil }
-                return (slot[t], l.zone)
+extension Sequence<Int> {
+    /// Первые `count` по убыванию `key`; равные – в том порядке, в каком шли.
+    func largest(_ count: Int, by key: (Int) -> Double) -> [Int] {
+        var top: [(i: Int, key: Double)] = []
+        for i in self {
+            let k = key(i)
+            if top.count == count {
+                if top.isEmpty || k <= top[count - 1].key { continue }
+                top.removeLast()
             }
+            top.insert((i, k), at: top.firstIndex { $0.key < k } ?? top.count)
         }
-        var stamp = [Int32](repeating: -1, count: count), unzoned = [Int32](repeating: 0, count: count)
-        for i in 0..<count {
-            for l in links(i) where l.zone == .other && stamp[Int(l.to)] != Int32(i) {
-                stamp[Int(l.to)] = Int32(i)
-                unzoned[Int(l.to)] += 1
-            }
-        }
-        let limit = Double(count) * Self.sitewideShare
-        out = Array(repeating: [], count: count)
-        outAll = out
-        incoming = out
-        var seen = [Int32](repeating: -1, count: count), seenAll = seen
-        for i in 0..<count {
-            for l in links(i) {
-                let t = Int(l.to)
-                if seenAll[t] != Int32(i) { seenAll[t] = Int32(i); outAll[i].append(l.to) }
-                if [.nav, .header, .footer].contains(l.zone) || (l.zone == .other && Double(unzoned[t]) > limit) { continue }
-                if seen[t] != Int32(i) {
-                    seen[t] = Int32(i)
-                    out[i].append(l.to)
-                    incoming[t].append(Int32(i))
-                    edgeCount += 1
-                }
-            }
-        }
+        return top.map(\.i)
     }
 }
 
@@ -177,107 +121,47 @@ public struct SiteStructure: Sendable {
         return r
     }
 
-    /// nil – режим списка URL или нет страниц с кодом 200.
-    public static func detect(_ data: CrawlData, _ a: CrawlAnalysis) -> SiteStructure? {
-        ContentGraph(data, a).map { detect($0, data, a) }
-    }
-
-    static func detect(_ g: ContentGraph, _ data: CrawlData, _ a: CrawlAnalysis) -> SiteStructure {
+    static func detect(_ g: SiteGraph, _ f: LinkFacts) throws -> SiteStructure {
         var s = SiteStructure()
-        let n = g.nodes.count, pr = a.pageRank, pages = pr?.graph.pages ?? []
+        let n = f.pages.count, nodes = g.nodes, c = try g.source.open()
         s.pageCount = n
-        func id(_ i: Int) -> Int32 { pages[g.nodes[i]] }
-        func weight(_ i: Int) -> Double { pr?.weight[g.nodes[i]] ?? 0 }
-        func note(_ i: Int, _ text: String) -> PageNote {
-            PageNote(pageId: id(i), url: URLNormalizer.display(data.url(id(i))), weight: weight(i), note: text)
-        }
         guard n >= minPages else {
             s.reason = "Мало данных: страниц с кодом 200 меньше \(minPages)."
             return s
         }
 
-        let depths = (0..<n).map { a.metrics[id($0)]?.depth }
-        s.nearShare = Double(depths.filter { ($0 ?? .max) <= 2 }.count) / Double(n)
-        let far = Double(depths.filter { ($0 ?? .max) > data.config.thresholds.maxClickDepth }.count) / Double(n)
+        func depth(_ i: Int) -> Int { nodes[i].depth < 0 ? .max : Int(nodes[i].depth) }
+        s.nearShare = Double(f.pages.count { depth($0) <= 2 }) / Double(n)
+        let far = Double(f.pages.count { depth($0) > g.thresholds.maxClickDepth }) / Double(n)
         s.depth = s.nearShare >= flatShare ? .flat : far >= deepShare ? .deep : .medium
-        s.linksPerPage = Double(g.edgeCount) / Double(n)
+        s.linksPerPage = Double(f.edgeCount) / Double(n)
         guard s.linksPerPage >= minLinksPerPage else {
             s.reason = "Сайт держится на меню: в тексте страницы почти не ссылаются друг на друга."
             return s
         }
-        let edges = Double(g.edgeCount)
-
-        // Дерево обхода в ширину: от главной – по всем её ссылкам (в меню – корни разделов), дальше – вне меню.
-        var parent = [Int](repeating: -1, count: n), level = parent, children = [Int](repeating: 0, count: n)
-        var queue = [g.root]
-        level[g.root] = 0
-        var head = 0
-        while head < queue.count {
-            let i = queue[head]
-            head += 1
-            for t in (i == g.root ? g.outAll[i] : g.out[i]) where level[Int(t)] < 0 {
-                level[Int(t)] = level[i] + 1
-                parent[Int(t)] = i
-                children[i] += 1
-                queue.append(Int(t))
-            }
-        }
-        func isAncestor(_ u: Int, of v: Int) -> Bool {
-            guard level[u] >= 0, level[v] > level[u] else { return false }
-            if u == g.root { return true }
-            var x = v
-            while level[x] > level[u] { x = parent[x] }
-            return x == u
-        }
-        var vertical = 0, within = 0
-        var outOf: [String: Double] = [:], into: [String: Double] = [:]
-        var foreign = [Int](repeating: 0, count: n)
-        for i in 0..<n {
-            for t in g.out[i] {
-                let j = Int(t)
-                if isAncestor(i, of: j) || isAncestor(j, of: i) { vertical += 1 }
-                if g.section[i] == g.section[j] { within += 1 } else { foreign[i] += 1; foreign[j] += 1 }
-                outOf[g.section[i], default: 0] += 1 / edges
-                into[g.section[j], default: 0] += 1 / edges
-            }
-        }
-        s.vertical = Double(vertical) / edges
-        s.withinSections = Double(within) / edges
+        let edges = Double(f.edgeCount)
+        s.vertical = Double(f.vertical) / edges
+        s.withinSections = Double(f.within) / edges
         let across = 1 - s.vertical
         // Насколько ссылок внутри разделов больше, чем вышло бы случайно: модулярность по разделам, делённая
         // на наибольшую возможную. 0 – как случайно, 1 – все ссылки внутри разделов.
-        let expected = outOf.reduce(0) { $0 + $1.value * (into[$1.key] ?? 0) }
-        let sizes = Dictionary(grouping: g.section.indices, by: { g.section[$0] }).mapValues(\.count)
-        let real = sizes.filter { $0.value >= 5 }
-        let hasSections = real.count >= 2 && real.values.reduce(0, +) * 2 >= n
+        let expected = f.from.indices.reduce(0) { $0 + Double(f.from[$1]) / edges * (Double(f.to[$1]) / edges) }
+        var sizes = [Int](repeating: 0, count: g.sections.names.count)
+        for i in f.pages { sizes[Int(g.sections.of[i])] += 1 }
+        let real = sizes.filter { $0 >= 5 }
+        let hasSections = real.count >= 2 && real.reduce(0, +) * 2 >= n
         let closed = hasSections && expected < 1 ? max(0, (s.withinSections - expected) / (1 - expected)) : 0
 
-        let reached = level.filter { $0 >= 0 }.sorted()
-        let deepest = reached[min(reached.count - 1, reached.count * 9 / 10)]
-        let chain = Double((0..<n).filter { parent[$0] >= 0 && parent[$0] != g.root && children[parent[$0]] == 1 }.count) / Double(n)
-
-        // Хаб – у кого соседей намного больше обычного. Спица – связана с хабом в обе стороны, и хабы –
-        // больше половины её соседей.
-        let neighbours = (0..<n).map { Set(g.out[$0]).union(g.incoming[$0]) }
-        let median = neighbours.map(\.count).sorted()[n / 2]
-        let isHub = neighbours.map { $0.count >= max(5, 4 * median) }
-        var spokesOf = [Int](repeating: 0, count: n), oneWay = spokesOf
-        var spokes = 0
-        for i in 0..<n where !isHub[i] {
-            let hubs = neighbours[i].filter { isHub[Int($0)] }
-            let mutual = hubs.filter { h in g.out[i].contains(h) && g.out[Int(h)].contains(Int32(i)) }
-            for h in hubs { if mutual.contains(h) { spokesOf[Int(h)] += 1 } else if !g.out[i].contains(h) { oneWay[i] += 1 } }
-            if !mutual.isEmpty, hubs.count * 2 > neighbours[i].count { spokes += 1 }
-        }
-        let others = n - isHub.filter { $0 }.count
-
-        let reachedShare = Double(reached.count) / Double(n)
+        func parent(_ i: Int) -> Int { Int(f.parent[i]) }
+        let chain = Double(f.pages.count { parent($0) >= 0 && parent($0) != f.root && f.children[parent($0)] == 1 }) / Double(n)
+        let others = n - f.hubs
+        let reachedShare = Double(f.reached) / Double(n)
         s.scores = [
-            .tree: s.vertical * reachedShare * (1 - chain) * (deepest >= 3 ? 1 : deepest == 2 ? 0.6 : 0.3),
+            .tree: s.vertical * reachedShare * (1 - chain) * (f.deepest >= 3 ? 1 : f.deepest == 2 ? 0.6 : 0.3),
             .silo: closed * across,
-            .hub: others > 0 ? Double(spokes) / Double(others) * (deepest >= 3 ? 0.5 : 1) : 0,
+            .hub: others > 0 ? Double(f.spokes) / Double(others) * (f.deepest >= 3 ? 0.5 : 1) : 0,
             .mesh: across * (1 - closed) * min(1, s.linksPerPage / 2),
-            .linear: chain * min(1, Double(deepest) / 10),
+            .linear: chain * min(1, Double(f.deepest) / 10),
         ]
         let order = Kind.allCases.sorted { (s.scores[$0] ?? 0) > (s.scores[$1] ?? 0) }
         let best = s.scores[order[0]] ?? 0
@@ -289,34 +173,40 @@ public struct SiteStructure: Sendable {
         if (s.scores[order[1]] ?? 0) >= best * mixShare { s.second = order[1] }
 
         // Страницы: на чём держится тип и что из него выбивается.
-        func top(_ list: [Int], by key: (Int) -> Double) -> [Int] {
-            list.map { ($0, key($0)) }.sorted { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0 < $1.0 }.map(\.0)
-        }
-        func fill(_ keyTitle: String, _ key: [Int], _ keyNote: (Int) -> String, _ oddTitle: String, _ odd: [Int], _ oddNote: (Int) -> String) {
+        func fill(_ keyTitle: String, _ key: [Int], by keyValue: (Int) -> Double, _ keyNote: (Int) -> String,
+                  _ oddTitle: String, _ odd: [Int], by oddValue: (Int) -> Double, _ oddNote: (Int) -> String) throws {
+            func notes(_ list: [Int], _ value: (Int) -> Double, _ note: (Int) -> String) throws -> [PageNote] {
+                try list.largest(listLimit, by: value).map {
+                    PageNote(pageId: nodes[$0].id, url: URLNormalizer.display(try c.url(nodes[$0].id)), weight: nodes[$0].weight, note: note($0))
+                }
+            }
             s.keyTitle = keyTitle
-            s.key = key.prefix(listLimit).map { note($0, keyNote($0)) }
+            s.key = try notes(key, keyValue, keyNote)
             s.oddTitle = oddTitle
-            s.odd = odd.prefix(listLimit).map { note($0, oddNote($0)) }
+            s.odd = try notes(odd, oddValue, oddNote)
             s.oddCount = odd.count
         }
-        let all = Array(0..<n)
+        func weight(_ i: Int) -> Double { nodes[i].weight }
         switch order[0] {
         case .tree:
-            fill("Страницы-родители", top(all.filter { children[$0] > 1 }) { Double(children[$0]) }, { "потомков: \(children[$0])" },
-                 "Вне дерева", top(all.filter { level[$0] < 0 }, by: weight), { _ in "по ссылкам из текста не дойти" })
+            try fill("Страницы-родители", f.pages.filter { f.children[$0] > 1 }, by: { Double(f.children[$0]) }, { "потомков: \(f.children[$0])" },
+                     "Вне дерева", f.pages.filter { f.level[$0] < 0 }, by: weight, { _ in "по ссылкам из текста не дойти" })
         case .silo:
-            let heads = real.keys.compactMap { name in top(all.filter { g.section[$0] == name }, by: weight).first }
-            fill("Главные страницы разделов", top(heads, by: weight), { "раздел \(g.section[$0]), страниц: \(sizes[g.section[$0]] ?? 0)" },
-                 "Связывают разделы", top(all.filter { $0 != g.root && foreign[$0] > 0 }) { Double(foreign[$0]) }, { "ссылок с другими разделами: \(foreign[$0])" })
+            var heads: [Int32: Int] = [:]
+            for i in g.byWeight where nodes[i].isContent && sizes[Int(g.sections.of[i])] >= 5 && heads[g.sections.of[i]] == nil { heads[g.sections.of[i]] = i }
+            func section(_ i: Int) -> Int { Int(g.sections.of[i]) }
+            try fill("Главные страницы разделов", heads.values.sorted(), by: weight, { "раздел \(g.sections.names[section($0)]), страниц: \(sizes[section($0)])" },
+                     "Связывают разделы", f.pages.filter { $0 != f.root && f.foreign[$0] > 0 }, by: { Double(f.foreign[$0]) }, { "ссылок с другими разделами: \(f.foreign[$0])" })
         case .hub:
-            fill("Хабы", top(all.filter { spokesOf[$0] > 0 }) { Double(spokesOf[$0]) }, { "спиц: \(spokesOf[$0])" },
-                 "Без ссылки на хаб", top(all.filter { oneWay[$0] > 0 }, by: weight), { _ in "хаб ссылается на неё, а она на него – нет" })
+            try fill("Хабы", f.pages.filter { f.spokesOf[$0] > 0 }, by: { Double(f.spokesOf[$0]) }, { "спиц: \(f.spokesOf[$0])" },
+                     "Без ссылки на хаб", f.pages.filter { f.oneWay[$0] > 0 }, by: weight, { _ in "хаб ссылается на неё, а она на него – нет" })
         case .mesh:
-            fill("Больше всего связей", top(all) { Double(neighbours[$0].count) }, { "связана со страницами: \(neighbours[$0].count)" },
-                 "Почти без связей", top(all.filter { neighbours[$0].count <= 1 }, by: weight), { "связей вне меню: \(neighbours[$0].count)" })
+            try fill("Больше всего связей", f.pages, by: { Double(f.neighbours[$0]) }, { "связана со страницами: \(f.neighbours[$0])" },
+                     "Почти без связей", f.pages.filter { f.neighbours[$0] <= 1 }, by: weight, { "связей вне меню: \(f.neighbours[$0])" })
         case .linear:
-            fill("Начала цепочек", top(all.filter { children[$0] == 1 && (parent[$0] < 0 || parent[$0] == g.root || children[parent[$0]] != 1) }, by: weight), { _ in "первая страница цепочки" },
-                 "Самые далёкие страницы", top(all.filter { level[$0] > data.config.thresholds.maxClickDepth }) { Double(level[$0]) }, { "шагов от главной: \(level[$0])" })
+            try fill("Начала цепочек", f.pages.filter { f.children[$0] == 1 && (parent($0) < 0 || parent($0) == f.root || f.children[parent($0)] != 1) }, by: weight,
+                     { _ in "первая страница цепочки" },
+                     "Самые далёкие страницы", f.pages.filter { Int(f.level[$0]) > g.thresholds.maxClickDepth }, by: { Double(f.level[$0]) }, { "шагов от главной: \(f.level[$0])" })
         }
         return s
     }

@@ -351,7 +351,7 @@ final class Mutex2: @unchecked Sendable {
         cfg.useSitemap = false
         let vault = MemoryVault()
         let fresh = CrawlSession(config: cfg, headerVault: vault)
-        let error = #expect(throws: StoreError.self) { try fresh.start(in: dir) }
+        let error = await #expect(throws: StoreError.self) { try await fresh.start(in: dir) }
         #expect(error?.description.contains("Для заголовка X-Token нет значения в Связке ключей (сайт 127.0.0.1)") == true)
         #expect(fresh.fileURL == nil && server.requests.isEmpty)
 
@@ -365,7 +365,7 @@ final class Mutex2: @unchecked Sendable {
         w.meta["startId"] = Data("0".utf8)
         try store.write(w)
         try store.saveState(.paused)
-        let session = try CrawlSession.open(file, headerVault: vault)
+        let session = try await CrawlSession.open(file, headerVault: vault)
         #expect(session.canResume && session.lastError == nil)
         session.resume()
         await session.waitUntilIdle()
@@ -398,10 +398,10 @@ final class Mutex2: @unchecked Sendable {
         (cfg.useSitemap, cfg.delayMs) = (false, 0)
         let vault = CountingVault()
         let session = CrawlSession(config: cfg, headerVault: vault)
-        try session.start(in: dir)
+        try await session.start(in: dir)
         await session.waitUntilIdle()
         #expect(session.state == .finished && vault.reads.value == "|")
-        let reopened = try CrawlSession.open(try #require(session.fileURL), headerVault: vault)
+        let reopened = try await CrawlSession.open(try #require(session.fileURL), headerVault: vault)
         await reopened.waitUntilIdle()
         #expect(vault.reads.value == "|")  // открытие файла Связку не трогает
         _ = await reopened.loadSource(for: try #require(reopened.data.startId))
@@ -572,7 +572,7 @@ final class Mutex2: @unchecked Sendable {
         defer { Self.remove(r.file) }
         #expect(r.messages.filter { $0.contains("защищён от роботов") }.count == 1)
         let live = r.stats.accessNotice(userAgent: cfg.userAgent, final: true)
-        let reopened = try CrawlSession.open(r.file, headerVault: MemoryVault())
+        let reopened = try await CrawlSession.open(r.file, headerVault: MemoryVault())
         await reopened.waitUntilIdle()
         #expect(live != nil && reopened.accessNotice == live && r.messages.contains(live!))
         let resumed = try await Self.crawl(cfg, again: true)

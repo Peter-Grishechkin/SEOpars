@@ -13,6 +13,8 @@ struct SEOparsApp: App {
         // SEOpars --render-graph <обход.seocrawl> <картинка.png> [страниц]
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--render-graph") { exit(GraphRender.run(Array(args[(i + 1)...]))) }
+        // Всё окно обхода – так же (P-432): SEOpars --render-window <обход.seocrawl> <картинка.png> [вкладка] [замер]
+        if let i = args.firstIndex(of: "--render-window") { exit(WindowRender.run(Array(args[(i + 1)...]))) }
     }
 
     var body: some Scene {
@@ -42,7 +44,7 @@ struct SEOparsApp: App {
             CommandGroup(replacing: .importExport) {
                 Button("Экспорт таблицы…") { delegate.app.exportTableRequest += 1 }
                     .keyboardShortcut("e")
-                    .disabled(!delegate.app.crawlTabHasTable)
+                    .disabled(!delegate.app.crawlTabHasTable || delegate.app.session?.summary == nil)
             }
             CommandGroup(before: .toolbar) {
                 ForEach(Array(CrawlTab.allCases.enumerated()), id: \.element) { i, t in
@@ -73,7 +75,7 @@ struct SEOparsApp: App {
     }
 }
 
-/// Выход из приложения ждёт, пока обход встанет на паузу и данные лягут в сам файл обхода (P-7).
+/// Выход из приложения ждёт, пока обход встанет на паузу и данные лягут в сам файл обхода (P-7), – и у обхода, который уже закрыли, но он ещё пишет.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let app = AppModel()
@@ -84,9 +86,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         : SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let session = app.session else { return .terminateNow }
+        let sessions = app.unfinishedSessions
+        if sessions.isEmpty { return .terminateNow }
         Task {
-            await session.prepareForQuit()
+            for s in sessions { await s.prepareForQuit() }
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -122,9 +125,16 @@ private final class UpdaterState: ObservableObject {
 @MainActor
 @Observable
 final class AppModel {
-    var library: [CrawlStore.Summary] = []
+    private(set) var library: [CrawlStore.Summary] = []
+    /// Закрытые обходы, которые ещё встают на паузу или дописывают результаты проверок.
+    private var closed: [CrawlSession] = []
+    var unfinishedSessions: [CrawlSession] { closed + (session.map { [$0] } ?? []) }
     var session: CrawlSession?
     var selectedFile: URL?
+    /// Файл, который сейчас открывается. Выбрали другой – этот уже не нужен.
+    private var opening: Task<Void, Never>?
+    private var starting: Task<Void, Never>?
+    private var libraryTask: Task<Void, Never>?
     var draft: CrawlConfig {
         didSet { saveDraft() }
     }
@@ -172,6 +182,7 @@ final class AppModel {
             draft = CrawlConfig()
         }
         refreshLibrary()
+        Task.detached(priority: .background) { CrawlResults.removeLeftovers() }
         // open -a SEOpars --args --start https://example.ru/  — сразу начать обход.
         let args = CommandLine.arguments
         // Настройки берутся из черновика, но сам черновик не меняется.
@@ -190,19 +201,38 @@ final class AppModel {
         }
     }
 
+    /// Список читается в фоне: файлов много, и в каждом – запрос (P-747-23).
     func refreshLibrary() {
-        library = CrawlLibrary.list()
+        libraryTask?.cancel()
+        libraryTask = Task {
+            let list = await Self.readLibrary()
+            if !Task.isCancelled { library = list }
+        }
     }
+
+    private nonisolated static func readLibrary() async -> [CrawlStore.Summary] { CrawlLibrary.list() }
 
     /// Пустой экран нового обхода. Если идёт обход — ставим на паузу (его можно продолжить).
     func newCrawl() {
+        opening?.cancel()
         if let s = session {
-            if s.isRunning { s.pause() }
             draft = s.config
             draft.listURLs = s.config.listURLs
         }
-        session = nil
+        close()
         selectedFile = nil
+    }
+
+    /// Закрывает обход: идущий ставится на паузу (его можно продолжить), начатая запись доходит до конца уже без окна.
+    private func close() {
+        guard let s = session else { return }
+        session = nil
+        if s.isRunning { s.pause() }
+        closed.append(s)
+        Task {
+            await s.waitUntilIdle()
+            closed.removeAll { $0 === s }
+        }
     }
 
     func startCrawl(_ config: CrawlConfig? = nil) {
@@ -216,28 +246,52 @@ final class AppModel {
             errorMessage = "Список URL пуст"
             return
         }
+        // Второе нажатие «Старта», пока создаётся файл.
+        guard starting == nil else { return }
+        opening?.cancel()
         let s = CrawlSession(config: cfg)
-        do {
-            try cfg.saveHeaderValues(headerValues, to: s.headerVault)
-            try s.start(in: CrawlLibrary.defaultDirectory)
-            headerValues = [:]
-            session = s
-            selectedFile = s.fileURL
-            refreshLibrary()
-        } catch {
-            errorMessage = "\(error)"
+        starting = Task {
+            defer { starting = nil }
+            do {
+                try cfg.saveHeaderValues(headerValues, to: s.headerVault)
+                try await s.start(in: CrawlLibrary.defaultDirectory)
+                headerValues = [:]
+                session = s
+                selectedFile = s.fileURL
+                refreshLibrary()
+            } catch {
+                errorMessage = "\(error)"
+            }
         }
     }
 
     func open(_ url: URL) {
-        if session?.fileURL == url { return }
-        if let s = session, s.isRunning { s.pause() }
-        do {
-            session = try CrawlSession.open(url)
+        opening?.cancel()
+        if session?.fileURL == url {
             selectedFile = url
-        } catch {
-            errorMessage = "Не удалось открыть обход: \(error)"
-            session = nil
+            return
+        }
+        selectedFile = url
+        // Этот обход закрыли, но он ещё дописывает своё: два обходчика на одном файле мешали бы друг другу.
+        if let s = closed.first(where: { $0.fileURL == url }) {
+            close()
+            closed.removeAll { $0 === s }
+            session = s
+            return
+        }
+        if let s = session, s.isRunning { s.pause() }
+        opening = Task {
+            do {
+                let s = try await CrawlSession.open(url)
+                guard !Task.isCancelled else { return }
+                close()
+                session = s
+            } catch {
+                guard !Task.isCancelled else { return }
+                errorMessage = "Не удалось открыть обход: \(error)"
+                close()
+                selectedFile = nil
+            }
         }
     }
 

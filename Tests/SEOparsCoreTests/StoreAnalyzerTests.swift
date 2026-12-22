@@ -387,10 +387,9 @@ import Testing
     @Test func oldFormatIsRefused() throws {
         try Self.inTemporaryDirectory { dir in
             let file = dir.appendingPathComponent("old.seocrawl")
-            try V1File.write(StoredCrawl(config: CrawlConfig(), state: .paused, createdAt: Date(), urls: [], pages: [], links: [], queue: [], sitemapIds: []), to: file)
+            try V1File.write(CrawlConfig(), to: file)
             let error = #expect(throws: StoreError.self) { try StoreAnalyzer.analyze(file) }
             #expect(error?.description.contains("0.9.0") == true)
-            #expect(try CrawlResults.saved(in: file) == nil)
         }
     }
 
@@ -404,19 +403,27 @@ import Testing
             defer { try? manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path) }
             let before = try Data(contentsOf: file)
             var r: CrawlResults? = try StoreAnalyzer.analyze(file)
-            #expect(r?.notSaved?.contains("SQLite") == true, "\(r?.notSaved ?? "nil")")
+            #expect(r?.notSaved?.contains("доступен только для чтения") == true, "\(r?.notSaved ?? "nil")")
             #expect(try r.map { try Self.differences($0) } == [])
             // Второе соединение читает то же самое.
             #expect(try r?.reopen().pages(with: .titleMissing) == r?.pages(with: .titleMissing))
             #expect(try Data(contentsOf: file) == before)
             #expect(try CrawlResults.saved(in: file) == nil)
             // Временная база живёт не дольше своих читателей.
-            let bases = { try manager.contentsOfDirectory(atPath: manager.temporaryDirectory.path).filter { $0.hasPrefix("seopars-analysis-") } }
-            let path = try #require(try r?.db.prepare("SELECT file FROM pragma_database_list WHERE name = 'results'"))
-            #expect(try path.step())
-            let name = URL(fileURLWithPath: path.string(0) ?? "").lastPathComponent
+            let bases = { try manager.contentsOfDirectory(atPath: manager.temporaryDirectory.path).filter { $0.hasPrefix("seopars-results-\(getpid())-") } }
+            var path = try r?.db.prepare("SELECT file FROM pragma_database_list WHERE name = 'results'")
+            #expect(try path?.step() == true)
+            let name = URL(fileURLWithPath: path?.string(0) ?? "").lastPathComponent
             #expect(try bases().contains(name))
-            r = nil
+            // Запрос держит соединение дольше результатов: чтение удалённого файла SQLite в macOS обрывает ошибкой (6922).
+            var rows = try r?.db.prepare("SELECT id FROM metrics ORDER BY id")
+            let pages = r?.summary.pages
+            (r, path) = (nil, nil)
+            #expect(try bases().contains(name))
+            var read = 0
+            while try rows?.step() == true { read += 1 }
+            #expect(read == pages && read > 0)
+            rows = nil
             #expect(try !bases().contains(name))
         }
     }
@@ -535,15 +542,15 @@ extension CrawlSessionTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         let session = try await Self.pausedCrawl(Self.config(), in: dir)
         let file = try #require(session.fileURL)
-        let paused = try StoreAnalyzer.analyze(file)
-        #expect(paused.notSaved == nil && paused.summary.pages == session.data.pages.count)
-        #expect(try paused.differences(from: session.analysis, session.data) == [])
+        try Self.checkMatchesFile(session)
+        let paused = try #require(try CrawlResults.saved(in: file))
+        #expect(session.notSaved == nil && paused.summary == session.summary)
+        #expect(paused.summary.pages == 5)
         session.resume()
         await session.waitUntilIdle()
         #expect(session.state == .finished)
-        #expect(try CrawlResults.saved(in: file) == nil)
-        let finished = try StoreAnalyzer.analyze(file)
-        #expect(finished.summary.pages == 34 && finished.summary.count(.orphanPages) == 0)
-        #expect(try finished.differences(from: session.analysis, session.data) == [])
+        try Self.checkMatchesFile(session)
+        let finished = try #require(try CrawlResults.saved(in: file))
+        #expect(finished.summary == session.summary && finished.summary.pages == 34 && finished.summary.count(.orphanPages) == 0)
     }
 }

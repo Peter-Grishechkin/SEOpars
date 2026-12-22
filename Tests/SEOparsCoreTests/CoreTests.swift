@@ -132,7 +132,7 @@ import Testing
         #expect(a.issues[.orphanPages] == [5])
         #expect(a.metrics[4]?.indexability == .redirect(301))
         #expect(a.redirects[4]?.finalId == 1)
-        let counts = IssueCounts(a.issues)
+        let counts = IssueCounts { a.issues[$0]?.count ?? 0 }
         #expect(counts.errors + counts.warnings + counts.notices == a.issues.values.reduce(0) { $0 + $1.count })
         #expect(counts.errors == a.issues.filter { $0.key.severity == .error }.values.reduce(0) { $0 + $1.count })
         #expect(counts.errors >= 3)  // 4xx, битые ссылки, дубль title
@@ -367,6 +367,14 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
+/// Обход сессии целиком, из её файла: у самой сессии страниц и ссылок в памяти нет (P-432).
+extension CrawlSession {
+    var data: CrawlData { CrawlData(stored: try! CrawlStore.open(at: fileURL!, readOnly: true).load()) }
+    var analysis: CrawlAnalysis { CrawlAnalyzer.analyze(data) }
+    func url(_ id: Int32) -> String { data.url(id) }
+    func loadSource(for id: Int32) async -> SourceLoad { await loadSource(url(id)) }
+}
+
 @Suite(.serialized) struct CrawlSessionTests {
     static func site() {
         let html = ["Content-Type": "text/html; charset=utf-8"]
@@ -394,15 +402,14 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
 
         let session = CrawlSession(config: cfg, protocolClasses: [StubProtocol.self])
         session.analysisInterval = .milliseconds(50)
-        try session.start(in: dir)
+        try await session.start(in: dir)
         await session.waitUntilIdle()
 
         #expect(session.state == .finished)
         // Главная + 30 страниц + редирект + запрет robots.
         #expect(session.data.pages.count == 33)
-        #expect(session.rows.count == 33)
-        #expect(session.analysisIsFinal)
-        #expect(session.revision >= 1)
+        #expect(session.analysisIsFinal && session.revision >= 1 && session.notSaved == nil)
+        try Self.checkMatchesFile(session)
         let blocked = session.data.pages.first { $0.url == "http://stub.test/private" }
         #expect(blocked?.state == .blockedByRobots)
         let moved = session.data.pages.first { $0.url == "http://stub.test/moved" }
@@ -411,11 +418,11 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
 
         // Файл открывается заново с теми же данными.
         let file = try #require(session.fileURL)
-        let reopened = try CrawlSession.open(file, protocolClasses: [StubProtocol.self])
+        let reopened = try await CrawlSession.open(file, protocolClasses: [StubProtocol.self])
         await reopened.waitUntilIdle()
         #expect(reopened.data.pages.count == 33)
         #expect(reopened.data.links.count == session.data.links.count)
-        #expect(reopened.rows.count == 33)
+        try Self.checkMatchesFile(reopened)
         // P-425: HTML в файле не хранится, исходный код загружается с сайта по кнопке и в файл не попадает.
         let home = try #require(session.data.startId)
         guard case .loaded(let text, _, nil) = await reopened.loadSource(for: home) else {
@@ -423,7 +430,6 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
             return
         }
         #expect(text.contains("<h1>Главная</h1>"))
-        #expect(session.html(for: home) == nil && reopened.html(for: home) == nil)
         #expect(try !CrawlStore.open(at: file).db.prepare("SELECT 1 FROM pragma_table_info('pages') WHERE name = 'html'").step())
     }
 
@@ -482,13 +488,10 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-tests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
         let first = CrawlSession(config: cfg, protocolClasses: [StubProtocol.self])
-        try first.start(in: dir)
+        try await first.start(in: dir)
         await first.waitUntilIdle()
         #expect(first.data.pages.count == 1)
-        // Файл версии до P-425: страницы – JSON, у главной сохранён HTML.
-        let home = try #require(first.data.startId)
-        let file = dir.appendingPathComponent("old.seocrawl")
-        try V1File.write(try CrawlStore.open(at: try #require(first.fileURL), readOnly: true).load(), to: file, html: [home: "<h1>Старый код</h1>"])
+        let file = try #require(first.fileURL)
 
         // Делаем из файла «обход паука, остановленный с очередью»: цели ссылок главной – в очередь.
         cfg.mode = .spider
@@ -500,17 +503,14 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         try store.write(w)
         try store.saveState(.finished)
 
-        let session = try CrawlSession.open(file, protocolClasses: [StubProtocol.self])
+        let session = try await CrawlSession.open(file, protocolClasses: [StubProtocol.self])
         #expect(session.state == .finished && session.stats.queued == targets.count && session.canResume)
-        #expect(session.html(for: home) == "<h1>Старый код</h1>")
         session.resume()
         await session.waitUntilIdle()
         #expect(session.state == .finished)
         #expect(session.data.pages.count == 33)
         #expect(session.stats.queued == 0 && !session.canResume)
-        // Сохранённый HTML на месте, у страниц, обойдённых после продолжения, его нет.
-        #expect(session.html(for: home) == "<h1>Старый код</h1>")
-        #expect(try V1File.savedHTMLCount(file) == 1)
+        try Self.checkMatchesFile(session)
     }
 
     /// P-4: адрес с 429 переобходится (до трёх раз); прошёл – обычная страница, не прошёл – «не проверен»:
@@ -541,12 +541,12 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         defer { try? FileManager.default.removeItem(at: dir) }
         let session = CrawlSession(config: cfg, protocolClasses: [StubProtocol.self])
         session.analysisInterval = .milliseconds(50)
-        try session.start(in: dir)
+        try await session.start(in: dir)
         await session.waitUntilIdle()
 
         func id(_ path: String) throws -> Int32 { try #require(session.data.pages.first { $0.url == "http://stub.test" + path }).id }
         #expect(session.data.pages.count == 28)
-        #expect(session.page(try id("/flaky"))?.statusCode == 200)
+        #expect(session.data.page(try id("/flaky"))?.statusCode == 200)
         #expect(StubProtocol.hits["/flaky"] == 2)
         // Первая попытка и три повтора.
         #expect(always.allSatisfy { StubProtocol.hits[$0] == 4 })
@@ -558,8 +558,9 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         // Битая ссылка у главной одна – на /missing; ссылки на адреса с 429 битыми не считаются.
         let home = try id("/")
         #expect(session.analysis.metrics[home]?.brokenOutlinks == 1)
-        let out = session.linkRows(session.analysis.outlinks[home] ?? [])
-        #expect(out.filter(\.isBroken).map(\.target) == ["http://stub.test/missing"])
+        try Self.checkMatchesFile(session)
+        let broken = try #require(session.reader).links(LinkQuery(.outgoing(home), filter: .broken), limit: 10)
+        #expect(broken.rows.map(\.target) == ["http://stub.test/missing"] && broken.matched == 1)
         #expect(session.messages.filter { $0.contains("Сайт ограничивает частоту запросов") }.count == 1)
 
         #expect(Crawler.retryAfter("7") == .seconds(7))
@@ -594,7 +595,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
 
         let session = CrawlSession(config: cfg, protocolClasses: [StubProtocol.self])
         session.analysisInterval = .milliseconds(50)
-        try session.start(in: dir)
+        try await session.start(in: dir)
         await session.waitUntilIdle()
 
         let inSitemap = Set(session.data.sitemapIds.map { session.data.url($0) })
@@ -627,7 +628,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
 
         let session = CrawlSession(config: cfg, protocolClasses: [StubProtocol.self])
         session.analysisInterval = .milliseconds(50)
-        try session.start(in: dir)
+        try await session.start(in: dir)
         await session.waitUntilIdle()
 
         let both = try #require(session.data.pages.first { $0.url == "http://stub.test/both" })
@@ -639,7 +640,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         #expect(plain.sniffedHTML == true && plain.html == nil)
         #expect(session.analysis.issues[.nonHTMLContentType] == [plain.id])
 
-        let reopened = try CrawlSession.open(try #require(session.fileURL), protocolClasses: [StubProtocol.self])
+        let reopened = try await CrawlSession.open(try #require(session.fileURL), protocolClasses: [StubProtocol.self])
         await reopened.waitUntilIdle()
         #expect(reopened.data.sitemapFiles == session.data.sitemapFiles)
     }
@@ -654,7 +655,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let session = CrawlSession(config: cfg, protocolClasses: [StubProtocol.self])
-        try session.start(in: dir)
+        try await session.start(in: dir)
         try await Task.sleep(for: .milliseconds(400))
         session.pause()
         await session.waitUntilIdle()
@@ -678,7 +679,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         StubProtocol.gate = gate
         defer { StubProtocol.gate = nil }
         let session = CrawlSession(config: cfg, protocolClasses: [StubProtocol.self])
-        try session.start(in: dir)
+        try await session.start(in: dir)
         let reached = await withCheckedContinuation { c in
             DispatchQueue.global().async { c.resume(returning: gate.reached.wait(timeout: .now() + 30) == .success) }
         }
@@ -715,6 +716,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         thresholds.titleMax = 77
         session.updateSpeed(concurrency: 4, delayMs: 1)
         session.updateThresholds(thresholds)
+        await session.waitUntilIdle()
         var expected = cfg
         expected.concurrency = 4
         expected.delayMs = 1
@@ -741,7 +743,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
             return
         }
 
-        let reopened = try CrawlSession.open(file, protocolClasses: [StubProtocol.self])
+        let reopened = try await CrawlSession.open(file, protocolClasses: [StubProtocol.self])
         await reopened.waitUntilIdle()
         #expect(reopened.data.config == expected && reopened.config == expected)
         #expect(reopened.data.pages.count == 33 && reopened.stats.queued == 0)
@@ -769,14 +771,14 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         try store.saveConfig(cfg)
         try store.saveState(.running)
 
-        let same = try CrawlSession.open(file, protocolClasses: [StubProtocol.self])
+        let same = try await CrawlSession.open(file, protocolClasses: [StubProtocol.self])
         #expect(same.state == .interrupted && same.canResume)
         same.updateSpeed(concurrency: same.data.config.concurrency, delayMs: same.data.config.delayMs)
         same.updateThresholds(same.data.config.thresholds)
         #expect(try store.load().config == cfg)
 
         same.updateSpeed(concurrency: 3, delayMs: 5)
-        let session = try CrawlSession.open(file, protocolClasses: [StubProtocol.self])
+        let session = try await CrawlSession.open(file, protocolClasses: [StubProtocol.self])
         #expect(session.data.config.concurrency == 3 && session.data.config.delayMs == 5)
         session.updateSpeed(concurrency: 2, delayMs: 10)
         session.resume()
@@ -837,7 +839,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-tests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
         let session = CrawlSession(config: cfg, protocolClasses: [StubProtocol.self])
-        try session.start(in: dir)
+        try await session.start(in: dir)
         await session.waitUntilIdle()
         func page(_ path: String) throws -> PageRecord {
             try #require(session.data.pages.first { session.url($0.id) == "http://stub.test" + path })
@@ -867,7 +869,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         StubProtocol.routes["/robots.txt"]?.0 = code == 0 ? 200 : code
         StubProtocol.broken = code == 0 ? ["/robots.txt"] : []
         defer { StubProtocol.broken = [] }
-        let session = try CrawlSession.open(file, protocolClasses: [StubProtocol.self])
+        let session = try await CrawlSession.open(file, protocolClasses: [StubProtocol.self])
         session.resume()
         await session.waitUntilIdle()
         #expect(session.state == .finished && session.data.pages.count == 33)
@@ -897,7 +899,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         #expect(CrawlStore.summary(at: copy)?.pages == pages)
         #expect(CrawlLibrary.list(in: dir).map(\.pages) == [pages])
         #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == [copy.lastPathComponent])
-        let reopened = try CrawlSession.open(copy, protocolClasses: [StubProtocol.self])
+        let reopened = try await CrawlSession.open(copy, protocolClasses: [StubProtocol.self])
         await reopened.waitUntilIdle()
         #expect(reopened.data.pages.count == pages)
         // Читающее соединение сессии открывается после писателя, когда -wal уже есть: значит, не как immutable
@@ -924,7 +926,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
 
         let session = CrawlSession(config: cfg, protocolClasses: [StubProtocol.self])
         session.analysisInterval = .milliseconds(50)
-        try session.start(in: dir)
+        try await session.start(in: dir)
         await session.waitUntilIdle()
         #expect(session.state == .finished)
         let copy = try Self.copyAlone(session, to: copyDir)
@@ -943,7 +945,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         try FileManager.default.createDirectory(at: copyDir, withIntermediateDirectories: true)
 
         let session = CrawlSession(config: cfg, protocolClasses: [StubProtocol.self])
-        try session.start(in: dir)
+        try await session.start(in: dir)
         try await Task.sleep(for: .milliseconds(400))
         session.pause()
         await session.waitUntilIdle()
@@ -967,7 +969,7 @@ final class StubProtocol: URLProtocol, @unchecked Sendable {
         try FileManager.default.createDirectory(at: copyDir, withIntermediateDirectories: true)
 
         let session = CrawlSession(config: cfg, protocolClasses: [StubProtocol.self])
-        try session.start(in: dir)
+        try await session.start(in: dir)
         try await Task.sleep(for: .milliseconds(400))
         #expect(session.isRunning)
         await session.prepareForQuit()

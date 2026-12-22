@@ -4,96 +4,45 @@ import SwiftUI
 
 // MARK: - Ссылки
 
-enum LinkFilter: String, CaseIterable, Identifiable {
-    case internalLinks, all, external, broken, toRedirect, nofollow, nav, footer, content
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .internalLinks: "Внутренние"
-        case .all: "Все"
-        case .external: "Внешние"
-        case .broken: "Битые (4xx, 5xx, нет ответа)"
-        case .toRedirect: "На редирект"
-        case .nofollow: "nofollow"
-        case .nav: "Зона: меню и шапка"
-        case .footer: "Зона: подвал"
-        case .content: "Зона: контент"
-        }
-    }
-
-    func matches(_ l: LinkRow) -> Bool {
-        switch self {
-        case .all: true
-        case .internalLinks: !l.external
-        case .external: l.external
-        case .broken: !l.external && l.isBroken
-        case .toRedirect: !l.external && l.isToRedirect
-        case .nofollow: l.rel.contains("nofollow")
-        case .nav: l.zone == LinkZone.nav.title || l.zone == LinkZone.header.title
-        case .footer: l.zone == LinkZone.footer.title
-        case .content: l.zone == LinkZone.content.title
-        }
-    }
-}
-
 struct LinksView: View {
+    struct Query: Hashable, Sendable {
+        var filter = LinkFilter.internalLinks
+        var search = ""
+        var sort: [ColumnSort<LinkColumn>] = []
+        var links: LinkQuery { LinkQuery(filter: filter, search: search, sort: sort) }
+    }
+
     @Environment(AppModel.self) private var app
     let session: CrawlSession
     @Binding var selection: Int32?
-    @State private var all: [LinkRow] = []
-    @State private var builtRevision = -1
-    @State private var building = false
-    @State private var visible = false
-    @State private var filter: LinkFilter = .internalLinks
-    @State private var search = ""
-    @State private var sortOrder: [KeyPathComparator<LinkRow>] = []
+    @State private var list = RowList<LinkRow>()
+    @State private var matched = 0
+    @State private var query = Query()
+    @State private var loading = false
+    @State private var error: (any Error)?
     @State private var selectedLink: LinkRow.ID?
     @FocusState private var searchFocused: Bool
-    @SceneStorage("columns.links") private var columns: TableColumnCustomization<LinkRow>
 
-    @State private var shown: [LinkRow] = []
-    @State private var matched = 0
-
-    /// В таблице показываем не больше стольких строк: SwiftUI Table держит объект на каждую строку
-    /// (~1 КБ), и 400 тысяч ссылок съедают гигабайт. CSV выгружается полностью.
+    /// Больше строк в таблице не показываем: дальше первых тысяч ищут фильтром и поиском. CSV выгружается полностью.
     nonisolated static let displayLimit = 5000
 
-    nonisolated static func filtered(_ all: [LinkRow], filter: LinkFilter, search: String, sort: [KeyPathComparator<LinkRow>]) -> [LinkRow] {
-        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
-        var rows = all.filter { l in
-            filter.matches(l) && (q.isEmpty || l.anchor.lowercased().contains(q) || l.source.lowercased().contains(q) || l.target.lowercased().contains(q))
-        }
-        if !sort.isEmpty { rows.sort(using: sort) }
-        return rows
-    }
-
-    func refilter() async {
-        let (all, filter, search, sort) = (self.all, self.filter, self.search, self.sortOrder)
-        let (rows, count) = await Task.detached(priority: .userInitiated) {
-            let r = Self.filtered(all, filter: filter, search: search, sort: sort)
-            return (Array(r.prefix(Self.displayLimit)), r.count)
-        }.value
-        shown = rows
-        matched = count
-    }
-
     var body: some View {
-        let rows = shown
         VStack(spacing: 0) {
             HStack {
-                Picker("Фильтр", selection: $filter) {
+                Picker("Фильтр", selection: $query.filter) {
                     ForEach(LinkFilter.allCases) { Text($0.title).tag($0) }
                 }
                 .frame(width: 300)
-                TextField("Поиск по анкору, источнику, цели", text: $search)
+                TextField("Поиск по анкору, источнику, цели", text: $query.search)
                     .textFieldStyle(.roundedBorder)
                     .frame(maxWidth: 360)
                     .focused($searchFocused)
-                if building { ProgressView().controlSize(.small) }
+                DelayedProgress(loading)
                 Spacer()
-                Text("\(matched) из \(all.count)").foregroundStyle(.secondary).monospacedDigit()
+                Text("\(matched) из \(session.reader?.linkCount ?? 0)").foregroundStyle(.secondary).monospacedDigit()
                 Button { export() } label: { Label("Экспорт таблицы", systemImage: "square.and.arrow.down") }
                     .help("Выгрузить в CSV все ссылки под текущий фильтр, без ограничения в \(Self.displayLimit) строк (⌘E)")
+                    .disabled(session.summary == nil)
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
@@ -102,82 +51,59 @@ struct LinksView: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 12)
-                .padding(.bottom, matched > rows.count ? 2 : 6)
-            if matched > rows.count {
-                Text("В таблице первые \(rows.count) из \(matched). Уточните фильтр или поиск, все строки — в CSV.")
+                .padding(.bottom, matched > list.ids.count ? 2 : 6)
+            if matched > list.ids.count {
+                Text("В таблице первые \(list.ids.count) из \(matched). Уточните фильтр или поиск, все строки – в CSV.")
                     .font(.caption)
                     .foregroundStyle(StatusColor.warning)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 12)
                     .padding(.bottom, 6)
             }
-            Table(rows, selection: $selectedLink, sortOrder: $sortOrder, columnCustomization: $columns) {
-                TableColumn("Источник", value: \LinkRow.source) { URLCell(url: $0.source, origin: session.displayOrigin) }
-                    .width(min: 160, ideal: 280).customizationID("source")
-                TableColumn("Цель", value: \LinkRow.target) { URLCell(url: $0.target, origin: session.displayOrigin) }
-                    .width(min: 160, ideal: 280).customizationID("target")
-                TableColumn("Анкор", value: \LinkRow.anchor) { Text($0.anchor).help($0.anchor) }
-                    .width(min: 100, ideal: 200).customizationID("anchor")
-                TableColumn("Код цели", value: \LinkRow.targetStatus) { l in
-                    Text(l.targetStatusText).monospacedDigit()
-                        .foregroundStyle(StatusColor.of(l.targetStatus, failed: l.isBroken))
-                }.width(min: 50, ideal: 64).customizationID("status")
-                TableColumn("Тип", value: \LinkRow.kind) { Text($0.kind) }.width(min: 60, ideal: 90).customizationID("kind")
-                TableColumn("rel", value: \LinkRow.rel) { Text($0.rel) }.width(min: 50, ideal: 80).customizationID("rel")
-                TableColumn("Зона", value: \LinkRow.zone) { Text($0.zone) }.width(min: 60, ideal: 90).customizationID("zone")
-                TableColumn("Где", value: \LinkRow.place) { Text($0.place) }.width(min: 60, ideal: 80).customizationID("place")
-            }
-            .contextMenu(forSelectionType: LinkRow.ID.self) { ids in
-                let links = all.filter { ids.contains($0.id) }
-                Button("Перейти к источнику") { if let l = links.first { selection = l.sourceId } }
-                Button("Перейти к цели") { if let l = links.first, session.page(l.targetId) != nil { selection = l.targetId } }
+            ReadError(error)
+            LazyTable(list: list, columns: LinkRow.columns(origin: session.displayOrigin), selection: $selectedLink, sort: $query.sort, saved: "columns.links",
+                      open: { selection = $0.sourceId }) { l in
+                Button("Перейти к источнику") { selection = l.sourceId }
+                Button("Перейти к цели") { selection = l.targetId }.disabled(!l.targetIsCrawled)
                 Divider()
-                Button("Открыть источник в браузере") { links.prefix(5).forEach { Export.openInBrowser(session.url($0.sourceId)) } }
-                Button("Открыть цель в браузере") { links.prefix(5).forEach { Export.openInBrowser(session.url($0.targetId)) } }
-                Button("Скопировать строку") {
-                    Export.copy(links.map { "\($0.source)\t\($0.target)\t\($0.anchor)" }.joined(separator: "\n"))
-                }
-            } primaryAction: { ids in
-                if let l = all.first(where: { ids.contains($0.id) }) { selection = l.sourceId }
+                Button("Открыть источник в браузере") { Export.openInBrowser(l.sourceId, session) }
+                Button("Открыть цель в браузере") { Export.openInBrowser(l.targetId, session) }
+                Button("Скопировать строку") { Export.copy("\(l.source)\t\(l.target)\t\(l.anchor)") }
             }
         }
-        .onAppear { visible = true }
-        .onDisappear { visible = false }
+        .task(id: Reload(query: query, revision: session.revision)) { await load() }
         .onChange(of: app.searchFocusRequest) { searchFocused = true }
         .onChange(of: app.exportTableRequest) { export() }
-        .task(id: session.revision) { await rebuild() }
-        .task(id: FilterKey(filter: filter, search: search, sort: sortOrder.map { "\($0.keyPath)\($0.order == .forward)" })) {
-            await refilter()
+    }
+
+    private func load() async {
+        guard let reader = session.reader else { return }
+        let q = query
+        loading = true
+        defer { if !Task.isCancelled { loading = false } }
+        do {
+            let page = try await reader.background { try $0.links(q.links, limit: Self.displayLimit) }
+            await list.show(page.rows, for: q)
+            if !Task.isCancelled { (matched, error) = (page.matched, nil) }
+        } catch {
+            if !Task.isCancelled { self.error = error }
         }
     }
 
-    func export() {
-        let full = Self.filtered(all, filter: filter, search: search, sort: sortOrder)
-        Export.save(full, columns: CSVColumns.links, name: "links.csv")
+    private func export() {
+        let q = query.links
+        Export.save(session, name: "links.csv") { try $0.writeLinks(q, to: $1) }
     }
+}
 
-    struct FilterKey: Equatable {
-        var filter: LinkFilter
-        var search: String
-        var sort: [String]
-    }
+extension LinkRow {
+    /// Цель загружалась в этом обходе: её можно открыть в инспекторе.
+    var targetIsCrawled: Bool { !targetStatusText.isEmpty }
+}
 
-    /// Одна пересборка за раз; во время обхода — не чаще раза в 2 с: ссылок в сотни раз больше, чем страниц.
-    func rebuild() async {
-        guard !building else { return }
-        building = true
-        defer { building = false }
-        while visible || builtRevision < 0, builtRevision != session.revision {
-            if session.isRunning, builtRevision >= 0 {
-                // Отдельная задача: .task отменяется при каждом новом revision, а пауза должна выдержаться.
-                await Task { try? await Task.sleep(for: .seconds(2)) }.value
-            }
-            let rev = session.revision
-            all = await session.allLinkRows()
-            builtRevision = rev
-            await refilter()
-        }
-    }
+extension CrawlReader {
+    /// Чтение не в главном потоке. Отмена задачи прерывает и его.
+    func background<T: Sendable>(_ body: @Sendable (CrawlReader) throws -> T) async throws -> T { try body(self) }
 }
 
 // MARK: - Редиректы
@@ -186,13 +112,11 @@ struct RedirectsView: View {
     @Environment(AppModel.self) private var app
     let session: CrawlSession
     @Binding var selection: Int32?
-    @State private var sortOrder: [KeyPathComparator<RedirectRow>] = []
     @State private var showChains = false
-    @State private var chains: [ChainRow] = []
-    @State private var chainSort: [KeyPathComparator<ChainRow>] = []
-
-    private var redirectRows: [RedirectRow] { sortOrder.isEmpty ? session.redirectRows : session.redirectRows.sorted(using: sortOrder) }
-    private var chainRows: [ChainRow] { chainSort.isEmpty ? chains : chains.sorted(using: chainSort) }
+    @State private var redirects = RowList<RedirectRow>()
+    @State private var redirectSort: [ColumnSort<RedirectColumn>] = []
+    @State private var chains = RowList<ChainRow>()
+    @State private var chainSort: [ColumnSort<ChainColumn>] = []
 
     var body: some View {
         VStack(spacing: 0) {
@@ -206,62 +130,46 @@ struct RedirectsView: View {
                 .fixedSize()
                 Text(showChains ? "Весь путь от адреса до конечной страницы: редиректы и canonical на другой адрес."
                     : "Внутренние адреса с ответом 3xx и куда они в итоге ведут.").foregroundStyle(.secondary)
+                DelayedProgress(showChains ? chains.isUpdating : redirects.isUpdating)
                 Spacer()
                 Button { export() } label: { Label("Экспорт таблицы", systemImage: "square.and.arrow.down") }
                     .help("Выгрузить эту таблицу в CSV (⌘E)")
+                    .disabled(session.summary == nil)
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
+            ReadError(showChains ? chains.error : redirects.error)
             if showChains { chainTable } else { redirectTable }
         }
         .onChange(of: app.exportTableRequest) { export() }
-        .task(id: "\(showChains) \(session.revision)") {
-            guard showChains else { return }
-            let (data, analysis) = (session.data, session.analysis)
-            chains = await Task.detached(priority: .userInitiated) { ChainRow.build(data, analysis) }.value
-        }
     }
 
     private func export() {
-        if showChains { Export.save(chainRows, columns: CSVColumns.chains, name: "chains.csv") }
-        else { Export.save(redirectRows, columns: CSVColumns.redirects, name: "redirects.csv") }
+        if showChains {
+            let sort = chainSort
+            Export.save(session, name: "chains.csv") { try $0.writeChains(ids: $0.reader.chainOrder(sort), to: $1) }
+        } else {
+            let sort = redirectSort
+            Export.save(session, name: "redirects.csv") { try $0.writeRedirects(ids: $0.reader.redirectOrder(sort), to: $1) }
+        }
     }
 
     private var chainTable: some View {
-        Table(chainRows, selection: $selection, sortOrder: $chainSort) {
-            TableColumn("URL", value: \ChainRow.url) { URLCell(url: $0.url, origin: session.displayOrigin) }.width(min: 160, ideal: 240)
-            TableColumn("Цепочка", value: \ChainRow.path) { Text($0.path).help($0.path) }.width(min: 260, ideal: 560)
-            TableColumn("Редиректов", value: \ChainRow.redirects) { r in
-                Text("\(r.redirects)").monospacedDigit().foregroundStyle(r.redirects > 1 ? StatusColor.warning : .plain)
-            }.width(min: 50, ideal: 74)
-            TableColumn("Canonical", value: \ChainRow.canonicals) { r in
-                Text("\(r.canonicals)").monospacedDigit().foregroundStyle(r.canonicals > 1 ? StatusColor.warning : .plain)
-            }.width(min: 50, ideal: 64)
-            TableColumn("Код конечного", value: \ChainRow.finalStatus) { r in
-                Text(r.finalStatus == 0 ? "–" : "\(r.finalStatus)").monospacedDigit()
-                    .foregroundStyle(r.finalStatus == 200 ? StatusColor.ok : .error)
-            }.width(min: 50, ideal: 70)
-            TableColumn("Петля", value: \ChainRow.loop) { Text($0.loop).foregroundStyle(StatusColor.error) }.width(min: 40, ideal: 50)
-            TableColumn("Входящие", value: \ChainRow.inlinks) { Text("\($0.inlinks)").monospacedDigit() }.width(min: 50, ideal: 64)
-        }
+        LazyTable(list: chains, columns: ChainRow.columns(origin: session.displayOrigin), selection: $selection, sort: $chainSort, open: { _ in }) { _ in EmptyView() }
+            .task(id: Reload(query: chainSort, revision: session.revision)) {
+                guard let reader = session.reader else { return }
+                let sort = chainSort
+                await chains.show(for: sort, order: { try reader.chainOrder(sort) }) { try reader.chainRows($0) }
+            }
     }
 
     private var redirectTable: some View {
-        Table(redirectRows, selection: $selection, sortOrder: $sortOrder) {
-            TableColumn("URL", value: \RedirectRow.url) { URLCell(url: $0.url, origin: session.displayOrigin) }.width(min: 180, ideal: 300)
-            TableColumn("Код", value: \RedirectRow.status) { Text("\($0.status)").monospacedDigit().foregroundStyle(StatusColor.warning) }.width(min: 40, ideal: 50)
-            TableColumn("Куда", value: \RedirectRow.target) { URLCell(url: $0.target, origin: session.displayOrigin) }.width(min: 160, ideal: 260)
-            TableColumn("Конечный URL", value: \RedirectRow.finalURL) { URLCell(url: $0.finalURL, origin: session.displayOrigin) }.width(min: 160, ideal: 260)
-            TableColumn("Код конечного", value: \RedirectRow.finalStatus) { r in
-                Text(r.finalStatus == 0 ? "—" : "\(r.finalStatus)").monospacedDigit()
-                    .foregroundStyle(r.finalStatus == 200 ? StatusColor.ok : .error)
-            }.width(min: 50, ideal: 70)
-            TableColumn("Шагов", value: \RedirectRow.hops) { r in
-                Text("\(r.hops)").monospacedDigit().foregroundStyle(r.hops > 1 ? StatusColor.warning : .plain)
-            }.width(min: 40, ideal: 50)
-            TableColumn("Петля", value: \RedirectRow.loop) { Text($0.loop).foregroundStyle(StatusColor.error) }.width(min: 40, ideal: 50)
-            TableColumn("Входящие", value: \RedirectRow.inlinks) { Text("\($0.inlinks)").monospacedDigit() }.width(min: 50, ideal: 64)
-        }
+        LazyTable(list: redirects, columns: RedirectRow.columns(origin: session.displayOrigin), selection: $selection, sort: $redirectSort, open: { _ in }) { _ in EmptyView() }
+            .task(id: Reload(query: redirectSort, revision: session.revision)) {
+                guard let reader = session.reader else { return }
+                let sort = redirectSort
+                await redirects.show(for: sort, order: { try reader.redirectOrder(sort) }) { try reader.redirectRows($0) }
+            }
     }
 }
 
@@ -274,13 +182,14 @@ struct IssuesView: View {
     @State private var selectedIssue: IssueID?
 
     var body: some View {
-        let t = session.data.config.thresholds
-        let issues = session.analysis.issues
-        let counts = IssueCounts(issues)
+        let summary = session.summary
+        let t = summary?.thresholds ?? session.config.thresholds
+        let counts = IssueCounts { summary?.count($0) ?? 0 }
+        let isEmpty = counts == IssueCounts { _ in 0 }
         HSplitView {
             VStack(alignment: .leading, spacing: 0) {
                 // Разбивка по уровням (P-730-8): на вкладке – только ошибки.
-                if !issues.isEmpty {
+                if !isEmpty {
                     HStack(spacing: 12) {
                         severityCount(.error, counts.errors, "ошибки")
                         severityCount(.warning, counts.warnings, "предупреждения")
@@ -293,7 +202,7 @@ struct IssuesView: View {
                 }
                 List(selection: $selectedIssue) {
                     ForEach(IssueGroup.allCases, id: \.self) { group in
-                        let items = IssueID.allCases.filter { $0.group == group && !(issues[$0]?.isEmpty ?? true) }
+                        let items = IssueID.allCases.filter { $0.group == group && summary?.count($0) ?? 0 > 0 }
                         if !items.isEmpty {
                             Section(group.title) {
                                 ForEach(items, id: \.self) { id in
@@ -304,7 +213,7 @@ struct IssuesView: View {
                                         if id.needsFullCrawl, !session.analysisIsFinal {
                                             Image(systemName: "hourglass").foregroundStyle(.secondary).help("Обход не завершён – число промежуточное")
                                         }
-                                        Text("\(issues[id]?.count ?? 0)").monospacedDigit().foregroundStyle(.secondary)
+                                        Text("\(summary?.count(id) ?? 0)").monospacedDigit().foregroundStyle(.secondary)
                                     }
                                     .tag(id)
                                 }
@@ -313,17 +222,22 @@ struct IssuesView: View {
                     }
                 }
                 .overlay {
-                    if issues.isEmpty {
-                        Text(session.rows.isEmpty ? "Пока нет данных" : "Проблем не найдено").foregroundStyle(.secondary)
-                    }
+                    if isEmpty { Text(session.emptyIssuesText).foregroundStyle(.secondary) }
                 }
             }
             // Названия проверок короткие, место нужнее таблице страниц (P-730-6).
             .frame(minWidth: 280, idealWidth: 360, maxWidth: 480)
 
-            IssueDetail(session: session, issue: selectedIssue, selection: $selection)
-                .frame(minWidth: 400, maxWidth: .infinity)
-                .layoutPriority(1)
+            Group {
+                if let selectedIssue {
+                    // У каждой проверки свой список: строки прежней под новым заголовком не покажутся.
+                    IssueDetail(session: session, issue: selectedIssue, selection: $selection).id(selectedIssue)
+                } else {
+                    Text("Выберите проблему слева").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .frame(minWidth: 400, maxWidth: .infinity)
+            .layoutPriority(1)
         }
         .onAppear {
             if let id = app.issueToShow {
@@ -344,154 +258,59 @@ struct IssuesView: View {
     }
 }
 
+extension CrawlSession {
+    /// Что написать вместо пустого списка проблем.
+    var emptyIssuesText: String {
+        if let summary { return summary.pages == 0 ? "Пока нет данных" : "Проблем не найдено" }
+        return isRunning || analysisIsFinal ? "Пока нет данных" : "Проверки считаются…"
+    }
+}
+
 struct IssueDetail: View {
     @Environment(AppModel.self) private var app
     let session: CrawlSession
-    let issue: IssueID?
+    let issue: IssueID
     @Binding var selection: Int32?
-    @State private var sortOrder: [KeyPathComparator<PageRow>] = []
+    @State private var list = RowList<IssueRow>()
+    @State private var sort: [ColumnSort<PageColumn>] = []
 
     var body: some View {
-        if let issue {
-            let rows = rows(for: issue)
-            let details = IssueDetails(session.data, session.analysis)
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    SeverityIcon(severity: issue.severity)
-                    Text(issue.title(session.data.config.thresholds)).font(.headline)
-                    Spacer()
-                    Button { export(issue, rows) } label: { Label("Экспорт таблицы", systemImage: "square.and.arrow.down") }
-                        .help("Выгрузить страницы этой проверки в CSV (⌘E)")
-                }
-                let help = IssueHelp.text(issue)
-                if !help.isEmpty {
-                    Text(help).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
-                (Text("Как исправить: ").bold() + Text(issue.howToFix(session.data.config.thresholds)))
-                    .font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                Table(rows, selection: $selection, sortOrder: $sortOrder) {
-                    // Значение – сразу после URL и шире адреса (P-730-6): смысл проверки в нём.
-                    TableColumn("URL", value: \PageRow.url) { URLCell(url: $0.url, origin: session.displayOrigin) }.width(min: 160, ideal: 260)
-                    TableColumn(detailTitle(issue)) { r in
-                        let value = detailValue(issue, r, details)
-                        Text(value).help(value)
-                    }.width(min: 160, ideal: 400)
-                    TableColumn("Код", value: \PageRow.status) { r in StatusText(row: r) }.width(min: 40, ideal: 50)
-                    TableColumn("Уник. вход.", value: \PageRow.uniqueInlinks) { Text("\($0.uniqueInlinks)").monospacedDigit() }.width(min: 50, ideal: 70)
-                    TableColumn("Глубина", value: \PageRow.depth) { Text($0.depthText).monospacedDigit() }.width(min: 40, ideal: 56)
-                }
-                .contextMenu(forSelectionType: PageRow.ID.self) { ids in
-                    PageContextMenu(session: session, ids: ids)
-                } primaryAction: { ids in
-                    if let id = ids.first, let p = session.page(id) { Export.openInBrowser(p.url) }
-                }
+        let t = session.summary?.thresholds ?? session.config.thresholds
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                SeverityIcon(severity: issue.severity)
+                Text(issue.title(t)).font(.headline)
+                DelayedProgress(list.isUpdating)
+                Spacer()
+                Button { export() } label: { Label("Экспорт таблицы", systemImage: "square.and.arrow.down") }
+                    .help("Выгрузить страницы этой проверки в CSV (⌘E)")
+                    .disabled(session.summary == nil)
             }
-            .padding(12)
-            .onChange(of: app.exportTableRequest) { export(issue, rows) }
-        } else {
-            Text("Выберите проблему слева").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+            let help = IssueHelp.text(issue)
+            if !help.isEmpty {
+                Text(help).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            (Text("Как исправить: ").bold() + Text(issue.howToFix(t)))
+                .font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            ReadError(list.error)
+            LazyTable(list: list, columns: IssueRow.columns(issue, origin: session.displayOrigin), selection: $selection, sort: $sort,
+                      open: { Export.openInBrowser($0.page.rawURL) }) { PageContextMenu(row: $0.page) }
         }
-    }
-
-    func export(_ issue: IssueID, _ rows: [PageRow]) {
-        let found = IssueDetails(session.data, session.analysis)
-        let details = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, detailValue(issue, $0, found)) })
-        let fix = issue.howToFix(session.data.config.thresholds)
-        let cols: [CSVColumn<PageRow>] = [
-            .init("URL") { $0.url },
-            .init("Код") { $0.statusText },
-            .init(detailTitle(issue)) { details[$0.id] ?? "" },
-            .init("Уникальные входящие") { String($0.uniqueInlinks) },
-            .init("Глубина") { $0.depthText },
-            .init("Как исправить") { _ in fix },
-        ]
-        Export.save(rows, columns: cols, name: "issue-\(issue.rawValue).csv")
-    }
-
-    func detailTitle(_ i: IssueID) -> String {
-        switch i {
-        case .metaRefresh: return "Meta refresh"
-        case .nonHTMLContentType: return "Content-Type"
-        case .inMultipleSitemaps: return "Файлы sitemap"
-        case .jsRenderedContent: return "Признаки"
-        case .mixedContent: return "Ресурсы"
-        case .nearDuplicateContent: return "Самая похожая страница"
-        case .lowWordCount: return "Слова"
-        case .urlTooLong: return "Длина"
-        case .urlRepeatedSegment: return "Повтор"
-        default: break
-        }
-        return switch i.group {
-        case .title: "Title"
-        case .description: "Description"
-        case .h1, .headings: [.h2Missing, .h2TooLong, .h2Duplicate].contains(i) ? "H2" : "H1"
-        case .responses: "Ответ"
-        case .indexing: "Индексируемость"
-        case .markup: "Разметка"
-        case .hreflang: "hreflang"
-        case .links: "Ссылки"
-        case .urls: "Индексируемость"
-        case .content: "Title"
-        }
-    }
-
-    func detailValue(_ i: IssueID, _ r: PageRow, _ details: IssueDetails) -> String {
-        if let text = details.text(i, page: r.id) { return text }
-        switch i.group {
-        case .title: return r.title.isEmpty ? "—" : "\(r.title) (\(r.titleLength))"
-        case .description: return r.description.isEmpty ? "—" : "\(r.description) (\(r.descriptionLength))"
-        case .h1, .headings:
-            switch i {
-            case .h1TooLong: return "\(r.h1) (\(r.h1.count))"
-            case .h2TooLong, .h2Duplicate: return "\(r.h2) (\(r.h2.count))"
-            case .h2Missing: return r.h2Count == 0 ? "H2: 0" : "только в исключённых блоках: \(r.h2Count)"
-            default: return r.headingIssues.isEmpty ? r.h1 : "\(r.h1) · \(r.headingIssues)"
-            }
-        case .responses:
-            switch i {
-            case .metaRefresh: return session.page(r.id)?.html?.metaRefreshSummary ?? ""
-            case .nonHTMLContentType: return session.page(r.id)?.headers["content-type"] ?? "заголовка нет"
-            default: return r.redirectTarget.isEmpty ? "\(r.statusText), \(r.responseMs) мс" : "→ \(r.redirectTarget)"
-            }
-        case .markup: return session.page(r.id)?.html?.headMarkupSummary ?? ""
-        case .indexing:
-            switch i {
-            case .inMultipleSitemaps: return (session.data.sitemapFiles[r.id] ?? []).map(URLNormalizer.display).joined(separator: " | ")
-            case .canonicalMultipleSame, .canonicalMultipleDifferent:
-                let targets = session.analysis.metrics[r.id]?.canonicalTargets ?? []
-                return targets.map { session.displayURL($0) }.joined(separator: " | ")
-            case .canonicalRelative: return (session.page(r.id)?.html?.canonicals ?? []).joined(separator: " | ")
-            default: return r.canonical.isEmpty ? r.indexability : "\(r.indexability) → \(r.canonical)"
-            }
-        case .hreflang:
-            return (session.page(r.id)?.html?.hreflang ?? []).map(\.lang).joined(separator: ", ")
-        case .links:
-            let m = session.analysis.metrics[r.id]
-            switch i {
-            case .brokenInternalLinks: return "битых: \(m?.brokenOutlinks ?? 0)"
-            case .linksToRedirects: return "на редирект: \(m?.redirectOutlinks ?? 0)"
-            case .internalNofollow: return "nofollow: \(m?.nofollowOutlinks ?? 0)"
-            // У тупика все внутренние исходящие — ссылки на себя.
-            case .noInternalOutlinks: return "на себя: \(m?.outInternal ?? 0), внешних: \(m?.outExternal ?? 0)"
-            default: return "входящих: \(r.inlinks), уникальных: \(r.uniqueInlinks)"
-            }
-        case .urls: return r.indexability
-        case .content:
-            switch i {
-            case .imagesWithoutAlt: return "без alt: \(r.imagesWithoutAlt)"
-            case .imagesEmptyAlt: return "пустой alt: \(r.imagesEmptyAlt)"
-            case .imagesLongAlt: return "длинный alt: \(r.imagesLongAlt)"
-            case .jsRenderedContent: return session.page(r.id)?.html?.jsRenderingSummary ?? ""
-            default: return r.title
+        .padding(12)
+        .task(id: Reload(query: sort, revision: session.revision)) {
+            guard let reader = session.reader else { return }
+            let (issue, sort) = (issue, sort)
+            await list.show(for: sort, order: { try reader.order(issue: issue, sort: sort) }) { ids in
+                let rows = try reader.rows(ids)
+                return zip(rows, try reader.values(of: issue, rows)).map(IssueRow.init)
             }
         }
+        .onChange(of: app.exportTableRequest) { export() }
     }
 
-    func rows(for issue: IssueID) -> [PageRow] {
-        let ids = Set(session.analysis.issues[issue] ?? [])
-        var rows = session.rows.filter { ids.contains($0.id) }
-        if !sortOrder.isEmpty { rows.sort(using: sortOrder) }
-        return rows
+    private func export() {
+        let (issue, sort) = (issue, sort)
+        Export.save(session, name: "issue-\(issue.rawValue).csv") { try $0.writeIssue(issue, ids: $0.reader.order(issue: issue, sort: sort), to: $1) }
     }
 }
 
@@ -526,7 +345,7 @@ enum IssueHelp {
         case .orphanPages:
             "Адрес есть в sitemap, но ни одна обойдённая страница на него не ссылается. Если в браузере ссылки на страницу есть, а здесь их нет, их вставляет JavaScript: SEOpars читает HTML ответа сервера, как робот без отрисовки. Проверьте страницу на вкладке «JavaScript» инспектора и посмотрите проблему «Похоже, часть содержимого рисует JavaScript»."
         case .jsRenderedContent:
-            "Признаки по HTML ответа сервера: в скриптах страницы не меньше 20 адресов этого сайта, которых нет среди ссылок <a>, и их больше, чем самих ссылок; или в HTML меньше 10 слов при подключённых скриптах. При обходе SEOpars JavaScript не выполняет, поэтому это подсказка, а не замер: точный ответ для одной страницы даёт вкладка «JavaScript» инспектора. Пустую страницу со скриптами отдаёт и защита от роботов. Содержимое, которое скрипт догружает запросом к серверу, по этим признакам не видно. В обходах до 2026-12-02 признаки не записывались – нужен повторный обход."
+            "Признаки по HTML ответа сервера: в скриптах страницы не меньше 20 адресов этого сайта, которых нет среди ссылок <a>, и их больше, чем самих ссылок; или в HTML меньше 10 слов при подключённых скриптах. При обходе SEOpars JavaScript не выполняет, поэтому это подсказка, а не замер: точный ответ для одной страницы даёт вкладка «JavaScript» инспектора. Пустую страницу со скриптами отдаёт и защита от роботов. Содержимое, которое скрипт догружает запросом к серверу, по этим признакам не видно."
         case .deepPages:
             "Глубина — кратчайший путь в кликах от стартовой страницы по ссылкам и редиректам."
         case .nofollowInlinksOnly:
@@ -584,7 +403,7 @@ enum IssueHelp {
         case .canonicalRelative:
             "Google поддерживает относительный адрес в canonical, но советует указывать полный."
         case .hreflangNoReturn, .hreflangTargetNon200, .hreflangNoSelf:
-            "Проверяются цели hreflang, загруженные в этом обходе. Обходы до 2026-11-11 связей hreflang не хранят — нужен повторный обход."
+            "Проверяются цели hreflang, загруженные в этом обходе."
         case .hreflangInvalidCode:
             "Язык — ISO 639-1, регион — ISO 3166-1 alpha-2 через дефис: en-GB, а не en-UK; ru, а не ru-RUS."
         case .metaRefresh:
@@ -594,11 +413,11 @@ enum IssueHelp {
         case .notInSitemap:
             "Индексируемые HTML-страницы с кодом 200, которых нет ни в одном загруженном файле sitemap. Если sitemap не загрузился или выключен в настройках, проверка молчит."
         case .inMultipleSitemaps:
-            "Адрес записан в двух и более файлах sitemap, файлы — в колонке и в инспекторе. Файлы по адресам записываются с 2026-11-12, в более старых обходах проверка молчит."
+            "Адрес записан в двух и более файлах sitemap, файлы – в колонке и в инспекторе."
         case .headInvalidElement:
             "Читается исходный HTML до исправления разметки. Голова страницы — от начала до </head> или <body>. По Google Search Central, на первом недопустимом элементе Google считает <head> законченным и дальше его не читает (проверено 2026-11-12). Содержимое <noscript> не проверяется: при включённом JavaScript браузер читает его как текст."
         case .headBodyMultiple, .headBodyMissing:
-            "Теги считаются в исходном HTML без комментариев и содержимого script, style, template, noscript. Обходы старше 2026-11-12 этих данных не хранят — нужен повторный обход."
+            "Теги считаются в исходном HTML без комментариев и содержимого script, style, template, noscript."
         default:
             ""
         }
@@ -613,18 +432,13 @@ struct OverviewView: View {
 
     var body: some View {
         let s = session.stats
-        let a = session.analysis
-        let indexable = a.metrics.values.filter { $0.indexability.isIndexable }.count
-        let content = session.data.pages.filter(\.isContentPage).count
-        let internalLinks = session.data.links.filter { !$0.external && ($0.kind == .anchor || $0.kind == .image) }.count
-        let avgTime = session.data.pages.isEmpty ? 0 : session.data.pages.map(\.responseTimeMs).reduce(0, +) / session.data.pages.count
-        let t = session.data.config.thresholds
+        let o = session.overview, summary = session.summary
         let grid = [GridItem(.adaptive(minimum: 170), spacing: 12)]
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 // Строки счётчиков на «Обзоре» нет (P-730-9): плитки её повторяют. Пометка о промежуточных данных – здесь.
-                if !session.analysisIsFinal {
-                    Label(StatsBar.provisionalText, systemImage: "hourglass").font(.callout).foregroundStyle(.secondary)
+                if let note = session.provisionalText {
+                    Label(note, systemImage: "hourglass").font(.callout).foregroundStyle(.secondary)
                 }
                 // Два ряда (P-730-9): что сломано – и сколько всего. Клик по плитке открывает список (P-730-1).
                 TileSection(title: "Ошибки") {
@@ -639,13 +453,13 @@ struct OverviewView: View {
                 TileSection(title: "Объём") {
                     LazyVGrid(columns: grid, spacing: 12) {
                         Tile(title: "Обойдено URL", value: s.crawled) { app.showPages(.all) }
-                        Tile(title: "HTML с кодом 200", value: content) { app.showPages(.content) }
-                        Tile(title: "Индексируются", value: indexable) { app.showPages(.indexable) }
+                        Tile(title: "HTML с кодом 200", value: o?.content) { app.showPages(.content) }
+                        Tile(title: "Индексируются", value: summary?.indexable) { app.showPages(.indexable) }
                         Tile(title: "Редиректы 3xx", value: s.status3xx, color: .warning) { app.showPages(.redirects) }
                         // Без перехода: «Ссылки» считают все виды ссылок и показывают до 5000 строк, число не совпадёт.
-                        Tile(title: "Внутренних ссылок", value: internalLinks)
-                        Tile(title: "URL в sitemap", value: session.data.sitemapIds.count) { app.showPages(.inSitemap) }
-                        Tile(title: "Среднее время ответа", text: "\(avgTime) мс")
+                        Tile(title: "Внутренних ссылок", value: summary == nil ? nil : o?.internalLinks)
+                        Tile(title: "URL в sitemap", value: o?.sitemapURLs) { app.showPages(.inSitemap) }
+                        Tile(title: "Среднее время ответа", text: o.map { "\($0.responseMs) мс" } ?? "…")
                     }
                 }
 
@@ -655,22 +469,17 @@ struct OverviewView: View {
                         Spacer()
                         Button("Все проблемы") { app.crawlTab = .issues }
                     }
-                    let top = IssueID.allCases
-                        .compactMap { id -> (IssueID, Int)? in
-                            let n = a.issues[id]?.count ?? 0
-                            return n > 0 ? (id, n) : nil
-                        }
-                        .sorted { ($0.0.severity, -$0.1) < ($1.0.severity, -$1.1) }
-                        .prefix(12)
-                    if top.isEmpty {
-                        Text(session.rows.isEmpty ? "Данных пока нет" : "Проблем не найдено").foregroundStyle(.secondary)
-                    }
+                    let top = summary.map { summary in
+                        IssueID.allCases.map { ($0, summary.count($0)) }.filter { $0.1 > 0 }
+                            .sorted { ($0.0.severity, -$0.1) < ($1.0.severity, -$1.1) }.prefix(12)
+                    } ?? []
+                    if top.isEmpty { Text(session.emptyIssuesText).foregroundStyle(.secondary) }
                     ForEach(Array(top), id: \.0) { id, n in
                         // Строка – кнопка (P-730-1): «Проблемы» с этой проверкой. Число рядом с названием (P-730-9).
                         Button { app.showIssue(id) } label: {
                             HStack(spacing: 8) {
                                 SeverityIcon(severity: id.severity)
-                                Text(id.title(t))
+                                Text(id.title(summary?.thresholds ?? session.config.thresholds))
                                 Spacer(minLength: 12)
                                 Text("\(n)").monospacedDigit().foregroundStyle(.secondary)
                                 Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
@@ -693,7 +502,7 @@ struct OverviewView: View {
                     }
                 }
 
-                if let robots = session.data.robotsText {
+                if let robots = o?.robotsText {
                     DisclosureGroup("robots.txt") {
                         Text(robots.isEmpty ? "(пусто или не найден)" : robots)
                             .font(.system(.callout, design: .monospaced))
@@ -726,9 +535,10 @@ struct Tile: View {
     var color: StatusColor = .plain
     var action: (() -> Void)?
 
-    init(title: String, value: Int, color: StatusColor = .plain, action: (() -> Void)? = nil) {
+    /// `value` nil – ещё считается.
+    init(title: String, value: Int?, color: StatusColor = .plain, action: (() -> Void)? = nil) {
         self.title = title
-        self.text = "\(value)"
+        self.text = value.map { "\($0)" } ?? "…"
         self.isZero = value == 0
         self.color = color
         self.action = action

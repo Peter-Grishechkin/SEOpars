@@ -8,8 +8,10 @@ import SEOparsCore
 
 let usage = """
 seopars-bench parts <файл.seocrawl>     память по частям: адреса, страницы, ссылки
-seopars-bench pipeline <файл.seocrawl>  открытие, анализ, строки таблиц и CSV по шагам, как в приложении
-seopars-bench open <файл.seocrawl>      CrawlSession.open целиком и время до готового анализа
+seopars-bench pipeline <файл.seocrawl>  весь обход в памяти: загрузка, анализ, строки таблиц и CSV по шагам, как в приложении до P-432
+seopars-bench open <файл.seocrawl> [--resume]
+                                        обход открыт, как в окне: время до первых 100 строк, до счётчиков и до готовых проверок; с --resume –
+                                        ещё и восстановление обходчика (обход при этом продолжится, если есть очередь)
 seopars-bench analyze <файл.seocrawl> [--threads N] [--temporary] [--reuse] [--compare]
                                         анализ по файлу обхода (P-430, P-431) по шагам. Результаты пишутся в файл обхода,
                                         с --temporary – во временную базу. --reuse – взять из файла готовые метрики, как после
@@ -20,12 +22,15 @@ seopars-bench read <файл.seocrawl> [--search текст]
 seopars-bench export <файл.seocrawl> [--only имя]
                                         выгрузки CSV по одной: время и прирост памяти. Файлы пишутся во временную папку и удаляются.
                                         Кроме таблиц целиком – показанные (⌘E): shown-pages, shown-links (внутренние), sorted-links (по анкору)
+seopars-bench graph <файл.seocrawl> [--limit N] [--root /раздел/]
+                                        вкладка «Граф» (P-432): страницы и разделы, структура и подсказки, они же после смены порогов, снимок
+                                        графа с раскладкой
 seopars-bench during <адрес> [--analysis-threads N] [--pause N] [--pages N] [--dir папка]
                                         обход без пауз с предварительным анализом по файлу (0 потоков – без анализа):
                                         насколько анализ замедляет обход и растёт ли -wal. Пауза между анализами –
                                         N длительностей прошлого (4), но не меньше 0,5 с
 seopars-bench live <адрес> [--threads N] [--delay MS] [--dir папка]
-                                        обход через CrawlSession, как в приложении (анализ раз в 0,5 с)
+                                        обход через CrawlSession, как в приложении
 """
 
 var args = Array(CommandLine.arguments.dropFirst())
@@ -98,7 +103,7 @@ case "parts":
         + "PageMetrics \(MemoryLayout<PageMetrics>.stride) байт")
     let urls = try stage("адреса (urls)") { try store.urls() }
     let pages = try stage("страницы (PageRecord)") { try store.pages() }
-    let links = try stage("ссылки (LinkRecord)") { try store.links().links }
+    let links = try stage("ссылки (LinkRecord)") { try store.links() }
     let longAnchors = links.reduce(0) { $0 + ($1.anchor.utf8.count > 15 ? 1 : 0) }
     print("адресов \(urls.count), страниц \(pages.count), ссылок \(links.count), анкоров длиннее 15 байт UTF-8 (лежат в куче): \(longAnchors)")
     print("пик: \(mb(footprint().peak)) МБ")
@@ -107,7 +112,6 @@ case "pipeline":
     let url = URL(fileURLWithPath: args[1])
     let stored = try stage("CrawlStore.load (весь файл)") { try CrawlStore.open(at: url, readOnly: true).load() }
     let data = stage("CrawlData(stored:)") { CrawlData(stored: stored) }
-    let crawler = stage("Crawler(restored:) – очередь, множества") { Crawler(config: stored.config, store: nil, restored: stored) }
     let analysis = stage("CrawlAnalyzer.analyze") { CrawlAnalyzer.analyze(data) }
     // P-18: вес отдельно – он уже посчитан внутри analyze, здесь замер его доли.
     let pr = stage("PageRank.run (граф и вес, внутри analyze)") { PageRank.run(data, analysis: analysis) }
@@ -115,7 +119,6 @@ case "pipeline":
     let rows = stage("PageRow.build (таблица страниц)") { PageRow.build(data, analysis) }
     let redirects = stage("RedirectRow.build") { RedirectRow.build(data, analysis) }
     let display = stage("читаемые адреса (displayCache)") { data.urls.map(URLNormalizer.display) }
-    // Так вкладка «Ссылки» строит все строки (CrawlSession.allLinkRows), показывает из них до 5 000.
     let linkRows = stage("LinkRow для всех ссылок") {
         data.links.enumerated().map { LinkRow.make($0.offset, $0.element, data, display: display) }
     }
@@ -133,18 +136,33 @@ case "pipeline":
     print("страниц \(data.pages.count), ссылок \(data.links.count), редиректов \(redirects.count), CSV страниц \(mb(size(pagesFile))) МБ, "
         + "CSV ссылок \(mb(size(linksFile))) МБ")
     print("пик: \(mb(footprint().peak)) МБ")
-    withExtendedLifetime((crawler, analysis, rows, display, linkRows)) {}
+    withExtendedLifetime((analysis, rows, display, linkRows)) {}
 
 case "open":
-    let url = URL(fileURLWithPath: args[1])
+    let resume = args.contains("--resume")
+    args.removeAll { $0 == "--resume" }
     let t0 = clock.now
-    let session = try CrawlSession.open(url)
-    let opened = clock.now - t0
-    print("CrawlSession.open: \(secs(opened)) с, \(mb(footprint().now)) МБ")
-    while session.revision == 0 || session.analysis.pageCount != session.data.pages.count {
-        try await Task.sleep(for: .milliseconds(20))
+    func mark(_ name: String) { print("\(name): \(secs(clock.now - t0)) с от начала, \(mb(footprint().now)) МБ") }
+    let session = try await CrawlSession.open(URL(fileURLWithPath: args[1]))
+    mark("настройки прочитаны")
+    while session.reader == nil { try await Task.sleep(for: .milliseconds(5)) }
+    let first = session.reader!
+    mark(first.results.isDraft ? "черновик" : "готовые результаты")
+    _ = try await Task.detached { try first.rows(first.order().prefix(100)) }.value
+    mark("первые 100 строк из \(first.pageCount)")
+    while session.overview == nil { try await Task.sleep(for: .milliseconds(5)) }
+    mark("счётчики, в очереди \(session.stats.queued)")
+    while !session.analysisIsFinal { try await Task.sleep(for: .milliseconds(5)) }
+    mark("проверки готовы")
+    if resume, session.canResume {
+        session.resume()
+        while session.stats.inFlight == 0, session.state.isActive { try await Task.sleep(for: .milliseconds(5)) }
+        mark("обходчик восстановлен")
+        session.stop()
+        await session.waitUntilIdle()
+        mark("остановлен, страниц \(session.stats.crawled)")
     }
-    print("анализ и строки готовы: \(secs(clock.now - t0)) с от начала, \(mb(footprint().now)) МБ, пик \(mb(footprint().peak)) МБ")
+    print("пик \(mb(footprint().peak)) МБ")
 
 case "analyze":
     func flag(_ name: String) -> Bool {
@@ -231,6 +249,22 @@ case "export":
         print("  файл \(mb((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)) МБ, пик процесса \(mb(footprint().peak)) МБ, прибавка к пику до выгрузок +\(mb(footprint().peak - before)) МБ")
     }
 
+case "graph":
+    let limit = intOption("--limit", min: 1) ?? 500, root = option("--root") ?? "/"
+    let url = URL(fileURLWithPath: args[1])
+    let results = try stage("результаты анализа") { try CrawlResults.saved(in: url) ?? StoreAnalyzer.analyze(url) }
+    let before = footprint().now
+    guard let graph = try stage("страницы и разделы", { try SiteGraph(results) }) else { fail("Графа нет: режим списка URL.") }
+    print("  страниц с весом \(graph.pageCount), пик \(mb(footprint().peak)) МБ")
+    let insight = try stage("структура и подсказки") { try LinkInsight(graph) }
+    print("  \(insight?.structure.title ?? "нет страниц с кодом 200"), подсказок \(insight?.advice.count ?? 0), пик \(mb(footprint().peak)) МБ")
+    _ = try stage("они же после смены порогов") { try graph.updated(for: results).map(LinkInsight.init) }
+    // Раскладка – без шагов силовой части: чтение отдельно, счёт отдельно.
+    let read = try stage("снимок без раскладки") { try GraphLayout.snapshot(graph, limit: limit, root: root, iterations: 0) }
+    print("  узлов \(read.nodes.count) из \(read.available), связей \(read.edges.count), пик \(mb(footprint().peak)) МБ, прибавка к пику +\(mb(footprint().peak - before)) МБ")
+    _ = try stage("снимок с раскладкой") { try GraphLayout.snapshot(graph, limit: limit, root: root) }
+    print("пик: \(mb(footprint().peak)) МБ")
+
 case "during":
     var cfg = CrawlConfig()
     cfg.useSitemap = false
@@ -288,7 +322,7 @@ case "live":
     if let problem = Crawler.startProblem(cfg) { fail(problem) }
     let session = CrawlSession(config: cfg)
     let t0 = clock.now
-    try session.start(in: dir)
+    try await session.start(in: dir)
     print("файл: \(session.fileURL?.path ?? "?"), потоков \(cfg.concurrency), пауза \(cfg.delayMs) мс")
     var lastPrint = clock.now
     var lastRevision = 0
@@ -304,14 +338,14 @@ case "live":
         if clock.now - lastPrint >= .seconds(5) {
             lastPrint = clock.now
             print("\(secs(clock.now - t0)) с: обойдено \(session.stats.crawled), в очереди \(session.stats.queued), "
-                + "\(String(format: "%.0f", session.stats.urlsPerSecond)) URL/с, анализов \(session.revision), страниц в анализе \(session.analysis.pageCount), "
+                + "\(String(format: "%.0f", session.stats.urlsPerSecond)) URL/с, анализов \(session.revision), страниц в анализе \(session.reader?.pageCount ?? 0), "
                 + "память \(mb(footprint().now)) МБ")
         }
         if finishedAt == nil, !session.state.isActive, session.state != .idle {
             finishedAt = clock.now
             crawledAtFinish = session.stats.crawled
         }
-        if finishedAt != nil, session.analysisIsFinal, session.analysis.pageCount == session.data.pages.count { break }
+        if finishedAt != nil, session.analysisIsFinal { break }
     }
     let total = clock.now - t0
     let crawlTime = finishedAt! - t0
@@ -320,7 +354,7 @@ case "live":
     let tail = gaps.suffix(5).map(secs).joined(separator: ", ")
     print("обход: \(crawledAtFinish) страниц за \(secs(crawlTime)) с, анализ после конца обхода: \(secs(total - crawlTime)) с")
     print("обновлений анализа \(session.revision), последние промежутки между ними: \(tail) с")
-    print("ссылок \(session.data.links.count), память в конце \(mb(footprint().now)) МБ, пик \(mb(footprint().peak)) МБ")
+    print("ссылок \(session.reader?.linkCount ?? 0), память в конце \(mb(footprint().now)) МБ, пик \(mb(footprint().peak)) МБ")
 
 default:
     print(usage)

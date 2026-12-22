@@ -74,7 +74,7 @@ import Testing
                     let rows = try p.reader.rows(pages)
                     #expect(try p.reader.values(of: issue, rows) == rows.map { CrawlReaderTests.detailValue(issue, $0, p) }, "\(issue), seed \(seed)")
                 }
-                #expect(try p.reader.overview().countsWholeText == p.data.countsWholeText)
+                #expect(try p.reader.overview().countsWholeText == Self.countsWholeText(p.data))
             }
         }
     }
@@ -172,12 +172,15 @@ import Testing
         }
     }
 
+    /// По первой странице с HTML, как это делало окно.
+    static func countsWholeText(_ d: CrawlData) -> Bool? {
+        d.pages.first { $0.html != nil }?.html.map { $0.totalWords == nil || d.config.contentExclusion.summary.isEmpty }
+    }
+
     /// Обход 0.9.0 и старше: понятное сообщение, ненулевой код, файл как был.
     @Test(arguments: ["report", "resume"]) func cliRefusesOldCrawl(_ command: String) throws {
         try StoreAnalyzerTests.inTemporaryDirectory { dir in
-            let d = CrawlReaderTests.crawl(1)
-            try V1File.write(StoredCrawl(config: d.config, state: .paused, createdAt: Date(), startId: 0, robotsText: nil, urls: d.urls, pages: d.pages, links: d.links,
-                                                   queue: [QueueItem(id: 1, depth: 1, priority: 0, seq: 1)], sitemapIds: []), to: dir.appendingPathComponent("old.seocrawl"))
+            try V1File.write(CrawlConfig(), to: dir.appendingPathComponent("old.seocrawl"))
             let before = try Self.files(dir)
             let r = try CLIArgumentsTests().run([command, dir.appendingPathComponent("old.seocrawl").path])
             #expect(r.code == 1 && r.err.contains("Обход сделан в SEOpars 0.9.0 или старше, эта версия такие файлы не открывает"), "\(r.err)")

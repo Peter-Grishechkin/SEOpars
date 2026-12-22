@@ -21,24 +21,29 @@ enum InspectorTab: String, CaseIterable, Identifiable {
 struct InspectorView: View {
     let session: CrawlSession
     @Binding var pageId: Int32?
-    @SceneStorage("inspectorTab") private var tab: InspectorTab = .summary
+    @AppStorage("inspectorTab") private var tab: InspectorTab = .summary
+    /// Выбранная страница. Пока читается следующая или та же по новым результатам, на экране прежняя.
+    @State private var details: CrawlReader.PageDetails?
+    /// Почему выбранную страницу не показать.
+    @State private var problem: String?
 
     var body: some View {
         VStack(spacing: 0) {
             Divider()
-            if let id = pageId, let page = session.page(id) {
+            if pageId != nil, let details {
+                let page = details.page, shown = URLNormalizer.display(page.url)
                 HStack {
                     // Текстовые кнопки, а не второй ряд сегментов (P-737): главный переключатель – вкладки обхода.
                     HStack(spacing: 8) {
                         ForEach(InspectorTab.allCases) { t in
-                            InspectorTabButton(title: title(t, id), selected: t == tab) { tab = t }
+                            InspectorTabButton(title: title(t, details), selected: t == tab) { tab = t }
                         }
                     }
                     .fixedSize()
                     .accessibilityElement(children: .contain)
                     .accessibilityLabel("Вкладки инспектора")
                     .padding(.trailing, 12)  // иначе адрес читается как ещё одна вкладка
-                    Text(session.displayURL(id))
+                    Text(shown)
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .foregroundStyle(.secondary)
@@ -46,39 +51,52 @@ struct InspectorView: View {
                     Spacer()
                     Button { Export.openInBrowser(page.url) } label: { Image(systemName: "safari") }
                         .help("Открыть в браузере")
-                    Button { Export.copy(session.displayURL(id)) } label: { Image(systemName: "doc.on.doc") }
+                    Button { Export.copy(shown) } label: { Image(systemName: "doc.on.doc") }
                         .help("Скопировать URL")
                 }
                 .padding(8)
                 Group {
                     switch tab {
-                    case .summary: SummaryPane(session: session, page: page)
+                    case .summary: SummaryPane(session: session, details: details)
                     case .headings: HeadingsPane(page: page)
-                    case .inlinks: LinksPane(session: session, indices: session.analysis.inlinks[id] ?? [], incoming: true, pageId: $pageId)
-                    case .outlinks: LinksPane(session: session, indices: session.analysis.outlinks[id] ?? [], incoming: false, pageId: $pageId)
+                    case .inlinks: LinksPane(session: session, page: page.id, incoming: true, pageId: $pageId)
+                    case .outlinks: LinksPane(session: session, page: page.id, incoming: false, pageId: $pageId)
                     case .http: HTTPPane(page: page)
                     case .source:
                         // Своё состояние на каждую страницу: загрузка прежней отменяется, а её поздний ответ не покажется.
-                        SourcePane(session: session, page: page).id(id)
+                        SourcePane(session: session, page: page).id(page.id)
                     case .javascript:
                         // То же: выбрана другая страница – отрисовка прежней прерывается.
-                        RenderPane(session: session, page: page).id(id)
+                        RenderPane(session: session, page: page).id(page.id)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                Text("Выберите страницу в таблице")
+                Text(pageId == nil ? "Выберите страницу в таблице" : problem ?? "")
                     .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .task(id: Reload(query: pageId, revision: session.revision)) { await load() }
     }
 
-    func title(_ t: InspectorTab, _ id: Int32) -> String {
+    private func load() async {
+        guard let id = pageId, let reader = session.reader else { return }
+        do {
+            let found = try await reader.background { try $0.page(id) }
+            guard !Task.isCancelled else { return }
+            (details, problem) = (found, found == nil ? "Этот адрес не обойдён" : nil)
+        } catch {
+            if !Task.isCancelled { (details, problem) = (nil, "Не удалось прочитать страницу: \(error)") }
+        }
+    }
+
+    func title(_ t: InspectorTab, _ d: CrawlReader.PageDetails) -> String {
         switch t {
-        case .inlinks: "\(t.title) · \(session.analysis.inlinks[id]?.count ?? 0)"
-        case .outlinks: "\(t.title) · \(session.analysis.outlinks[id]?.count ?? 0)"
-        case .headings: "\(t.title) · \(session.page(id)?.html?.headings.count ?? 0)"
+        case .inlinks: "\(t.title) · \(d.incoming)"
+        case .outlinks: "\(t.title) · \(d.outgoing)"
+        case .headings: "\(t.title) · \(d.page.html?.headings.count ?? 0)"
         default: t.title
         }
     }
@@ -109,14 +127,14 @@ struct InspectorTabButton: View {
 struct SummaryPane: View {
     @AppStorage("weightScale") private var weightScale = WeightScale.average
     let session: CrawlSession
-    let page: PageRecord
+    let details: CrawlReader.PageDetails
 
     var body: some View {
-        let m = session.analysis.metrics[page.id]
-        let t = session.data.config.thresholds
+        let m = details.metrics
+        let t = session.summary?.thresholds ?? session.config.thresholds
         ScrollView {
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
-                ForEach(Array(lines(m, t).enumerated()), id: \.offset) { _, line in
+                ForEach(Array(lines(t).enumerated()), id: \.offset) { _, line in
                     if line.0.isEmpty {
                         Divider().gridCellColumns(2)
                     } else {
@@ -127,12 +145,12 @@ struct SummaryPane: View {
                         }
                     }
                 }
-                if let issues = m?.issues, !issues.isEmpty {
+                if !m.issues.isEmpty {
                     Divider().gridCellColumns(2)
                     GridRow(alignment: .top) {
                         Text("Проблемы").foregroundStyle(.secondary)
                         VStack(alignment: .leading, spacing: 3) {
-                            ForEach(issues, id: \.self) { i in
+                            ForEach(m.issues, id: \.self) { i in
                                 HStack(spacing: 6) {
                                     SeverityIcon(severity: i.severity)
                                     Text(i.title(t))
@@ -149,20 +167,21 @@ struct SummaryPane: View {
 
     /// Строки «название – значение – приглушённое примечание»; пустое название – разделитель.
     /// Порядок (P-730-10): адрес, код, индексируемость, затем Title, Description, H1, canonical, технические поля ниже.
-    func lines(_ m: PageMetrics?, _ t: Thresholds) -> [(String, String, String)] {
+    func lines(_ t: Thresholds) -> [(String, String, String)] {
+        let page = details.page, m = details.metrics
+        /// Входящие, глубину и вес даёт анализ, а он ещё идёт.
+        let waiting = session.summary == nil ? "считается…" : nil
         var r: [(String, String, String)] = []
         func add(_ name: String, _ value: String, _ note: String = "") { r.append((name, value, note)) }
-        add("URL", session.displayURL(page.id))
+        add("URL", URLNormalizer.display(page.url))
         add("Код ответа", page.state == .blockedByRobots ? "не загружалась: закрыто в robots.txt" : (page.error ?? "\(page.statusCode)"))
-        let robotsRule = session.data.robotsRule(for: page)
-        if !robotsRule.isEmpty { add("Правило robots.txt", robotsRule) }
-        let chain = CrawlAnalyzer.redirectChain(from: page.id, in: session.data)
-        if !chain.isEmpty {
-            add("Цепочка редиректов", chain.map { "\($0.status.map(String.init) ?? "не загружался")  \(URLNormalizer.display($0.url))" }.joined(separator: "\n"))
+        if !details.robotsRule.isEmpty { add("Правило robots.txt", details.robotsRule) }
+        if !details.redirects.isEmpty {
+            add("Цепочка редиректов", details.redirects.map { "\($0.status.map(String.init) ?? "не загружался")  \(URLNormalizer.display($0.url))" }.joined(separator: "\n"))
         } else if let red = page.redirectURL {
             add("Редирект на", URLNormalizer.display(red))
         }
-        add("Индексируемость", m?.indexability.title ?? "–")
+        add("Индексируемость", m.indexability.title)
 
         let h = page.html
         if let h {
@@ -171,8 +190,8 @@ struct SummaryPane: View {
             let (desc, descNote) = lengthLabel(h.description, min: t.descriptionMin, max: t.descriptionMax)
             add("Description", desc, descNote)
             add("H1", h.h1s.isEmpty ? "нет" : h.h1s.map { $0.isEmpty ? "(пусто)" : $0 }.joined(separator: " | "))
-            add("Canonical", m?.canonicalTarget.map { ct in
-                session.displayURL(ct) + (ct == page.id ? " (на себя" : " (на другой URL") + ", код цели: \(statusText(session.page(ct))))"
+            add("Canonical", details.canonicalURL.map { url in
+                URLNormalizer.display(url) + (m.canonicalTarget == page.id ? " (на себя" : " (на другой URL") + ", код цели: \(canonicalStatus))"
             } ?? "нет")
             if h.canonicals.count > 1 || h.canonicals.contains(where: { CrawlAnalyzer.isRelativeURL($0) }) {
                 add("Canonical в коде", h.canonicals.joined(separator: "\n"))
@@ -187,15 +206,15 @@ struct SummaryPane: View {
         add("Тип / кодировка", type)
         add("Время ответа", "\(page.responseTimeMs) мс")
         add("Размер", String(format: "%.1f КБ", Double(page.sizeBytes) / 1024).decimalComma + (page.truncated ? " (обрезано)" : ""))
-        add("Глубина", m?.depth.map(String.init) ?? "– (не найдена по ссылкам от стартовой)")
-        add("Входящие ссылки", "\(m?.inlinks ?? 0), с уникальных страниц: \(m?.uniqueInlinks ?? 0)")
-        if let w = m?.weight, let rank = m?.weightRank, let total = session.analysis.pageRank?.graph.nodeCount {
+        add("Глубина", waiting ?? m.depth.map(String.init) ?? "– (не найдена по ссылкам от стартовой)")
+        add("Входящие ссылки", waiting ?? "\(m.inlinks), с уникальных страниц: \(m.uniqueInlinks)")
+        if let w = m.weight, let rank = m.weightRank, let total = session.summary?.graph?.pages {
             add("Вес по ссылкам", "\(weightScale.text(w, pages: total)) (\(weightScale.title)), место \(rank) из \(total)")
         }
-        add("Исходящие", "внутренних \(m?.outInternal ?? 0), внешних \(m?.outExternal ?? 0)")
-        let sitemapFiles = (session.data.sitemapFiles[page.id] ?? []).map(URLNormalizer.display)
+        add("Исходящие", waiting ?? "внутренних \(m.outInternal), внешних \(m.outExternal)")
+        let sitemapFiles = details.sitemapFiles.map(URLNormalizer.display)
         switch sitemapFiles.count {
-        case 0: add("В sitemap", session.data.sitemapIds.contains(page.id) ? "да" : "нет")
+        case 0: add("В sitemap", details.inSitemap ? "да" : "нет")
         case 1: add("В sitemap", "да: \(sitemapFiles[0])")
         default: add("В sitemap", "да, в \(sitemapFiles.count) файлах:\n" + sitemapFiles.joined(separator: "\n"))
         }
@@ -217,7 +236,7 @@ struct SummaryPane: View {
         if let refresh = h.metaRefresh, let summary = h.metaRefreshSummary { add("Meta refresh", "\(summary)\nв коде: \(refresh)") }
         if let markup = h.headMarkupSummary { add("Разметка head", markup) }
         add("Слов", h.wordsSummary)
-        if let near = m?.nearDuplicate { add("Почти дубль", "\(near.percent) % текста – \(session.displayURL(near.page))") }
+        if let near = m.nearDuplicate { add("Почти дубль", "\(near.percent) % текста – \(URLNormalizer.display(details.nearDuplicateURL ?? ""))") }
         add("Хеш текста", h.contentHash)
         add("Картинки", "\(h.imagesCount), без alt: \(h.imagesWithoutAlt), пустой alt: \(h.imagesEmptyAlt), alt длиннее \(t.altMax): \(h.longAltCount(max: t.altMax))")
         if !h.imagesWithoutAltSamples.isEmpty { add("Без alt", h.imagesWithoutAltSamples.prefix(5).joined(separator: "\n")) }
@@ -227,13 +246,13 @@ struct SummaryPane: View {
         return r
     }
 
-    /// Код ответа страницы для подписи: «200», «robots.txt», «ошибка» или «не загружалась».
-    func statusText(_ p: PageRecord?) -> String {
-        guard let p else { return "не загружалась" }
-        switch p.state {
-        case .fetched: return "\(p.statusCode)"
-        case .blockedByRobots: return "закрыто в robots.txt"
-        case .failed: return "нет ответа"
+    /// Код ответа canonical: «200», «закрыто в robots.txt», «нет ответа» или «не загружалась».
+    var canonicalStatus: String {
+        switch details.canonicalState {
+        case nil: "не загружалась"
+        case .fetched: "\(details.canonicalStatus)"
+        case .blockedByRobots: "закрыто в robots.txt"
+        case .failed: "нет ответа"
         }
     }
 
@@ -294,79 +313,82 @@ struct HeadingsPane: View {
     }
 }
 
+/// Входящие или исходящие ссылки страницы. У страницы из меню большого сайта входящих сотни тысяч, поэтому в таблице – первые
+/// `LinksView.displayLimit` по сортировке, а сколько их всего – на вкладке.
 struct LinksPane: View {
     let session: CrawlSession
-    let indices: [Int]
+    let page: Int32
     let incoming: Bool
     @Binding var pageId: Int32?
-    @State private var sortOrder: [KeyPathComparator<LinkRow>] = []
+    @State private var list = RowList<LinkRow>()
+    @State private var matched = 0
+    @State private var error: (any Error)?
+    @State private var anchors: (distinct: Int, top: [(anchor: String, count: Int)])?
+    @State private var sort: [ColumnSort<LinkColumn>] = []
     @State private var selected: LinkRow.ID?
 
-    var sortedRows: [LinkRow] {
-        var rows = session.linkRows(indices)
-        if !sortOrder.isEmpty { rows.sort(using: sortOrder) }
-        return rows
-    }
+    private var query: LinkQuery { LinkQuery(incoming ? .incoming(page) : .outgoing(page), sort: sort) }
 
     var body: some View {
-        let rows = sortedRows
         VStack(spacing: 0) {
-            if incoming, !rows.isEmpty { anchorSummary(rows) }
-            table(rows)
+            if incoming, matched > 0, let anchors { anchorSummary(anchors) }
+            if matched > list.ids.count {
+                Text("В таблице первые \(list.ids.count) из \(matched). Все – в выгрузке «Ссылки».")
+                    .font(.caption)
+                    .foregroundStyle(StatusColor.warning)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 6)
+            }
+            ReadError(error)
+            LazyTable(list: list, columns: LinkRow.inspectorColumns(incoming: incoming, origin: session.displayOrigin), selection: $selected, sort: $sort,
+                      open: go) { l in
+                Button(incoming ? "Перейти к источнику" : "Перейти к цели") { go(l) }
+                    .disabled(!incoming && !l.targetIsCrawled)
+                Button("Открыть в браузере") { Export.openInBrowser(incoming ? l.sourceId : l.targetId, session) }
+                Button("Скопировать URL") { Export.copy(incoming ? l.source : l.target) }
+            }
+        }
+        .task(id: Reload(query: query, revision: session.revision)) { await load() }
+        .task(id: Reload(query: page, revision: session.revision)) {
+            guard incoming, let reader = session.reader else { return }
+            let page = page
+            if let found = try? await reader.background({ try $0.anchors(to: page, top: 30) }), !Task.isCancelled { anchors = found }
         }
     }
 
-    /// Распределение анкоров: какими словами ссылаются на страницу.
-    func anchorSummary(_ rows: [LinkRow]) -> some View {
-        var counts: [String: Int] = [:]
-        // Только настоящие ссылки: у canonical и редиректа анкора нет, у hreflang в анкоре код языка.
-        for l in rows where l.kind == LinkKind.anchor.title || l.kind == LinkKind.image.title {
-            counts[l.anchor.isEmpty ? "(пустой анкор)" : l.anchor, default: 0] += 1
+    private func load() async {
+        guard let reader = session.reader else { return }
+        let q = query
+        do {
+            let links = try await reader.background { try $0.links(q, limit: LinksView.displayLimit) }
+            await list.show(links.rows, for: q)
+            if !Task.isCancelled { (matched, error) = (links.matched, nil) }
+        } catch {
+            if !Task.isCancelled { self.error = error }
         }
-        let top = counts.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
-        return ScrollView(.horizontal, showsIndicators: false) {
+    }
+
+    private func go(_ l: LinkRow) {
+        if incoming || l.targetIsCrawled { pageId = incoming ? l.sourceId : l.targetId }
+    }
+
+    /// Распределение анкоров: какими словами ссылаются на страницу. Только настоящие ссылки: у canonical и редиректа анкора нет, у hreflang
+    /// в анкоре код языка.
+    func anchorSummary(_ anchors: (distinct: Int, top: [(anchor: String, count: Int)])) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
-                Text("Анкоры (\(counts.count)):").foregroundStyle(.secondary)
-                ForEach(top.prefix(30), id: \.key) { item in
-                    Text("\(item.key) × \(item.value)")
+                Text("Анкоры (\(anchors.distinct)):").foregroundStyle(.secondary)
+                ForEach(anchors.top, id: \.anchor) { item in
+                    Text("\(item.anchor) × \(item.count)")
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
-                        .help("\(item.key): \(item.value)")
+                        .help("\(item.anchor): \(item.count)")
                 }
             }
             .font(.callout)
             .padding(.horizontal, 8)
             .padding(.bottom, 6)
-        }
-    }
-
-    func table(_ rows: [LinkRow]) -> some View {
-        Table(rows, selection: $selected, sortOrder: $sortOrder) {
-            TableColumn(incoming ? "Откуда" : "Куда", value: incoming ? \LinkRow.source : \LinkRow.target) { l in
-                URLCell(url: incoming ? l.source : l.target, origin: session.displayOrigin)
-            }.width(min: 200, ideal: 360)
-            TableColumn("Анкор", value: \LinkRow.anchor) { Text($0.anchor).help($0.anchor) }.width(min: 100, ideal: 200)
-            TableColumn("Тип", value: \LinkRow.kind) { Text($0.kind) }.width(min: 60, ideal: 90)
-            TableColumn("rel", value: \LinkRow.rel) { Text($0.rel) }.width(min: 40, ideal: 70)
-            TableColumn("Зона", value: \LinkRow.zone) { Text($0.zone) }.width(min: 60, ideal: 90)
-            TableColumn("Код цели", value: \LinkRow.targetStatus) { l in
-                Text(l.targetStatusText).monospacedDigit()
-                    .foregroundStyle(StatusColor.of(l.targetStatus, failed: l.isBroken))
-            }.width(min: 50, ideal: 64)
-            TableColumn("Где", value: \LinkRow.place) { Text($0.place) }.width(min: 60, ideal: 80)
-        }
-        .contextMenu(forSelectionType: LinkRow.ID.self) { ids in
-            if let l = rows.first(where: { ids.contains($0.id) }) {
-                let other = incoming ? l.sourceId : l.targetId
-                Button(incoming ? "Перейти к источнику" : "Перейти к цели") { if session.page(other) != nil { pageId = other } }
-                Button("Открыть в браузере") { Export.openInBrowser(session.url(other)) }
-                Button("Скопировать URL") { Export.copy(incoming ? l.source : l.target) }
-            }
-        } primaryAction: { ids in
-            if let l = rows.first(where: { ids.contains($0.id) }) {
-                let other = incoming ? l.sourceId : l.targetId
-                if session.page(other) != nil { pageId = other }
-            }
         }
     }
 }
@@ -399,21 +421,16 @@ struct SourcePane: View {
     let page: PageRecord
 
     private enum Content {
-        case checking, missing, loading
-        case saved(String)
+        case missing, loading
         case result(SourceLoad)
     }
 
-    @State private var content = Content.checking
+    @State private var content = Content.missing
     @State private var attempt = 0
 
     var body: some View {
         Group {
             switch content {
-            case .checking:
-                ProgressView()
-            case .saved(let text):
-                SourceTextView(text: text)
             case .missing where page.state == .blockedByRobots:
                 Text("Страница закрыта в robots.txt, обходчик её не загружал").foregroundStyle(.secondary)
             case .missing:
@@ -439,15 +456,9 @@ struct SourcePane: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: attempt) {
-            switch content {
-            case .checking:
-                content = session.html(for: page.id).map(Content.saved) ?? .missing
-            case .loading:
-                let result = await session.loadSource(for: page.id)
-                if !Task.isCancelled { content = .result(result) }
-            default:
-                break
-            }
+            guard case .loading = content else { return }
+            let result = await session.loadSource(page.url)
+            if !Task.isCancelled { content = .result(result) }
         }
     }
 

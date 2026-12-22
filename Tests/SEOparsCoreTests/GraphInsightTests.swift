@@ -28,7 +28,7 @@ import Testing
         heads.flatMap { h in (0..<15).flatMap { i in (1...5).map { (h + i, h + (i + $0) % 15) } } + (1..<15).map { (h, h + $0) } }
     }
 
-    static func detect(_ s: (CrawlData, CrawlAnalysis)) throws -> SiteStructure { try #require(SiteStructure.detect(s.0, s.1)) }
+    static func detect(_ s: (CrawlData, CrawlAnalysis)) throws -> SiteStructure { try #require(LinkInsight(s.0, s.1)).structure }
 
     // MARK: Тип структуры
 
@@ -99,7 +99,7 @@ import Testing
         let small = try Self.detect(Self.site(["/", "/a", "/b"], links: [(0, 1), (0, 2)]))
         #expect(small.kind == nil && !small.reason.isEmpty)
         let list = PageRankTests.graphCrawl(mode: .list)
-        #expect(SiteStructure.detect(list, CrawlAnalyzer.analyze(list)) == nil)
+        #expect(LinkInsight(list, CrawlAnalyzer.analyze(list)) == nil)
     }
 
     // MARK: Подсказки
@@ -108,7 +108,7 @@ import Testing
         // Страница 60 раздела d: одна входящая с p13; сирота – в sitemap без ссылок.
         let links = Self.silo.filter { $0.1 != 60 } + [(59, 60)]
         let (d, a) = Self.site(Self.sectionPaths + ["/d/orphan"], links: links, menu: Self.heads) { $0.sitemapIds = [1, 61] }
-        let advice = LinkAdvice.build(d, a)
+        let advice = try #require(LinkInsight(d, a)).advice
         let weak = try #require(advice.first { $0.id == "weak" })
         #expect(weak.group == .starved && weak.total == 1)
         #expect(weak.pages.map(\.pageId) == [60])
@@ -120,7 +120,7 @@ import Testing
 
     @Test func adviceFindsWastedWeight() throws {
         let d = PageRankTests.graphCrawl(), a = CrawlAnalyzer.analyze(d)
-        let advice = LinkAdvice.build(d, a)
+        let advice = try #require(LinkInsight(d, a)).advice
         let leaks = try #require(a.pageRank).leaks
         let nofollow = try #require(advice.first { $0.id == "nofollow" })
         #expect(nofollow.value == String(format: "%.1f\u{00A0}%% веса", leaks.nofollow * 100).replacingOccurrences(of: ".", with: ","))
@@ -142,7 +142,7 @@ import Testing
         // Сортировка раздела /a/ – не его главная: на неё почти никто не ссылается, и это не проблема.
         let paths = Self.sectionPaths + ["/cart/", "/a/?sort=price"]
         links.append((1, 62))
-        let advice = { (s: (CrawlData, CrawlAnalysis)) in LinkAdvice.build(s.0, s.1) }(Self.site(paths, links: links, menu: [1, 31, 46, 61]))
+        let site = Self.site(paths, links: links, menu: [1, 31, 46, 61]), advice = try #require(LinkInsight(site.0, site.1)).advice
         let excess = try #require(advice.first { $0.group == .excess })
         #expect(excess.pages.map(\.pageId) == [61] && excess.pages[0].note.contains("служебная"))
         // Корзина без исходящих ссылок: в «Страницы без ссылок» второй раз не попадает.
@@ -152,7 +152,10 @@ import Testing
         #expect(advice.filter { $0.id.hasPrefix("isolated") }.count == 4)
         // Связать разделы – подсказка уходит.
         let linked = Self.site(paths, links: links + (2..<15).map { ($0, $0 + 30) }, menu: [1, 31, 46, 61])
-        #expect(!LinkAdvice.build(linked.0, linked.1).contains { $0.id == "isolated /a/" || $0.id == "isolated /c/" })
+        #expect(try !#require(LinkInsight(linked.0, linked.1)).advice.contains { $0.id == "isolated /a/" || $0.id == "isolated /c/" })
+        // Ссылки на главную сайта и с неё разделы не связывают.
+        let home = Self.site(paths, links: links + (1..<61).flatMap { [($0, 0), (0, $0)] }, menu: [1, 31, 46, 61])
+        #expect(try #require(LinkInsight(home.0, home.1)).advice.count { $0.id.hasPrefix("isolated") } == 4)
         #expect(LinkAdvice.isService("https://site.test/personal/cart/") && LinkAdvice.isService("https://site.test/politika-konfidentsialnosti"))
         #expect(!LinkAdvice.isService("https://site.test/catalog/cartridges/"))
     }

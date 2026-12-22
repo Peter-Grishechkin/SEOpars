@@ -3,8 +3,8 @@ import Foundation
 // MARK: - Граф перелинковки (P-18)
 
 /// Что рисует вкладка «Граф»: самые весомые страницы, ссылки между ними, разделы и сироты.
-/// Всё берётся из анализа: вес и рёбра – из `CrawlAnalysis.pageRank`, глубина – из метрик,
-/// свой обход графа здесь не считается. Сирот на графе нет – они в подсказках (`LinkAdvice`).
+/// Вес, место и глубина – из результатов анализа, связи – из ссылок показанных страниц (`SiteGraph`), свой обход графа здесь не считается.
+/// Сирот на графе нет – они в подсказках (`LinkAdvice`).
 public struct GraphSnapshot: Sendable {
     public struct Node: Sendable, Identifiable {
         public var id: Int32 { pageId }
@@ -253,8 +253,8 @@ public enum GraphLayout {
     /// Цветов в легенде: больше на графе не различить.
     public static let maxSections = 7
 
-    private static func segments(of url: String) -> (parts: [String], slash: Bool) {
-        guard let path = URLComponents(string: url)?.percentEncodedPath else { return ([], true) }
+    private static func segments(of url: URLComponents?) -> (parts: [String], slash: Bool) {
+        guard let path = url?.percentEncodedPath else { return ([], true) }
         return (path.split(separator: "/", omittingEmptySubsequences: true).map { $0.removingPercentEncoding ?? String($0) }, path.hasSuffix("/"))
     }
 
@@ -265,7 +265,8 @@ public enum GraphLayout {
 
     /// Раздел адреса – сегмент пути после `root`: `/catalog/phones` → `/catalog/`, главная и файлы в корне – `/`.
     /// Внутри `/catalog/`: `/catalog/phones/x1` → `/catalog/phones/`, а `/catalog/` и `/catalog/x1` – сам `/catalog/`.
-    public static func section(of url: String, in root: String = "/") -> String {
+    public static func section(of url: String, in root: String = "/") -> String { section(of: URLComponents(string: url), in: root) }
+    static func section(of url: URLComponents?, in root: String) -> String {
         let (parts, slash) = segments(of: url), next = level(root) + 1
         return parts.count > next || (parts.count == next && slash) ? folder(parts[..<next]) : folder(parts[..<min(next - 1, parts.count)])
     }
@@ -280,69 +281,82 @@ public enum GraphLayout {
     public static let maxNodes = 20_000
 
     /// Самые весомые `limit` страниц и рёбра между ними, с раскладкой. `root` – раздел, который показать вместо всего сайта:
-    /// его подразделы тогда – острова со своими цветами. nil – веса нет (режим списка URL).
-    public static func snapshot(_ data: CrawlData, _ a: CrawlAnalysis, limit: Int, root: String = "/", iterations: Int = 300) -> GraphSnapshot? {
-        guard let pr = a.pageRank else { return nil }
-        let g = pr.graph
+    /// его подразделы тогда – острова со своими цветами.
+    public static func snapshot(_ g: SiteGraph, limit: Int, root: String = "/", iterations: Int = 300) throws -> GraphSnapshot {
         var s = GraphSnapshot()
-        s.total = g.nodeCount
+        s.total = g.nodes.count
         // Сироты на холст не идут: связей у них нет, раскладка унесла бы их к краю.
-        let orphanIds = Set(a.issues[.orphanPages] ?? [])
-        let above = parent(of: root)
-        let candidates = (0..<g.nodeCount).filter { !orphanIds.contains(g.pages[$0]) && (root == "/" || section(of: data.url(g.pages[$0]), in: above) == root) }
+        let above = root == "/" ? nil : try g.sections(in: parent(of: root)), home = above?.names.firstIndex(of: root)
+        func isCandidate(_ n: Int) -> Bool { !g.nodes[n].isOrphan && (above == nil || above.map { Int($0.of[n]) } == home) }
+        var top: [Int] = []
+        for n in g.byWeight where isCandidate(n) {
+            s.available += 1
+            if top.count < min(limit, maxNodes) { top.append(n) }
+        }
         s.root = root
         s.limit = limit
-        s.available = candidates.count
-        let top = Array(candidates.sorted { pr.weight[$0] != pr.weight[$1] ? pr.weight[$0] > pr.weight[$1] : g.pages[$0] < g.pages[$1] }.prefix(min(limit, maxNodes)))
-        var slot = [Int32](repeating: -1, count: g.nodeCount)
+        var slot = [Int32](repeating: -1, count: g.nodes.count)
         for (i, n) in top.enumerated() { slot[n] = Int32(i) }
+        let c = try g.source.open(), urls = try top.map { try c.url(g.nodes[$0].id) }
 
         // Разделы: по сумме веса показанных страниц, в легенду – первые maxSections. Раздел из одной страницы – не раздел:
         // такие страницы (главная, контакты, корзина) стоят вместе, в «прочих».
         // Внутри раздела одиночные – это его собственные страницы, они под его именем.
-        var names = top.map { section(of: data.url(g.pages[$0]), in: root) }
+        var names = urls.map { section(of: $0, in: root) }
         var sum: [String: Double] = [:], pagesIn = Dictionary(grouping: names, by: { $0 }).mapValues(\.count)
         if root != "/" {
             for i in names.indices where pagesIn[names[i]] == 1 { names[i] = root }
             pagesIn = Dictionary(grouping: names, by: { $0 }).mapValues(\.count)
         }
-        for (i, n) in top.enumerated() where pagesIn[names[i], default: 0] > 1 || names[i] == root && root != "/" { sum[names[i], default: 0] += pr.weight[n] }
+        for (i, n) in top.enumerated() where pagesIn[names[i], default: 0] > 1 || names[i] == root && root != "/" { sum[names[i], default: 0] += g.nodes[n].weight }
         s.sections = sum.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }.prefix(maxSections).map(\.key)
         let sectionIndex = Dictionary(uniqueKeysWithValues: s.sections.enumerated().map { ($1, $0) })
 
-        func node(_ n: Int, section: String) -> GraphSnapshot.Node {
-            let id = g.pages[n]
-            return GraphSnapshot.Node(pageId: id, url: URLNormalizer.display(data.url(id)), section: sectionIndex[section] ?? -1,
-                                      weight: pr.weight[n], rank: Int(pr.rank[n]), depth: a.metrics[id]?.depth)
+        s.nodes = top.enumerated().map { i, n in
+            let p = g.nodes[n]
+            return GraphSnapshot.Node(pageId: p.id, url: URLNormalizer.display(urls[i]), section: sectionIndex[names[i]] ?? -1,
+                                      weight: p.weight, rank: Int(p.rank), depth: p.depth < 0 ? nil : Int(p.depth))
         }
-        s.nodes = top.enumerated().map { node($1, section: names[$0]) }
         s.sectionPages = s.nodes.reduce(into: [:]) { $0[$1.section, default: 0] += 1 }
         if s.sectionPages[-1] != nil {
-            let whole = Dictionary(grouping: candidates.map { section(of: data.url(g.pages[$0]), in: root) }, by: { $0 }).mapValues(\.count)
-            for (i, n) in s.nodes.enumerated() where n.section < 0 && names[i] != root && whole[names[i], default: 0] > 1 { s.hiddenSections[n.pageId] = names[i] }
+            let all = try g.sections(in: root), hidden = s.nodes.indices.filter { s.nodes[$0].section < 0 && names[$0] != root }
+            var pages = [Int](repeating: 0, count: all.names.count)
+            for n in g.nodes.indices where isCandidate(n) { pages[Int(all.of[n])] += 1 }
+            let own = Set(hidden.map { names[$0] }), whole = Set(all.names.indices.lazy.filter { pages[$0] > 1 && own.contains(all.names[$0]) }.map { all.names[$0] })
+            for i in hidden where whole.contains(names[i]) { s.hiddenSections[s.nodes[i].pageId] = names[i] }
         }
         s.sizes = NodeSizes(s.nodes.map(\.weight))
 
-        s.edges = pairs(top.map { g.incoming($0).lazy.map { slot[Int($0)] }.filter { $0 >= 0 } })
+        let slots = slot, shown = top, portion = 100
+        s.edges = pairs(try Parallel.collect((top.count + portion - 1) / portion, g.source) { c, k, out in
+            for n in shown[(k * portion)..<min(shown.count, (k + 1) * portion)] {
+                var to: Set<Int32> = []
+                try c.links(g.nodes[n].id..<g.nodes[n].id + 1) { l in if let t = g.followed(l, from: n), slots[t] >= 0 { to.insert(slots[t]) } }
+                out.append(Array(to))
+            }
+        })
         s.incidence = GraphSnapshot.Incidence(nodes: s.nodes.count, edges: s.edges)
         s.isDense = s.edges.count > maxLines
         s.bundles = bundles(s)
 
+        try Task.checkCancellation()
         arrange(&s, iterations: iterations)
+        // Отменённая раскладка брошена на середине.
+        try Task.checkCancellation()
         return s
     }
 
-    /// Связи пар узлов по входящим каждого: по возрастанию (a, b), a < b. «Вперёд» – ссылка a → b.
-    static func pairs(_ incoming: [[Int32]]) -> [GraphSnapshot.Edge] {
-        let n = incoming.count
+    /// Связи пар узлов по исходящим каждого: по возрастанию (a, b), a < b. «Вперёд» – ссылка a → b.
+    static func pairs(_ outgoing: [[Int32]]) -> [GraphSnapshot.Edge] {
+        let n = outgoing.count
         var start = [Int32](repeating: 0, count: n + 1)
-        for list in incoming { for j in list { start[Int(j) + 1] += 1 } }
+        for list in outgoing { for j in list { start[Int(j) + 1] += 1 } }
         for i in 0..<n { start[i + 1] += start[i] }
-        var fill = start, out = [Int32](repeating: 0, count: Int(start[n]))
-        for (i, list) in incoming.enumerated() { for j in list { out[Int(fill[Int(j)])] = Int32(i); fill[Int(j)] += 1 } }
+        var fill = start, incoming = [Int32](repeating: 0, count: Int(start[n]))
+        for (i, list) in outgoing.enumerated() { for j in list { incoming[Int(fill[Int(j)])] = Int32(i); fill[Int(j)] += 1 } }
         // Для каждого a – вторые концы b > a: 1 – есть ссылка a → b, 2 – b → a.
         var seen = [UInt8](repeating: 0, count: n), ends: [Int32] = [], edges: [GraphSnapshot.Edge] = []
-        edges.reserveCapacity(out.count)
+        edges.reserveCapacity(incoming.count)
         for a in 0..<n {
             ends.removeAll(keepingCapacity: true)
             func mark(_ b: Int32, _ bit: UInt8) {
@@ -350,8 +364,8 @@ public enum GraphLayout {
                 if seen[Int(b)] == 0 { ends.append(b) }
                 seen[Int(b)] |= bit
             }
-            for b in out[Int(start[a])..<Int(start[a + 1])] { mark(b, 1) }
-            for b in incoming[a] { mark(b, 2) }
+            for b in outgoing[a] { mark(b, 1) }
+            for b in incoming[Int(start[a])..<Int(start[a + 1])] { mark(b, 2) }
             ends.sort()
             for b in ends {
                 edges.append(GraphSnapshot.Edge(a: Int32(a), b: b, forward: seen[Int(b)] & 1 != 0, backward: seen[Int(b)] & 2 != 0))
@@ -428,7 +442,7 @@ public enum GraphLayout {
     static func arrange(_ s: inout GraphSnapshot, iterations: Int) {
         let n = s.nodes.count
         guard n > 0 else { return }
-        let radii = s.nodes.map { s.sizes.radius($0.weight) }, paths = s.nodes.map { segments(of: $0.url).parts }
+        let radii = s.nodes.map { s.sizes.radius($0.weight) }, paths = s.nodes.map { segments(of: URLComponents(string: $0.url)).parts }
         let sections: [(section: Int, folder: Folder)] = Dictionary(grouping: s.nodes.indices, by: { s.nodes[$0].section }).sorted { $0.key < $1.key }.map { section, members in
             guard section < 0 else { return (section, folder(s.sectionName(section), members, level: 0, paths)) }
             // В «прочих» – разделы, которым не хватило цвета: у них свои острова, а одиночные страницы – россыпью.
@@ -587,7 +601,8 @@ public enum GraphLayout {
             return true
         }
         guard let around else {
-            for _ in 0..<passes {
+            // Раздвижка тысяч узлов – секунды, и к отменённому расчёту они уже не нужны.
+            for _ in 0..<passes where !Task.isCancelled {
                 var touched = false
                 for (i, j) in neighbours(p, r) where part(i, j) { touched = true }
                 if !touched { break }

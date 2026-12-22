@@ -2,46 +2,27 @@ import Foundation
 import Testing
 @testable import SEOparsCore
 
-/// Файл обхода, каким его писала версия 0.9.0 и старше: схема записана здесь ещё раз, чтобы тест не зависел от кода приложения.
+/// Файл обхода, каким его писала версия 0.9.0 и старше: открывать его нельзя, но и испортить тоже.
 enum V1File {
-    static let ddl = """
-    PRAGMA journal_mode=WAL;
-    CREATE TABLE meta(key TEXT PRIMARY KEY, value BLOB);
-    CREATE TABLE urls(id INTEGER PRIMARY KEY, url TEXT NOT NULL);
-    CREATE TABLE pages(id INTEGER PRIMARY KEY, record BLOB NOT NULL, html BLOB);
-    CREATE TABLE links(source INTEGER, target INTEGER, anchor TEXT, rel INTEGER, kind INTEGER, zone INTEGER, external INTEGER);
-    CREATE TABLE queue(id INTEGER PRIMARY KEY, depth INTEGER, priority INTEGER, seq INTEGER);
-    CREATE TABLE sitemap(id INTEGER PRIMARY KEY);
-    CREATE TABLE sitemap_files(id INTEGER, file TEXT, PRIMARY KEY(id, file));
-    """
-
-    /// `html` – исходный код страниц, как его хранили версии до P-425 (UTF-8, сжат LZFSE).
-    static func write(_ c: StoredCrawl, to file: URL, html: [Int32: String] = [:]) throws {
+    static func write(_ c: CrawlConfig, to file: URL) throws {
         let db = try SQLiteDB(path: file.path, readOnly: false)
-        try db.exec(ddl)
-        func insert(_ sql: String, _ values: Any?...) throws { try db.prepare(sql).bind(list: values).run() }
-        var meta = ["config": try JSONEncoder().encode(c.config), "state": Data(c.state.rawValue.utf8),
-                    "createdAt": Data(String(c.createdAt.timeIntervalSince1970).utf8)]
-        meta["startId"] = c.startId.map { Data(String($0).utf8) }
-        meta["robots"] = c.robotsText.map { Data($0.utf8) }
-        for (k, v) in meta { try insert("INSERT INTO meta VALUES(?, ?)", k, v) }
-        for (i, u) in c.urls.enumerated() { try insert("INSERT INTO urls VALUES(?, ?)", i, u) }
-        for p in c.pages {
-            let blob = try html[p.id].map { try (Data($0.utf8) as NSData).compressed(using: .lzfse) as Data }
-            try insert("INSERT INTO pages VALUES(?, ?, ?)", p.id, try JSONEncoder().encode(p), blob)
+        try db.exec("""
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE meta(key TEXT PRIMARY KEY, value BLOB);
+            CREATE TABLE urls(id INTEGER PRIMARY KEY, url TEXT NOT NULL);
+            CREATE TABLE pages(id INTEGER PRIMARY KEY, record BLOB NOT NULL, html BLOB);
+            CREATE TABLE links(source INTEGER, target INTEGER, anchor TEXT, rel INTEGER, kind INTEGER, zone INTEGER, external INTEGER);
+            CREATE TABLE queue(id INTEGER PRIMARY KEY, depth INTEGER, priority INTEGER, seq INTEGER);
+            CREATE TABLE sitemap(id INTEGER PRIMARY KEY);
+            CREATE TABLE sitemap_files(id INTEGER, file TEXT, PRIMARY KEY(id, file));
+            INSERT INTO urls VALUES(0, 'https://e.com/'), (1, 'https://e.com/1');
+            INSERT INTO pages VALUES(0, '{}', NULL);
+            INSERT INTO queue VALUES(1, 1, 0, 1);
+            """)
+        for (k, v) in ["config": try JSONEncoder().encode(c), "state": Data("paused".utf8), "createdAt": Data("1".utf8), "startId": Data("0".utf8)] {
+            try db.prepare("INSERT INTO meta VALUES(?, ?)").bind(k, v).run()
         }
-        for l in c.links {
-            try insert("INSERT INTO links VALUES(?, ?, ?, ?, ?, ?, ?)", l.source, l.target, l.anchor, l.rel.rawValue, l.kind.rawValue, l.zone.rawValue, l.external)
-        }
-        for q in c.queue { try insert("INSERT INTO queue VALUES(?, ?, ?, ?)", q.id, q.depth, q.priority, q.seq) }
-        for id in c.sitemapIds { try insert("INSERT INTO sitemap VALUES(?)", id) }
-        for e in c.sitemapFiles { try insert("INSERT INTO sitemap_files VALUES(?, ?)", e.id, e.file) }
-    }
-
-    /// Сколько страниц в файле лежит с HTML.
-    static func savedHTMLCount(_ file: URL) throws -> Int {
-        let st = try SQLiteDB(path: file.path, readOnly: true).prepare("SELECT COUNT(*) FROM pages WHERE html IS NOT NULL")
-        return try st.step() ? st.int(0) : -1
+        try db.checkpoint()
     }
 
     static func schema(_ file: URL) throws -> [String] {
@@ -170,21 +151,16 @@ enum V1File {
         check(try #require(full.html), HTMLInfo())
     }
 
-    /// Запись до и после файла равны – в v2 и в файле старой схемы.
-    @Test(arguments: [1, 2]) func pagesRoundTrip(_ schema: Int) throws {
+    /// Запись до и после файла равны.
+    @Test func pagesRoundTrip() throws {
         let dir = try Self.temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
         let file = dir.appendingPathComponent("a.seocrawl")
-        if schema == 1 {
-            try V1File.write(StoredCrawl(config: CrawlConfig(), state: .paused, createdAt: Date(), urls: [], pages: [], links: [], queue: [], sitemapIds: []), to: file)
-        } else {
-            _ = try CrawlStore.create(at: file, config: CrawlConfig())
-        }
+        _ = try CrawlStore.create(at: file, config: CrawlConfig())
         let records = Self.records()
         let links = [LinkRecord(source: 0, target: 1, anchor: "анкор\u{0} с нулём", rel: [.nofollow, .ugc], kind: .image, zone: .aside, external: true),
                      LinkRecord(source: 1, target: 0, anchor: "", rel: [], kind: .hreflang, zone: .other, external: false)]
         let store = try CrawlStore.open(at: file)
-        #expect(store.schema == schema)
         // Порядок записи – не порядок id: читается всё равно по id.
         try store.write(StoreWrite(newURLs: records.map { URLEntry(id: $0.id, url: $0.url) }, pages: records.reversed(), links: links))
         for read in [store, try CrawlStore.open(at: file, readOnly: true)] {
@@ -264,6 +240,46 @@ enum V1File {
         #expect(try Data(contentsOf: file) == before)
         // Обход из более новой версии остаётся в списке: иначе он выглядел бы пропавшим.
         #expect((CrawlStore.summary(at: file) != nil) == (version == "3"))
+        #expect(CrawlStore.summary(at: file)?.isOutdated != true)
+    }
+
+    /// Обход 0.9.0 и старше: понятная ошибка вместо обхода, в списке он помечен и остальным не мешает, файл не меняется (решение 2026-12-21).
+    @Test @MainActor func oldFileIsRefusedAndListed() async throws {
+        let dir = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var cfg = CrawlConfig()
+        cfg.startURL = "https://e.com/"
+        let old = dir.appendingPathComponent("old.seocrawl"), new = dir.appendingPathComponent("new.seocrawl")
+        try V1File.write(cfg, to: old)
+        _ = try CrawlStore.create(at: new, config: cfg)
+        try Data("мусор".utf8).write(to: dir.appendingPathComponent("bad.seocrawl"))
+        let before = try Data(contentsOf: old)
+
+        let list = CrawlLibrary.list(in: dir)
+        #expect(list.map(\.fileURL.lastPathComponent) == ["new.seocrawl", "old.seocrawl"] && list.map(\.isOutdated) == [false, true])
+        #expect(list.last?.pages == 1 && list.last?.startURL == "https://e.com/")
+        let error = await #expect(throws: StoreError.self) { try await CrawlSession.open(old) }
+        #expect(error?.description.hasPrefix("Обход сделан в SEOpars 0.9.0 или старше, эта версия такие файлы не открывает") == true)
+        for readOnly in [true, false] { #expect(throws: StoreError.self) { try CrawlStore.open(at: old, readOnly: readOnly) } }
+        #expect(try Data(contentsOf: old) == before)
+    }
+
+    /// Число страниц для списка – из отметки анализа, а если после неё обходили ещё – по таблице (P-747-23).
+    @Test func pageCountInList() throws {
+        try StoreAnalyzerTests.inTemporaryDirectory { dir in
+            let file = try StoreAnalyzerTests.save(CrawlReaderTests.crawl(3), in: dir), store = try CrawlStore.open(at: file)
+            let count = try store.pages().count
+            try store.saveState(.paused)
+            #expect(CrawlStore.summary(at: file)?.pages == count)
+            _ = try StoreAnalyzer.analyze(file)
+            // Страница, которой в отметке нет: видно, что таблицу никто не считал.
+            try store.write(StoreWrite(pages: [SFChecksTests.page(900, "https://e.com/900")]))
+            #expect(CrawlStore.summary(at: file)?.pages == count)
+            try store.write(StoreWrite(links: [StoreAnalyzerTests.link(900, 0)]))
+            #expect(CrawlStore.summary(at: file)?.pages == count + 1)
+            _ = try StoreAnalyzer.analyze(file)
+            #expect(CrawlStore.summary(at: file)?.pages == count + 1)
+        }
     }
 }
 
@@ -277,17 +293,22 @@ extension CrawlSessionTests {
         return cfg
     }
 
-    /// Данные окна и файла совпадают: страницы, ссылки и их порядок, адреса, sitemap, счётчики.
+    /// Окно показывает то, что лежит в файле: состояние и счётчики, страницы и их порядок, ссылки, а проверки – те же, что у прежнего движка.
     @MainActor static func checkMatchesFile(_ session: CrawlSession) throws {
-        let stored = try CrawlStore.open(at: try #require(session.fileURL), readOnly: true).load()
-        #expect(session.data.pages.sorted { $0.id < $1.id } == stored.pages)
-        #expect(session.data.links == stored.links)
-        #expect(session.data.urls == stored.urls)
-        #expect(session.data.startId == stored.startId && session.data.robotsText == stored.robotsText)
-        #expect(session.data.sitemapIds == Set(stored.sitemapIds))
-        #expect(session.stats.crawled == stored.pages.count)
-        #expect(session.stats.queued == stored.queue.count)
-        #expect(session.state == stored.state)
+        let store = try CrawlStore.open(at: try #require(session.fileURL), readOnly: true), stored = try store.load(), data = CrawlData(stored: stored)
+        let reader = try #require(session.reader), overview = try #require(session.overview)
+        #expect(session.analysisIsFinal && session.summary != nil)
+        #expect(session.state == stored.state && session.config == stored.config)
+        #expect(session.stats.crawled == stored.pages.count && session.stats.queued == stored.queue.count)
+        #expect(try reader.rows(reader.order()) == PageRow.build(data, CrawlAnalyzer.analyze(data)))
+        #expect(try reader.results.differences(from: CrawlAnalyzer.analyze(data), data) == [])
+        let links = try reader.links(LinkQuery(), limit: .max)
+        #expect(links.matched == stored.links.count && links.rows.map { [$0.sourceId, $0.targetId] } == stored.links.map { [$0.source, $0.target] })
+        #expect(overview.sitemapURLs == stored.sitemapIds.count && overview.robotsText == stored.robotsText)
+        // Счётчики, которые вёл обходчик, – те же, что по файлу.
+        var live = session.stats
+        (live.urlsPerSecond, live.inFlight) = (0, 0)
+        #expect(try live == store.stats())
     }
 
     @Test @MainActor func windowMatchesFileOnPauseAndAtTheEnd() async throws {
@@ -303,45 +324,6 @@ extension CrawlSessionTests {
         await session.waitUntilIdle()
         #expect(session.state == .finished && session.data.pages.count == 34)
         try Self.checkMatchesFile(session)
-    }
-
-    /// Файл 0.9.0 открывается, показывает сохранённый HTML, продолжается до конца и остаётся в своей схеме.
-    @Test @MainActor func v1FileResumesAsV1() async throws {
-        Self.site()
-        let dir = try StoreFormatTests.temporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let paused = try await Self.pausedCrawl(Self.config(), in: dir)
-        let file = dir.appendingPathComponent("old.seocrawl")
-        let home = try #require(paused.data.startId)
-        let before = try CrawlStore.open(at: try #require(paused.fileURL), readOnly: true).load()
-        try V1File.write(before, to: file, html: [home: "<h1>Старый код</h1>"])
-        let schema = try V1File.schema(file)
-        #expect(CrawlStore.summary(at: file)?.pages == 6)
-
-        let session = try CrawlSession.open(file, protocolClasses: [StubProtocol.self])
-        #expect(session.state == .paused && session.canResume)
-        #expect(session.data.pages == before.pages && session.data.links == before.links)
-        StubProtocol.log = []
-        defer { StubProtocol.log = nil }
-        session.resume()
-        await session.waitUntilIdle()
-        #expect(session.state == .finished && session.data.pages.count == 33)
-        try Self.checkMatchesFile(session)
-        // Обойдённое до перевода заново не запрашивалось.
-        let log = StubProtocol.log ?? []
-        #expect(Set(log).count == log.count && !log.contains("/") && !log.contains("/p5"))
-        #expect(session.html(for: home) == "<h1>Старый код</h1>")
-
-        // Схема та же, каждая страница – JSON, который читала 0.9.0.
-        #expect(try V1File.schema(file) == schema)
-        #expect(try CrawlStore.open(at: file).schema == 1)
-        let st = try SQLiteDB(path: file.path, readOnly: true).prepare("SELECT record FROM pages")
-        var records = 0
-        while try st.step() {
-            _ = try JSONDecoder().decode(PageRecord.self, from: try #require(st.data(0)))
-            records += 1
-        }
-        #expect(records == 33)
     }
 
     /// Запись в файл не удалась: обход встаёт на паузу с сообщением, счётчики и окно – только по записанному.
@@ -378,7 +360,7 @@ extension CrawlSessionTests {
         #expect(log.count == 34 && Set(log).count == 34)
     }
 
-    /// Новое не прочиталось из файла: окно говорит об этом, а не молчит.
+    /// Новое не прочиталось из файла: окно говорит об этом один раз и показывает прежнее, а не молчит и не пробует по кругу.
     @Test @MainActor func readErrorIsReported() async throws {
         Self.site()
         let dir = try StoreFormatTests.temporaryDirectory()
@@ -390,8 +372,8 @@ extension CrawlSessionTests {
         session.resume()
         await session.waitUntilIdle()
         #expect(session.state == .finished && session.stats.crawled == 33)
-        #expect(session.data.pages.count == 6)
-        #expect(session.messages.contains { $0.hasPrefix("Не удалось прочитать новые страницы из файла обхода") })
+        #expect(session.reader?.pageCount == 6 && !session.analysisIsFinal && session.lastError == session.messages.last)
+        #expect(session.messages.count { $0.hasPrefix("Не удалось посчитать проверки по файлу обхода") } == 1)
     }
 
     @Test func crawlWithoutFileIsRefused() async {

@@ -1,19 +1,5 @@
 import Foundation
 
-/// Схема файла обхода v1: так писали версии до P-428. Версии в `meta` нет, страница – JSON в `pages.record`,
-/// `pages.html` с P-425 не заполняется. Такие файлы читаются и продолжаются в своём формате, перевод в v2 – P-429.
-enum SchemaV1 {
-    static let ddl = """
-    CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value BLOB);
-    CREATE TABLE IF NOT EXISTS urls(id INTEGER PRIMARY KEY, url TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS pages(id INTEGER PRIMARY KEY, record BLOB NOT NULL, html BLOB);
-    CREATE TABLE IF NOT EXISTS links(source INTEGER, target INTEGER, anchor TEXT, rel INTEGER, kind INTEGER, zone INTEGER, external INTEGER);
-    CREATE TABLE IF NOT EXISTS queue(id INTEGER PRIMARY KEY, depth INTEGER, priority INTEGER, seq INTEGER);
-    CREATE TABLE IF NOT EXISTS sitemap(id INTEGER PRIMARY KEY);
-    CREATE TABLE IF NOT EXISTS sitemap_files(id INTEGER, file TEXT, PRIMARY KEY(id, file));
-    """
-}
-
 /// Схема файла обхода v2 (P-428): страница – колонками, чтобы таблицы и проверки работали запросами SQL.
 enum SchemaV2 {
     static let version = 2
@@ -40,8 +26,8 @@ enum SchemaV2 {
         return addedColumns.filter { !present.contains($0.0) }
     }
 
-    /// Имена таблиц v1 сохранены, а `pages.record` нет: версии до P-428 на таком файле останавливаются с ошибкой
-    /// и ничего в нём не меняют.
+    /// Имена таблиц те же, что в 0.9.0 и старше, а `pages.record` нет: эти версии на таком файле останавливаются с ошибкой и ничего в нём
+    /// не меняют.
     ///
     /// `pages`: необязательное поле записи без значения – NULL, пустой список – тоже NULL, непустой – JSON.
     /// `word_count` NULL – HTML не разбирался (`PageRecord.html == nil`). Адрес страницы лежит только в `urls`.

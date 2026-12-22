@@ -133,19 +133,6 @@ import Testing
         #expect(Self.ids(a, .notInSitemap).isEmpty)
     }
 
-    /// Файл обхода до 2026-11-12: таблицы sitemap_files нет, а при открытии только для чтения она не создаётся.
-    @Test func storeWithoutSitemapFilesTable() throws {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-old-\(UUID().uuidString).seocrawl")
-        defer {
-            for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: file.path + suffix) }
-        }
-        let stored = StoredCrawl(config: CrawlConfig(), state: .finished, createdAt: Date(), urls: [], pages: [], links: [], queue: [], sitemapIds: [0])
-        try V1File.write(stored, to: file)
-        try SQLiteDB(path: file.path, readOnly: false).exec("DROP TABLE sitemap_files")
-        let old = try CrawlStore.open(at: file, readOnly: true).load()
-        #expect(old.sitemapIds == [0] && old.sitemapFiles.isEmpty)
-    }
-
     // MARK: № 112, п. 2.8
 
     @Test func headScan() {

@@ -56,7 +56,7 @@ struct RenderPane: View {
     private func compare() async -> Content {
         var note = "Обе версии загружены сейчас, \(Date().formatted(date: .numeric, time: .standard)), а не во время обхода."
         let server: String
-        switch await session.loadSource(for: page.id) {
+        switch await session.loadSource(page.url) {
         case .failed(let message):
             return .failed("Не удалось загрузить ответ сервера. \(message)")
         case .loaded(let text, _, let truncatedAt):
@@ -65,13 +65,13 @@ struct RenderPane: View {
         }
         guard !Task.isCancelled else { return .idle }
         content = .loading("Отрисовка страницы…")
-        switch await PageRenderer.render(page.url, userAgent: session.data.config.userAgent, fetcher: session.fetcher) {
+        switch await PageRenderer.render(page.url, userAgent: session.config.userAgent, fetcher: session.fetcher) {
         case .failed(let message):
             return .failed("Не удалось отрисовать страницу. \(message)")
         case .rendered(let html, let settled, let stoppedAt):
             if !settled { note += " За \(PageRenderer.limit.components.seconds) с страница не успокоилась: менялась или ждала ответа на запрос. Показан её вид на этот момент." }
             if let stoppedAt { note += " Страница пыталась перейти на \(URLNormalizer.display(stoppedAt)), переход остановлен." }
-            guard let comparison = await session.compareRendered(for: page.id, server: server, rendered: html) else { return .idle }
+            guard let comparison = await session.compareRendered(page.url, server: server, rendered: html) else { return .idle }
             return .ready(comparison, note: note)
         }
     }

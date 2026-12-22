@@ -32,6 +32,8 @@ public final class CrawlReader: @unchecked Sendable {
     public var origin: String { context.origin }
     /// Страниц в таблице без фильтра.
     public var pageCount: Int { summary.pages }
+    /// Стартовый адрес, как его обошли.
+    public var startURL: String { context.startURL }
     /// Ссылок в обходе, всех видов.
     public var linkCount: Int { context.lastLink }
 
@@ -51,17 +53,10 @@ public final class CrawlReader: @unchecked Sendable {
 
     /// Куски 0..<`count`, у каждого потока своё соединение. Отменённая задача останавливается на границе куска.
     private func parallel<W>(_ count: Int, _ make: @Sendable (CrawlConnection) throws -> W, _ body: @Sendable (W, CrawlConnection, Int) throws -> Void) throws -> [W] {
-        try withUnsafeCurrentTask { task in
-            // В потоках `concurrentPerform` задачи нет, а спросить об отмене эту можно из любого.
-            nonisolated(unsafe) let task = task
-            return try Parallel.run(count, threads: ProcessInfo.processInfo.activeProcessorCount, {
-                let c = try separate()
-                return (c, try make(c))
-            }) { w, i in
-                if task?.isCancelled == true { throw CancellationError() }
-                try body(w.1, w.0, i)
-            }.map(\.1)
-        }
+        try Parallel.run(count, threads: ProcessInfo.processInfo.activeProcessorCount, {
+            let c = try separate()
+            return (c, try make(c))
+        }) { try body($0.1, $0.0, $1) }.map(\.1)
     }
 
     private final class Collected<T> { var chunks: [(Int, [T])] = [] }
@@ -195,12 +190,16 @@ public final class CrawlReader: @unchecked Sendable {
         }
     }
 
-    /// Какими словами ссылаются на страницу: разных анкоров и самые частые (`<a>`, включая картинки).
+    /// Какими словами ссылаются на страницу: разных анкоров и самые частые (`<a>`, включая картинки). На всех ядрах: у страницы из меню большого
+    /// сайта входящих миллион.
     public func anchors(to id: Int32, top: Int) throws -> (distinct: Int, top: [(anchor: String, count: Int)]) {
+        final class Anchors { var known: [Int64: (anchor: String, count: Int)] = [:] }
         var counts: [String: Int] = [:]
-        try separate().each("SELECT anchor, COUNT(*) AS n FROM links WHERE target = ? AND kind IN (0, 1) AND rowid <= ? GROUP BY anchor", [id, context.lastLink]) { r in
-            let anchor = r.string("anchor") ?? ""
-            counts[anchor.isEmpty ? "(пустой анкор)" : anchor, default: 0] += r.int("n") ?? 0
+        for w in try scanLinks("anchor, kind", .incoming(id), { Anchors() }, { w, st in
+            guard [LinkKind.anchor, .image].contains(LinkKind(rawValue: UInt8(st.int(1)))) else { return }
+            w.known[LinkScan.hash(st.bytes(0)), default: (st.string(0) ?? "", 0)].count += 1
+        }) {
+            for a in w.known.values { counts[a.anchor.isEmpty ? "(пустой анкор)" : a.anchor, default: 0] += a.count }
         }
         let sorted = counts.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
         return (counts.count, sorted.prefix(top).map { ($0.key, $0.value) })
@@ -247,7 +246,8 @@ public final class CrawlReader: @unchecked Sendable {
         public var responseMs = 0
         public var sitemapURLs = 0
         public var robotsText: String?
-        /// Как `CrawlData.countsWholeText`.
+        /// Слова и хеши обхода – по всему тексту страницы, без области контента (P-5): обход старше 2026-12-21 или список исключений пуст.
+        /// nil – страниц с HTML ещё нет.
         public var countsWholeText: Bool?
         /// Страниц, где весь текст в исключённых блоках и посчитан целиком.
         public var contentAreaEmpty = 0
@@ -257,21 +257,12 @@ public final class CrawlReader: @unchecked Sendable {
         let c = try separate()
         var o = Overview()
         o.robotsText = context.robotsText
-        o.stats.queued = try c.count("SELECT COUNT(*) FROM queue WHERE id NOT IN (SELECT id FROM pages)")
+        o.stats = try CrawlStore.open(at: results.file, readOnly: true).stats()
         o.sitemapURLs = try c.count("SELECT COUNT(*) FROM sitemap")
         o.internalLinks = try c.count("SELECT SUM(out_internal) FROM metrics")
         var time = 0
-        try c.pages(["url", "state", "status", "response_ms", "word_count", "total_words", "content_area_empty", "redirect_url", "headers"], 0, .max) { f in
+        try c.pages(["status", "response_ms", "word_count", "total_words", "content_area_empty"], 0, .max) { f in
             try Task.checkCancellation()
-            var p = PageRecord(id: f.id, url: "", state: f.state)
-            p.statusCode = f.status
-            // Подсказка про защиту смотрит на заголовки только у отказов и редиректов, а разбирать их у каждой страницы дольше всего остального.
-            if [403, 429, 503].contains(f.status) || p.isRedirect {
-                p.url = f.rawURL
-                p.redirectURL = f.r.string("redirect_url")
-                p.headers = try f.r.string("headers").map { try f.decoder.decode([String: String].self, from: Data($0.utf8)) } ?? [:]
-            }
-            o.stats.add(p)
             time += f.r.int("response_ms") ?? 0
             guard f.r.int("word_count") != nil else { return }
             if f.status == 200 { o.content += 1 }

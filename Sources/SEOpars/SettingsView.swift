@@ -391,8 +391,8 @@ struct ThresholdsSheet: View {
     /// Значения – до первого показа: `LinesEditor` берёт текст при появлении и вписал бы список по умолчанию вместо сохранённого.
     init(session: CrawlSession) {
         self.session = session
-        _config = State(initialValue: session.data.config)
-        _thresholds = State(initialValue: session.data.config.thresholds)
+        _config = State(initialValue: session.config)
+        _thresholds = State(initialValue: session.config.thresholds)
     }
 
     var body: some View {
@@ -407,7 +407,7 @@ struct ThresholdsSheet: View {
                         Text("Новая скорость действует после «Продолжить». Если в robots.txt задан Crawl-delay больше паузы, используется он.")
                             .font(.caption).foregroundStyle(.secondary)
                     } else {
-                        let c = session.data.config
+                        let c = session.config
                         LabeledContent("Потоков / пауза", value: "\(c.concurrency) / \(c.delayMs) мс")
                         if session.isRunning {
                             Text("Чтобы сменить скорость, поставьте обход на паузу.")
@@ -423,7 +423,7 @@ struct ThresholdsSheet: View {
                     }
                     LabeledContent("robots.txt", value: config.respectRobots ? "учитывается" : "игнорируется")
                     LabeledContent("Sitemap", value: config.useSitemap ? (config.sitemapURL.isEmpty ? "авто" : config.sitemapURL) : "не загружается")
-                    if let whole = session.data.countsWholeText {
+                    if let whole = session.overview?.countsWholeText {
                         LabeledContent("Не считается текстом", value: whole ? "ничего: слова – по всей странице" : config.contentExclusion.summary)
                     }
                     if let rewrite = config.rewriteSummary { LabeledContent("Переписывание адресов", value: rewrite) }
@@ -465,28 +465,16 @@ struct ExportMenu: View {
         Menu {
             Button("Всё в папку (CSV)…") { Export.exportAll(session) }
             Divider()
-            Button("Страницы") { Export.save(session.rows, columns: Export.pageColumns(session), name: "pages.csv") }
-            Button("Мета-теги") { Export.save(session.rows, columns: CSVColumns.meta, name: "meta.csv") }
-            Button("Заголовки (сводка)") { Export.save(session.rows, columns: CSVColumns.headings, name: "headings.csv") }
-            Button("Заголовки (все по порядку)") {
-                let (data, d) = (session.data, Export.delimiter)
-                Export.save(name: "headings-outline.csv") { try CSVColumns.writeHeadingOutline(data, delimiter: d, to: $0) }
-            }
-            Button("Ссылки") {
-                let (data, display, d) = (session.data, session.displayURLs(), Export.delimiter)
-                Export.save(name: "links.csv") { try Export.writeLinks(data, display: display, delimiter: d, to: $0) }
-            }
-            Button("Редиректы") { Export.save(session.redirectRows, columns: CSVColumns.redirects, name: "redirects.csv") }
-            Button("Цепочки редиректов и canonical") {
-                let (data, analysis, d) = (session.data, session.analysis, Export.delimiter)
-                Export.save(name: "chains.csv") { try CSVWriter.write(ChainRow.build(data, analysis), columns: CSVColumns.chains, delimiter: d, to: $0) }
-            }
-            Button("Проблемы") {
-                let (lines, d) = (Export.issueLines(session), Export.delimiter)
-                Export.save(name: "issues.csv") { try CSVWriter.write(lines, columns: Export.issueColumns, delimiter: d, to: $0) }
-            }
+            table("Страницы", .pages)
+            table("Мета-теги", .meta)
+            table("Заголовки (сводка)", .headings)
+            table("Заголовки (все по порядку)", .headingOutline)
+            table("Ссылки", .links)
+            table("Редиректы", .redirects)
+            table("Цепочки редиректов и canonical", .chains)
+            table("Проблемы", .issues)
             Button("Вес для списка URL…") { Export.weightReport(session) }
-                .disabled(session.analysis.pageRank == nil)
+                .disabled(session.summary?.graph == nil)
                 .help("Файл с адресами по одному в строке → CSV: вес, место, входящие, доноры и анкоры каждого адреса")
             Divider()
             Picker("Разделитель", selection: $delimiter) {
@@ -497,7 +485,13 @@ struct ExportMenu: View {
             Label("Экспорт обхода", systemImage: "square.and.arrow.up")
         }
         .fixedSize()
+        // Без результатов анализа в файлах не было бы ни входящих, ни проблем.
+        .disabled(session.summary == nil)
         .help("Экспорт обхода: таблицы и отчёты в CSV. Только текущая таблица – «Экспорт таблицы» во вкладке (⌘E)")
+    }
+
+    private func table(_ title: String, _ table: CrawlExport.Table) -> some View {
+        Button(title) { Export.save(session, name: table.fileName) { try $0.write(table, to: $1) } }
     }
 }
 
@@ -512,30 +506,21 @@ enum Export {
         WeightScale(rawValue: UserDefaults.standard.string(forKey: "weightScale") ?? "") ?? .average
     }
 
-    static func pageColumns(_ session: CrawlSession) -> [CSVColumn<PageRow>] {
-        CSVColumns.pages(scale: weightScale, graphPages: session.analysis.pageRank?.graph.nodeCount ?? 0)
-    }
-
-    /// Спрашивает, куда сохранить, и пишет файл в фоне: большая выгрузка не подвешивает окно (P-426).
-    static func save(name: String, _ write: @escaping @Sendable (URL) throws -> Void) {
+    /// Спрашивает, куда сохранить, и пишет файл из файла обхода в фоне: большая выгрузка не подвешивает окно (P-426).
+    static func save(_ session: CrawlSession, name: String, _ write: @escaping @Sendable (CrawlExport, URL) throws -> Void) {
+        guard session.summary != nil else { return }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = datedName(name)
         panel.allowedContentTypes = [.commaSeparatedText]
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        Task {
-            do { try await Task.detached(priority: .userInitiated) { try write(url) }.value } catch { NSAlert(error: error).runModal() }
-        }
+        // Результаты – после диалога: пока он открыт, анализ мог закончиться.
+        start(session, to: url, write)
     }
 
-    static func save<Row: Sendable>(_ rows: [Row], columns: [CSVColumn<Row>], name: String) {
-        let d = delimiter
-        save(name: name) { try CSVWriter.write(rows, columns: columns, delimiter: d, to: $0) }
-    }
-
-    /// Все ссылки обхода: строка строится перед записью, а не копится в памяти.
-    nonisolated static func writeLinks(_ data: CrawlData, display: [String], delimiter: CSVDelimiter, to url: URL) throws {
-        try CSVWriter.write(data.links.indices.lazy.map { LinkRow.make($0, data.links[$0], data, display: display) },
-                            columns: CSVColumns.links, delimiter: delimiter, to: url)
+    static func start(_ session: CrawlSession, to url: URL, _ write: @escaping @Sendable (CrawlExport, URL) throws -> Void, done: (() -> Void)? = nil) {
+        guard let reader = session.reader, session.summary != nil else { return }
+        let export = CrawlExport(reader, delimiter: delimiter, scale: weightScale)
+        ExportJobs.shared.run(url, done: done) { try write(export, $0) }
     }
 
     static func datedName(_ name: String) -> String {
@@ -546,49 +531,21 @@ enum Export {
         return "\(base)-\(f.string(from: Date())).\(ext)"
     }
 
-    struct IssueLine: Sendable { var issue: String; var severity: String; var url: String }
-    nonisolated static let issueColumns: [CSVColumn<IssueLine>] = [.init("Проблема") { $0.issue }, .init("Важность") { $0.severity }, .init("URL") { $0.url }]
-
-    static func issueLines(_ session: CrawlSession) -> [IssueLine] {
-        let t = session.data.config.thresholds
-        var lines: [IssueLine] = []
-        for id in IssueID.allCases {
-            for pid in session.analysis.issues[id] ?? [] {
-                lines.append(IssueLine(issue: id.title(t), severity: id.severity.title, url: session.displayURL(pid)))
-            }
-        }
-        return lines
-    }
-
     static func exportAll(_ session: CrawlSession) {
+        guard session.summary != nil else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
         panel.prompt = "Выгрузить сюда"
         guard panel.runModal() == .OK, let dir = panel.url else { return }
-        let host = CrawlScope.host(of: session.data.url(session.data.startId ?? 0)).map { Punycode.decodeHost($0) } ?? "crawl"
+        let host = CrawlScope.host(of: session.reader?.startURL ?? "").map { Punycode.decodeHost($0) } ?? "crawl"
         let folder = dir.appendingPathComponent(datedName("\(host).csv").replacingOccurrences(of: ".csv", with: ""), isDirectory: true)
-        let (d, pageColumns) = (delimiter, pageColumns(session))
-        let (rows, redirects, data, display, issues) = (session.rows, session.redirectRows, session.data, session.displayURLs(), issueLines(session))
-        let analysis = session.analysis
-        Task {
-            do {
-                try await Task.detached(priority: .userInitiated) {
-                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                    try CSVWriter.write(rows, columns: pageColumns, delimiter: d, to: folder.appendingPathComponent("pages.csv"))
-                    try CSVWriter.write(rows, columns: CSVColumns.meta, delimiter: d, to: folder.appendingPathComponent("meta.csv"))
-                    try CSVWriter.write(rows, columns: CSVColumns.headings, delimiter: d, to: folder.appendingPathComponent("headings.csv"))
-                    try CSVColumns.writeHeadingOutline(data, delimiter: d, to: folder.appendingPathComponent("headings-outline.csv"))
-                    try writeLinks(data, display: display, delimiter: d, to: folder.appendingPathComponent("links.csv"))
-                    try CSVWriter.write(redirects, columns: CSVColumns.redirects, delimiter: d, to: folder.appendingPathComponent("redirects.csv"))
-                    try CSVWriter.write(ChainRow.build(data, analysis), columns: CSVColumns.chains, delimiter: d, to: folder.appendingPathComponent("chains.csv"))
-                    try CSVWriter.write(issues, columns: issueColumns, delimiter: d, to: folder.appendingPathComponent("issues.csv"))
-                }.value
-                NSWorkspace.shared.activateFileViewerSelecting([folder])
-            } catch {
-                NSAlert(error: error).runModal()
-            }
+        start(session, to: folder) {
+            try FileManager.default.createDirectory(at: $1, withIntermediateDirectories: true)
+            try $0.writeAll(to: $1)
+        } done: {
+            NSWorkspace.shared.activateFileViewerSelecting([folder])
         }
     }
 
@@ -613,16 +570,112 @@ enum Export {
             alert.runModal()
             return
         }
-        let (data, analysis, d, scale) = (session.data, session.analysis, delimiter, weightScale)
-        save(name: "weights.csv") { try WeightReport.write(list: list, data: data, analysis: analysis, delimiter: d, scale: scale, to: $0) }
+        save(session, name: "weights.csv") { try $0.writeWeights(list, to: $1) }
     }
 
     static func openInBrowser(_ url: String) {
         if let u = URL(string: url) { NSWorkspace.shared.open(u) }
     }
 
+    /// Адрес по id: у цели ссылки страницы в обходе может и не быть.
+    static func openInBrowser(_ id: Int32, _ session: CrawlSession) {
+        guard let reader = session.reader else { return }
+        Task { if let url = try? await reader.background({ try $0.url(id) }) { openInBrowser(url) } }
+    }
+
     static func copy(_ s: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(s, forType: .string)
+    }
+}
+
+/// Выгрузки, которые сейчас пишутся.
+@MainActor @Observable
+final class ExportJobs {
+    static let shared = ExportJobs()
+
+    struct Job: Identifiable {
+        let id = UUID()
+        let url: URL
+        /// Куда пишется, пока не готово: под своим именем файл или папка появляются только целыми, а прежние до тех пор на месте.
+        let part: URL
+        let task: Task<Void, any Error>
+    }
+    private(set) var jobs: [Job] = []
+
+    func run(_ url: URL, done: (() -> Void)? = nil, _ write: @escaping @Sendable (URL) throws -> Void) {
+        let part = URL(fileURLWithPath: url.path + ".part", isDirectory: url.hasDirectoryPath)
+        let job = Job(url: url, part: part, task: Task { try await Self.write(to: part, then: url, write) })
+        jobs.append(job)
+        Task {
+            do {
+                try await job.task.value
+                done?()
+            } catch {
+                try? FileManager.default.removeItem(at: part)
+                if !(error is CancellationError) {
+                    let alert = NSAlert()
+                    alert.messageText = "Не удалось выгрузить \(url.lastPathComponent)"
+                    alert.informativeText = (error as? StoreError)?.description ?? error.localizedDescription
+                    alert.runModal()
+                }
+            }
+            jobs.removeAll { $0.id == job.id }
+        }
+    }
+
+    private nonisolated static func write(to part: URL, then url: URL, _ body: @Sendable (URL) throws -> Void) async throws {
+        let manager = FileManager.default
+        try body(part)
+        guard url.hasDirectoryPath, manager.fileExists(atPath: url.path) else {
+            if manager.fileExists(atPath: url.path) { _ = try manager.replaceItemAt(url, withItemAt: part) } else { try manager.moveItem(at: part, to: url) }
+            return
+        }
+        // Папка этого дня уже есть: в ней могут быть и чужие файлы, поэтому меняются только свои.
+        for file in try manager.contentsOfDirectory(at: part, includingPropertiesForKeys: nil) {
+            let to = url.appendingPathComponent(file.lastPathComponent)
+            if manager.fileExists(atPath: to.path) { _ = try manager.replaceItemAt(to, withItemAt: file) } else { try manager.moveItem(at: file, to: to) }
+        }
+        try manager.removeItem(at: part)
+    }
+}
+
+/// Строка под таблицей: что выгружается и сколько уже записано. Появляется, если выгрузка идёт дольше полусекунды.
+struct ExportProgress: View {
+    var body: some View { ForEach(ExportJobs.shared.jobs) { Row(job: $0) } }
+
+    private struct Row: View {
+        let job: ExportJobs.Job
+        @State private var visible = false
+
+        var body: some View {
+            VStack(spacing: 0) {
+                if visible {
+                    Divider()
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Выгружаю \(job.url.lastPathComponent)").lineLimit(1).truncationMode(.middle)
+                        TimelineView(.periodic(from: .now, by: 1)) { _ in
+                            Text(written, format: .byteCount(style: .file)).monospacedDigit().foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Отменить") { job.task.cancel() }
+                    }
+                    .font(.callout)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                }
+            }
+            .task {
+                try? await Task.sleep(for: .milliseconds(500))
+                if !Task.isCancelled { visible = true }
+            }
+        }
+
+        /// Размер файла или всех файлов папки.
+        private var written: Int64 {
+            let files = job.part.hasDirectoryPath ? (try? FileManager.default.contentsOfDirectory(at: job.part, includingPropertiesForKeys: nil)) ?? [] : [job.part]
+            return files.reduce(0) { $0 + ((try? FileManager.default.attributesOfItem(atPath: $1.path)[.size] as? Int64) ?? 0) }
+        }
     }
 }

@@ -112,7 +112,9 @@ public actor Crawler {
     private let skipExtensions: Set<String>
     /// Область контента (P-5). `nil` – обход начат до 2026-12-21: слова и хеши в нём по всему тексту, и продолжение считает
     /// так же, иначе страницы одного обхода нельзя было бы сравнить.
-    nonisolated let contentExclusion: ContentExclusion?
+    private var contentExclusion: ContentExclusion?
+    /// Обход уже начат, а что в нём сделано, из файла ещё не прочитано (`restore`).
+    private var needsRestore: Bool
 
     private var urlIds: [String: Int32] = [:]
     private var urlList: [String] = []
@@ -159,7 +161,9 @@ public actor Crawler {
     /// Подсказка про защиту от роботов – одна запись в журнале за прогон (P-23-4); после «Продолжить» – ещё раз, если отказов всё так же много.
     private var accessAdvised = false
 
-    public init(config: CrawlConfig, store: CrawlStore?, restored: StoredCrawl? = nil, headerVault: any HeaderVault = KeychainVault(),
+    /// `resuming` – обход из файла `store` уже начат. Здесь из него берётся только robots.txt, остальное – при `start()`: адреса, очередь и множества
+    /// на 500 тысячах страниц – это секунды и больше сотни мегабайт, а открытый обход чаще смотрят, чем продолжают (P-432).
+    public init(config: CrawlConfig, store: CrawlStore?, resuming: Bool = false, headerVault: any HeaderVault = KeychainVault(),
                 protocolClasses: [AnyClass]? = nil) {
         self.config = config
         self.store = store
@@ -173,32 +177,35 @@ public actor Crawler {
         includes = config.includePatterns.compactMap(BoundedRegex.init)
         excludes = config.excludePatterns.compactMap(BoundedRegex.init)
         skipExtensions = Set(config.skipExtensions.map { $0.lowercased() })
-        contentExclusion = restored?.pages.contains { $0.html != nil && $0.html?.totalWords == nil } == true ? nil : config.contentExclusion
+        contentExclusion = config.contentExclusion
+        needsRestore = resuming
 
         scope = CrawlScope(kind: config.scope, startURLs: Self.startURLs(config))
-
-        if let r = restored {
-            urlList = r.urls
-            for (i, u) in r.urls.enumerated() where !u.isEmpty { urlIds[u] = Int32(i) }
-            startId = r.startId
-            for p in r.pages {
-                done.insert(p.id)
-                stats.add(p)
-            }
-            for q in r.queue where !done.contains(q.id) {
-                if q.priority == 0 { queueMain.append(q) } else { queueSecondary.append(q) }
-                seq = max(seq, q.seq)
-            }
-            seen = done.union(r.queue.map(\.id))
-            sitemapSet = Set(r.sitemapIds)
-            state = r.state
-            if let text = r.robotsText, !text.isEmpty {
-                let robots = RobotsTxt(text: text)
-                if config.userAgentPreset == .yandexbot { normalizer.cleanParams = robots.cleanParams }
-                if let sid = r.startId, let origin = CrawlScope.origin(of: r.urls[Int(sid)]) { savedRobots = (origin, robots) }
-            }
-            stats.queued = queueMain.count + queueSecondary.count
+        if resuming, let text = try? store?.robotsText(), !text.isEmpty {
+            let robots = RobotsTxt(text: text)
+            if config.userAgentPreset == .yandexbot { normalizer.cleanParams = robots.cleanParams }
+            if let origin = (try? store?.startURL()).flatMap(CrawlScope.origin) { savedRobots = (origin, robots) }
         }
+    }
+
+    /// Дочитывает начатый обход из файла. Вызывать до любой записи: без этого обход начался бы заново.
+    private func restore() throws {
+        guard needsRestore, let store else { return }
+        let p = try store.progress()
+        urlList = p.urls
+        urlIds = Dictionary(minimumCapacity: p.urls.count)
+        for (i, u) in p.urls.enumerated() where !u.isEmpty { urlIds[u] = Int32(i) }
+        startId = p.startId
+        done = Set(p.crawled)
+        for q in p.queue where !done.contains(q.id) {
+            if q.priority == 0 { queueMain.append(q) } else { queueSecondary.append(q) }
+            seq = max(seq, q.seq)
+        }
+        seen = done.union(p.queue.map(\.id))
+        sitemapSet = Set(p.sitemapIds)
+        stats = p.stats
+        if p.hasWholeTextPages { contentExclusion = nil }
+        needsRestore = false
     }
 
     static func withScheme(_ s: String) -> String {
@@ -275,6 +282,8 @@ public actor Crawler {
             flush()
             return nil
         }
+        // Раньше заголовков: отказ в них сообщает окну счётчики.
+        do { try restore() } catch { return "Не удалось продолжить обход: \(error)" }
         do { try loadHeaders() } catch {
             pendingBatch.messages.append("Обход не запущен. \(error)")
             setState(.paused)
@@ -630,7 +639,7 @@ public actor Crawler {
 
         let res = await fetchPage(url)
         if await retryRateLimited(job, res) { return }
-        let (record, links) = Self.buildRecord(job: job, url: url, res: res, zoneRules: config.zoneRules, exclusion: contentExclusion)
+        let (record, links) = Self.buildRecord(job: job, url: url, res: res, zoneRules: config.zoneRules, exclusion: await contentExclusion)
         await complete(job, record, links)
     }
 
@@ -917,10 +926,7 @@ public actor Crawler {
         pendingWrite.meta["state"] = Data(state.rawValue.utf8)
         do {
             try store?.write(pendingWrite)
-            for p in pendingWrite.pages {
-                stats.add(p)
-                pendingBatch.writtenPages.append(p.id)
-            }
+            pendingWrite.pages.forEach { stats.add($0) }
             pendingWrite = StoreWrite()
             writeFailed = false
             adviseAccess(final: false)
@@ -949,7 +955,7 @@ public actor Crawler {
         stats.queued = queueMain.count + queueSecondary.count + pendingWrite.pages.count
         stats.inFlight = inFlight.count
 
-        if !pendingBatch.isEmpty || stats != lastEmittedStats || state != lastEmittedState {
+        if !pendingBatch.messages.isEmpty || stats != lastEmittedStats || state != lastEmittedState {
             var batch = pendingBatch
             batch.stats = stats
             batch.state = state

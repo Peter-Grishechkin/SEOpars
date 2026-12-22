@@ -6,7 +6,7 @@ import SwiftUI
 /// и чередующаяся строка, строка, выделенная без фокуса, окно, плитка, свой бейдж. На синем выделении такой цвет пропал бы,
 /// там текст белый, как в остальных ячейках.
 /// Замеры – scripts/measure-contrast.swift и DESIGN-SYSTEM-2026-11-09.md.
-struct StatusColor: ShapeStyle {
+struct StatusColor: ShapeStyle, Hashable {
     /// Системный цвет: им же заливаются фоны.
     let base: Color
     /// Доля чёрного в светлой теме.
@@ -31,6 +31,17 @@ struct StatusColor: ShapeStyle {
         guard darken > 0 else { return base }
         if environment.backgroundProminence == .increased { return .white }
         return environment.colorScheme == .dark ? base.mix(with: .white, by: lighten) : base.mix(with: .black, by: darken)
+    }
+
+    /// Тот же цвет для ячеек ленивой таблицы (AppKit), меняется вместе с темой. Белый на выделении ставит сама ячейка.
+    var nsColor: NSColor {
+        if self == .plain { return .labelColor }
+        if self == .muted { return .secondaryLabelColor }
+        return NSColor(name: nil) { appearance in
+            var environment = EnvironmentValues()
+            environment.colorScheme = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? .dark : .light
+            return NSColor(cgColor: resolve(in: environment).resolve(in: environment).cgColor) ?? .labelColor
+        }
     }
 
     /// Компонент «Код ответа» в Penpot: 2xx – `color.status.ok`, 3xx – `redirect`, 4xx/5xx и ошибка соединения – `error`.

@@ -21,11 +21,10 @@ struct CrawlContext: Sendable {
         let store = try CrawlStore.open(at: results.file, readOnly: true)
         config = try store.config()
         thresholds = results.summary.thresholds
-        startId = try store.meta("startId").flatMap { Int32(String(decoding: $0, as: UTF8.self)) }
-        let st = try store.db.prepare("SELECT url FROM urls WHERE id = ?").bind(startId)
-        startURL = try st.step() ? st.string(0) ?? "" : ""
+        startId = try store.startId()
+        startURL = try store.startURL()
         origin = CrawlScope.origin(of: startURL).map(URLNormalizer.display) ?? ""
-        robotsText = try store.meta("robots").map { String(decoding: $0, as: UTF8.self) }
+        robotsText = try store.robotsText()
         robots = robotsText.map(RobotsTxt.init(text:))
         missing = Set(try SchemaV2.missingColumns(store.db).map(\.0))
         let last = try store.db.prepare("SELECT MAX(id) FROM urls")

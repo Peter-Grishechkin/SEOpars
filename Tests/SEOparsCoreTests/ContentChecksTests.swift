@@ -315,10 +315,10 @@ extension CrawlSessionTests {
         let dir = try StoreFormatTests.temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
         let session = CrawlSession(config: Self.config(), protocolClasses: [StubProtocol.self])
-        try session.start(in: dir)
+        try await session.start(in: dir)
         await session.waitUntilIdle()
         try Self.checkMatchesFile(session)
-        let (d, a) = (session.data, session.analysis)
+        let d = session.data, a = session.analysis
         #expect(a.issues[.brokenAnchors]?.map(d.url) == ["http://stub.test/p2"])
         let p2 = try #require(d.pages.first { $0.url == "http://stub.test/p2" })
         #expect(IssueDetails(d, a).text(.brokenAnchors, page: p2.id) == "1: http://stub.test/p1#net-takogo")
@@ -339,7 +339,7 @@ extension CrawlSessionTests {
             let h = s.data.pages.first { $0.url == "http://stub.test" + path }?.html
             return [h?.wordCount, h?.totalWords, h?.firstH2 == nil ? 0 : 1]
         }
-        #expect(words(paused, "/p1") == [1, 4, 0] && paused.data.countsWholeText == false)
+        #expect(words(paused, "/p1") == [1, 4, 0] && paused.overview?.countsWholeText == false)
 
         // Файл 0.13: ни колонок, ни ключа в настройках.
         let file = dir.appendingPathComponent("old.seocrawl")
@@ -349,10 +349,10 @@ extension CrawlSessionTests {
             for (name, _) in SchemaV2.addedColumns { try db.exec("ALTER TABLE pages DROP COLUMN \(name)") }
             try db.exec("UPDATE meta SET value = CAST(json_remove(value, '$.contentExclusion') AS BLOB) WHERE key = 'config'")
         }()
-        let old = try CrawlSession.open(file, protocolClasses: [StubProtocol.self])
+        let old = try await CrawlSession.open(file, protocolClasses: [StubProtocol.self])
         old.resume()
         await old.waitUntilIdle()
-        #expect(old.state == .finished && old.data.countsWholeText == true)
+        #expect(old.state == .finished && old.overview?.countsWholeText == true)
         #expect(words(old, "/p20") == [4, nil, 1])
         #expect(old.data.pages.allSatisfy { $0.html?.totalWords == nil && $0.html?.textSketch == nil })
         // Настройки старого обхода годятся для нового: в них уже умолчание.

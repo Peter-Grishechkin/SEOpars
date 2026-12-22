@@ -59,140 +59,139 @@ public struct LinkAdvice: Sendable, Identifiable {
         return path.lowercased().split(whereSeparator: { "/-_.".contains($0) }).contains { serviceWords.contains(String($0)) }
     }
 
-    public static func build(_ data: CrawlData, _ a: CrawlAnalysis) -> [LinkAdvice] {
-        ContentGraph(data, a).map { build($0, data, a) } ?? []
-    }
-
-    static func build(_ c: ContentGraph, _ data: CrawlData, _ a: CrawlAnalysis) -> [LinkAdvice] {
-        guard let pr = a.pageRank else { return [] }
-        let g = pr.graph, t = data.config.thresholds, total = Double(max(g.nodeCount, 1))
+    static func build(_ g: SiteGraph, _ f: LinkFacts) throws -> [LinkAdvice] {
+        let nodes = g.nodes, t = g.thresholds, total = Double(max(nodes.count, 1)), c = try g.source.open()
         var r: [LinkAdvice] = []
         func pct(_ v: Double) -> String { String(format: "%.1f\u{00A0}%%", v * 100).decimalComma }
         func count(_ n: Int) -> String { "\(n)\u{00A0}стр." }
-        func note(_ n: Int, _ text: String) -> PageNote {
-            PageNote(pageId: g.pages[n], url: URLNormalizer.display(data.url(g.pages[n])), weight: pr.weight[n], note: text)
-        }
-        func metrics(_ n: Int) -> PageMetrics { a.metrics[g.pages[n]] ?? PageMetrics() }
-        func byWeight(_ x: Int, _ y: Int) -> Bool { pr.weight[x] != pr.weight[y] ? pr.weight[x] > pr.weight[y] : x < y }
+        func url(_ n: Int) throws -> String { try c.url(nodes[n].id) }
+        func weight(_ list: [Int]) -> Double { list.reduce(0) { $0 + nodes[$1].weight } / total }
+        /// `pages` – страницы в порядке показа; их может быть меньше, чем `total`: хватает первых `limit`.
         func add(_ id: String, _ group: Group, _ title: String, _ value: String, _ fix: String, _ detail: String, share: Double = 0,
-                 limit: Int = pageLimit, _ nodes: [Int], _ text: (Int) -> String) {
-            r.append(LinkAdvice(id: id, group: group, title: title, value: value, fix: fix, detail: detail, share: share,
-                                pages: nodes.prefix(limit).map { note($0, text($0)) }, total: nodes.count))
+                 limit: Int = pageLimit, _ pages: [Int], total: Int? = nil, _ text: (Int) throws -> String) throws {
+            r.append(LinkAdvice(id: id, group: group, title: title, value: value, fix: fix, detail: detail, share: share, pages: try pages.prefix(limit).map {
+                PageNote(pageId: nodes[$0].id, url: URLNormalizer.display(try url($0)), weight: nodes[$0].weight, note: try text($0))
+            }, total: total ?? pages.count))
         }
-        let indexable = c.nodes.indices.filter { metrics(c.nodes[$0]).indexability.isIndexable }
-        let orphans = Set(a.issues[.orphanPages] ?? [])
+        let indexable = f.pages.filter { nodes[$0].isIndexableContent }
+        func section(_ n: Int) -> Int { Int(g.sections.of[n]) }
 
-        // 1. Мало веса. Донор – индексируемая страница того же раздела, с которой новая ссылка даст больше всего:
-        // вес делится на число её ссылок вместе с новой.
-        func gain(_ i: Int) -> Double { pr.weight[c.nodes[i]] / Double(g.outDegree[c.nodes[i]] + 1) }
-        func best(_ list: [Int]) -> [Int] { Array(list.sorted { gain($0) != gain($1) ? gain($0) > gain($1) : $0 < $1 }.prefix(10)) }
-        let donors = Dictionary(grouping: indexable, by: { c.section[$0] }).mapValues(best), common = best(indexable)
-        let place = Dictionary(uniqueKeysWithValues: c.nodes.enumerated().map { ($1, $0) })
-        func donor(_ n: Int) -> String {
-            guard let i = place[n] else { return "" }
-            let linked = Set(g.incoming(n))
-            let found = ((donors[c.section[i]] ?? []) + common).first { $0 != i && !linked.contains(Int32(c.nodes[$0])) }
-            return found.map { "добавьте ссылку с \(URLNormalizer.pathDisplay(URLNormalizer.display(data.url(g.pages[c.nodes[$0]])), origin: origin))" } ?? ""
+        // 1. Мало веса. Самые слабые – сверху.
+        let weak = g.byWeight.reversed().filter { n in
+            let p = nodes[n]
+            return p.isIndexableContent && p.weight < weakWeight && p.id != g.startId && !p.isOrphan
+                && (Int(p.uniqueInlinks) <= t.fewInlinksMax || p.depth < 0 || Int(p.depth) > t.maxClickDepth)
         }
-        let origin = data.startId.flatMap { CrawlScope.origin(of: data.url($0)) }.map(URLNormalizer.display) ?? ""
+        let lost = nodes.indices.filter { nodes[$0].isOrphan }
+        // Донор – индексируемая страница того же раздела, с которой новая ссылка даст больше всего: вес делится на число её ссылок вместе с новой.
+        // Нужны доноры только показанным страницам.
+        func gain(_ n: Int) -> Double { nodes[n].weight / Double(nodes[n].outDegree + 1) }
+        let shown = Set((weak.prefix(pageLimit) + lost.prefix(orphanLimit)).filter { nodes[$0].isContent }.map(section))
+        let donors = Dictionary(grouping: indexable.filter { shown.contains(section($0)) }, by: section).mapValues { $0.largest(10, by: gain) }
+        let common = shown.isEmpty ? [] : indexable.largest(10, by: gain)
+        var links: [Int: Set<Int>] = [:]
+        func isLinked(_ from: Int, to n: Int) throws -> Bool {
+            if links[from] == nil {
+                var to: Set<Int> = []
+                try c.links(nodes[from].id..<nodes[from].id + 1) { l in if let t = g.followed(l, from: from) { to.insert(t) } }
+                links[from] = to
+            }
+            return links[from]!.contains(n)
+        }
+        let origin = try g.startId.flatMap { CrawlScope.origin(of: try c.url($0)) }.map(URLNormalizer.display) ?? ""
+        func donor(_ n: Int) throws -> String {
+            guard nodes[n].isContent else { return "" }
+            let found = try ((donors[section(n)] ?? []) + common).first { try $0 != n && !isLinked($0, to: n) }
+            return try found.map { "добавьте ссылку с \(URLNormalizer.pathDisplay(URLNormalizer.display(try url($0)), origin: origin))" } ?? ""
+        }
         func join(_ parts: [String]) -> String { parts.filter { !$0.isEmpty }.joined(separator: " · ") }
-        let weak = indexable.map { c.nodes[$0] }.filter { n in
-            let m = metrics(n)
-            return pr.weight[n] < weakWeight && g.pages[n] != data.startId && !orphans.contains(g.pages[n])
-                && (m.uniqueInlinks <= t.fewInlinksMax || (m.depth ?? .max) > t.maxClickDepth)
-        }.sorted { byWeight($1, $0) }
         if !weak.isEmpty {
-            add("weak", .starved, "Слабые страницы", count(weak.count), "Добавьте ссылки из того же раздела.",
-                "Индексируемые страницы: вес меньше половины средней, входящих не больше \(t.fewInlinksMax) или глубина больше \(t.maxClickDepth) кликов. Самые слабые – сверху.", weak) { n in
-                let m = metrics(n)
-                return join(["входящих: \(m.uniqueInlinks)", m.depth.map { "глубина \($0)" } ?? "по ссылкам не найдена", donor(n)])
+            try add("weak", .starved, "Слабые страницы", count(weak.count), "Добавьте ссылки из того же раздела.",
+                    "Индексируемые страницы: вес меньше половины средней, входящих не больше \(t.fewInlinksMax) или глубина больше \(t.maxClickDepth) кликов. Самые слабые – сверху.", weak) { n in
+                join(["входящих: \(nodes[n].uniqueInlinks)", nodes[n].depth < 0 ? "по ссылкам не найдена" : "глубина \(nodes[n].depth)", try donor(n)])
             }
         }
-        let lost = orphans.compactMap { g.node(ofPage: $0) }.sorted()
         if !lost.isEmpty {
-            add("orphans", .starved, "Сироты", count(lost.count), "Добавьте ссылку или уберите из sitemap.",
-                "Есть в sitemap, но ни одна страница на них не ссылается. На графе их нет: связывать не с чем.", limit: orphanLimit, lost, donor)
+            try add("orphans", .starved, "Сироты", count(lost.count), "Добавьте ссылку или уберите из sitemap.",
+                    "Есть в sitemap, но ни одна страница на них не ссылается. На графе их нет: связывать не с чем.", limit: orphanLimit, lost, donor)
         }
 
         // 2. Лишние среди самых весомых: до 20 страниц, на маленьком сайте – десятая часть, но не меньше пяти.
-        let dead = (0..<g.nodeCount).filter { g.outDegree[$0] == 0 }
-        let broken = dead.filter { n in data.page(g.pages[n]).map { $0.state == .failed || $0.statusCode >= 400 } ?? false }.sorted(by: byWeight)
-        let order = (0..<g.nodeCount).sorted(by: byWeight).prefix(min(20, max(5, g.nodeCount / 10)))
-        let start = data.startId.flatMap { g.node(forURL: $0) }
-        let isBroken = Set(broken)
-        let excess = order.filter { $0 != start && !isBroken.contains($0) && (!metrics($0).indexability.isIndexable || isService(data.url(g.pages[$0]))) }
+        func isBroken(_ n: Int) -> Bool { nodes[n].outDegree == 0 && (nodes[n].state == .failed || nodes[n].status >= 400) }
+        let top = g.byWeight.prefix(min(20, max(5, nodes.count / 10))), start = g.startId.flatMap(g.node(forURL:))
+        let excess = try top.filter { try $0 != start && !isBroken($0) && (!nodes[$0].indexability.isIndexable || isService(url($0))) }
         if !excess.isEmpty {
-            let share = excess.reduce(0) { $0 + pr.weight[$1] } / total
-            add("excess", .excess, "Ненужные в топ-\(order.count)", "\(count(excess.count)) · \(pct(share))", "Уберите из меню и подвала.",
-                "Страницы с большим весом, которые не индексируются или похожи на служебные по адресу: корзина, вход, поиск.", share: share, excess) { n in
-                let m = metrics(n)
-                return "место \(pr.rank[n]), " + (m.indexability.isIndexable ? "служебная по адресу" : "не индексируется: \(m.indexability.shortTitle)")
+            let share = weight(excess)
+            try add("excess", .excess, "Ненужные в топ-\(top.count)", "\(count(excess.count)) · \(pct(share))", "Уберите из меню и подвала.",
+                    "Страницы с большим весом, которые не индексируются или похожи на служебные по адресу: корзина, вход, поиск.", share: share, excess) { n in
+                let i = nodes[n].indexability
+                return "место \(nodes[n].rank), " + (i.isIndexable ? "служебная по адресу" : "не индексируется: \(i.shortTitle)")
             }
         }
 
         // 3. Потери веса: доля всего веса за шаг и страницы, которые теряют больше всего.
-        func loss(_ id: String, _ title: String, _ fix: String, _ detail: String, _ share: Double, min: Double, _ count: (Int) -> Double, _ text: (Int) -> String) {
+        func loss(_ id: String, _ title: String, _ fix: String, _ detail: String, _ share: Double, min: Double, _ count: (LinkFacts.Loss) -> Double, _ text: (LinkFacts.Loss) -> String) throws {
             guard share >= min else { return }
-            var lostBy = [Double](repeating: 0, count: g.nodeCount)
-            for n in lostBy.indices where g.outDegree[n] > 0 { lostBy[n] = pr.weight[n] * count(n) / Double(g.outDegree[n]) }
-            let nodes = lostBy.indices.filter { lostBy[$0] > 0 }.sorted { lostBy[$0] != lostBy[$1] ? lostBy[$0] > lostBy[$1] : $0 < $1 }
-            add(id, .wasted, title, "\(pct(share)) веса", fix, detail, share: share, nodes) { "\(text($0)), теряет \(pct(lostBy[$0] / total))" }
-        }
-        let brokenShare = broken.reduce(0) { $0 + pr.weight[$1] } / total
-        if brokenShare >= minLoss {
-            add("broken", .wasted, "Битые ссылки", "\(pct(brokenShare)) веса", "Исправьте или уберите ссылки.",
-                "Вес, который уходит на адреса с кодом 4xx, 5xx или без ответа.", share: brokenShare, broken) { n in
-                let p = data.page(g.pages[n])
-                return "\(p?.state == .failed ? "нет ответа" : "код \(p?.statusCode ?? 0)"), входящих: \(metrics(n).uniqueInlinks)"
+            func lostBy(_ n: Int) -> Double { nodes[n].outDegree > 0 ? nodes[n].weight * count(f.losses[n]) / Double(nodes[n].outDegree) : 0 }
+            let losing = nodes.indices.filter { lostBy($0) > 0 }
+            try add(id, .wasted, title, "\(pct(share)) веса", fix, detail, share: share, losing.largest(pageLimit, by: lostBy), total: losing.count) {
+                "\(text(f.losses[$0])), теряет \(pct(lostBy($0) / total))"
             }
         }
-        loss("redirects", "Редиректы", "Поставьте прямые ссылки на конечные страницы.", "В расчёте каждый редирект забирает 10\u{00A0}% веса ссылки.", pr.leaks.redirects, min: minLoss,
-             { g.outRedirectLoss[$0] }) { _ in "ссылается через редирект" }
-        loss("nofollow", "Ссылки с nofollow", "Снимите nofollow или уберите ссылку.", "Nofollow на внутренней ссылке вес не сберегает: доля ссылки пропадает.", pr.leaks.nofollow, min: minLoss,
-             { Double(g.outNofollow[$0]) }) { "ссылок с nofollow: \(g.outNofollow[$0])" }
-        loss("notCrawled", "Адреса вне обхода", "Проверьте, что это за адреса.", "Адреса исключены настройками, не загружены или ведут в петлю.", pr.leaks.notCrawled, min: minLoss,
-             { Double(g.outLost[$0]) }) { "таких ссылок: \(g.outLost[$0])" }
-        loss("external", "Внешние ссылки", "Проверьте ссылки в шапке и подвале.", "Сквозная ссылка на другой сайт забирает долю веса у каждой страницы.", pr.leaks.external, min: minNaturalLoss,
-             { Double(g.outExternal[$0]) }) { "внешних ссылок: \(g.outExternal[$0])" }
+        let broken = g.byWeight.filter(isBroken), brokenShare = weight(broken)
+        if brokenShare >= minLoss {
+            try add("broken", .wasted, "Битые ссылки", "\(pct(brokenShare)) веса", "Исправьте или уберите ссылки.",
+                    "Вес, который уходит на адреса с кодом 4xx, 5xx или без ответа.", share: brokenShare, broken) { n in
+                "\(nodes[n].state == .failed ? "нет ответа" : "код \(nodes[n].status)"), входящих: \(nodes[n].uniqueInlinks)"
+            }
+        }
+        try loss("redirects", "Редиректы", "Поставьте прямые ссылки на конечные страницы.", "В расчёте каждый редирект забирает 10\u{00A0}% веса ссылки.", g.leaks.redirects, min: minLoss,
+                 { $0.redirects }) { _ in "ссылается через редирект" }
+        try loss("nofollow", "Ссылки с nofollow", "Снимите nofollow или уберите ссылку.", "Nofollow на внутренней ссылке вес не сберегает: доля ссылки пропадает.", g.leaks.nofollow, min: minLoss,
+                 { Double($0.nofollow) }) { "ссылок с nofollow: \($0.nofollow)" }
+        try loss("notCrawled", "Адреса вне обхода", "Проверьте, что это за адреса.", "Адреса исключены настройками, не загружены или ведут в петлю.", g.leaks.notCrawled, min: minLoss,
+                 { Double($0.lost) }) { "таких ссылок: \($0.lost)" }
+        try loss("external", "Внешние ссылки", "Проверьте ссылки в шапке и подвале.", "Сквозная ссылка на другой сайт забирает долю веса у каждой страницы.", g.leaks.external, min: minNaturalLoss,
+                 { Double($0.external) }) { "внешних ссылок: \($0.external)" }
         // Ненужные в топе уже названы: вторая подсказка о тех же страницах с тем же советом не нужна.
-        let skip = isBroken.union(excess)
-        let ends = dead.filter { !skip.contains($0) }.sorted(by: byWeight)
-        let endShare = ends.reduce(0) { $0 + pr.weight[$1] } / total
+        let ends = g.byWeight.filter { nodes[$0].outDegree == 0 && !isBroken($0) && !excess.contains($0) }, endShare = weight(ends)
         if endShare >= minNaturalLoss {
-            add("deadEnds", .wasted, "Страницы без ссылок", "\(pct(endShare)) веса", "Добавьте ссылки на раздел и соседние страницы.",
-                "Исходящих ссылок нет, вес дальше не идёт. Файлы и закрытое в robots.txt лучше убрать из меню и подвала.", share: endShare, ends) { n in
-                let p = data.page(g.pages[n])
-                return p?.state == .blockedByRobots ? "закрыта в robots.txt" : p?.isContentPage == true ? "нет ссылок" : "не HTML"
+            try add("deadEnds", .wasted, "Страницы без ссылок", "\(pct(endShare)) веса", "Добавьте ссылки на раздел и соседние страницы.",
+                    "Исходящих ссылок нет, вес дальше не идёт. Файлы и закрытое в robots.txt лучше убрать из меню и подвала.", share: endShare, ends) { n in
+                nodes[n].state == .blockedByRobots ? "закрыта в robots.txt" : nodes[n].isContent ? "нет ссылок" : "не HTML"
             }
         }
 
         // 4. Связи разделов.
-        var heads: [String: Int] = [:]
-        for i in c.nodes.indices {
-            // С параметрами – сортировка или фильтр раздела, а не его главная.
-            guard let url = URLComponents(string: data.url(g.pages[c.nodes[i]])), url.query == nil else { continue }
-            let parts = url.path.split(separator: "/")
-            if parts.count == 1, heads["/\(parts[0])/"] == nil || url.path.hasSuffix("/") { heads["/\(parts[0])/"] = i }
+        let names = g.sections.names
+        func isMissing(_ n: Int) -> Bool { n != Int(g.sections.heads[section(n)]) && !f.linksToHead[n] }
+        var size = [Int](repeating: 0, count: names.count), missing = size
+        for n in indexable {
+            size[section(n)] += 1
+            if isMissing(n) { missing[section(n)] += 1 }
         }
-        let members = Dictionary(grouping: indexable, by: { c.section[$0] }).filter { $0.key != "/" && $0.value.count >= minSection }
-        for (name, list) in members.sorted(by: { $0.value.count != $1.value.count ? $0.value.count > $1.value.count : $0.key < $1.key }) {
-            if let head = heads[name] {
-                let missing = list.filter { $0 != head && !c.outAll[$0].contains(Int32(head)) }
-                if Double(missing.count) >= noHeadShare * Double(list.count) {
-                    add("head \(name)", .sections, "\(name): нет ссылки на раздел", "\(missing.count) из \(count(list.count))",
-                        "Добавьте хлебные крошки или ссылку на раздел.", "Страницы раздела, которые не ссылаются на его главную страницу.", missing.map { c.nodes[$0] }.sorted(by: byWeight)) { _ in "нет ссылки на \(name)" }
-                }
+        let members = names.indices.filter { names[$0] != "/" && size[$0] >= minSection }.sorted { size[$0] != size[$1] ? size[$0] > size[$1] : names[$0] < names[$1] }
+        let headless = Set(members.filter { g.sections.heads[$0] >= 0 && Double(missing[$0]) >= noHeadShare * Double(size[$0]) })
+        // Ссылки на главную сайта (логотип, крошки) разделы не связывают.
+        let isolated = Set(members.filter { s in
+            let all = f.inside[s] + f.outside[s]
+            return members.count > 1 && all >= minSection && Double(f.outside[s]) < isolatedShare * Double(all)
+        })
+        var first: [Int: [Int]] = [:], firstMissing = first
+        for n in g.byWeight where nodes[n].isIndexableContent {
+            let s = section(n)
+            if isolated.contains(s), first[s, default: []].count < pageLimit { first[s, default: []].append(n) }
+            if headless.contains(s), isMissing(n), firstMissing[s, default: []].count < pageLimit { firstMissing[s, default: []].append(n) }
+        }
+        for s in members {
+            let name = names[s]
+            if headless.contains(s) {
+                try add("head \(name)", .sections, "\(name): нет ссылки на раздел", "\(missing[s]) из \(count(size[s]))",
+                        "Добавьте хлебные крошки или ссылку на раздел.", "Страницы раздела, которые не ссылаются на его главную страницу.", firstMissing[s] ?? [], total: missing[s]) { _ in "нет ссылки на \(name)" }
             }
-            // Ссылки на главную сайта (логотип, крошки) разделы не связывают.
-            let set = Set(list)
-            var inside = 0, outside = 0
-            for i in list {
-                for j in c.out[i] where Int(j) != c.root { if c.section[Int(j)] == name { inside += 1 } else { outside += 1 } }
-                for j in c.incoming[i] where Int(j) != c.root && !set.contains(Int(j)) && c.section[Int(j)] != name { outside += 1 }
-            }
-            if members.count > 1, inside + outside >= minSection, Double(outside) < isolatedShare * Double(inside + outside) {
-                add("isolated \(name)", .sections, "\(name): мало связей с другими", "\(outside) из \(inside + outside) ссылок",
-                    "Добавьте ссылки на близкие темы в других разделах.", "Считаются ссылки вне меню. Если разделы разведены намеренно (силосы), оставьте как есть.", list.map { c.nodes[$0] }.sorted(by: byWeight)) { _ in "раздел \(name)" }
+            if isolated.contains(s) {
+                try add("isolated \(name)", .sections, "\(name): мало связей с другими", "\(f.outside[s]) из \(f.inside[s] + f.outside[s]) ссылок",
+                        "Добавьте ссылки на близкие темы в других разделах.", "Считаются ссылки вне меню. Если разделы разведены намеренно (силосы), оставьте как есть.", first[s] ?? [], total: size[s]) { _ in "раздел \(name)" }
             }
         }
         // Потери – от большей к меньшей, в остальных группах порядок задан выше.
@@ -203,14 +202,16 @@ public struct LinkAdvice: Sendable, Identifiable {
     }
 }
 
-/// Структура и подсказки одним проходом: граф ссылок вне меню у них общий.
+/// Структура и подсказки одним проходом: итоги по ссылкам (`LinkFacts`) у них общие.
 public struct LinkInsight: Sendable {
     public var structure: SiteStructure
     public var advice: [LinkAdvice]
 
-    public init?(_ data: CrawlData, _ a: CrawlAnalysis) {
-        guard let g = ContentGraph(data, a) else { return nil }
-        structure = SiteStructure.detect(g, data, a)
-        advice = LinkAdvice.build(g, data, a)
+    /// Первый раз читает все ссылки, дальше – готовые итоги: после смены порогов (`SiteGraph.updated`) – десятые доли секунды.
+    /// nil – нет страниц с кодом 200.
+    public init?(_ g: SiteGraph) throws {
+        guard let f = try g.facts() else { return nil }
+        structure = try SiteStructure.detect(g, f)
+        advice = try LinkAdvice.build(g, f)
     }
 }

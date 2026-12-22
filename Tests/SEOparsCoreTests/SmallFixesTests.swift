@@ -27,12 +27,12 @@ import Testing
     }
 
     /// Путь окна: ошибка до создания файла, сессию можно запустить снова с верным адресом.
-    @Test @MainActor func sessionWithoutHostCreatesNoFile() throws {
+    @Test @MainActor func sessionWithoutHostCreatesNoFile() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-tests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let session = CrawlSession(config: Self.config("http://"))
-        #expect(throws: StoreError.self) { try session.start(in: dir) }
+        await #expect(throws: StoreError.self) { try await session.start(in: dir) }
         #expect(session.canStart && session.fileURL == nil && session.state == .idle)
         #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).isEmpty)
     }
@@ -219,7 +219,7 @@ extension CrawlSessionTests {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-tests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
         let session = CrawlSession(config: cfg, protocolClasses: [StubProtocol.self])
-        try session.start(in: dir)
+        try await session.start(in: dir)
         await session.waitUntilIdle()
         let page = try #require(session.data.pages.first { $0.url == "http://stub.test/" })
         #expect(page.charset == "utf-8")
@@ -244,7 +244,7 @@ extension CrawlSessionTests {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-tests-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
         let session = CrawlSession(config: cfg, protocolClasses: [StubProtocol.self])
-        try session.start(in: dir)
+        try await session.start(in: dir)
         await session.waitUntilIdle()
         let page = try #require(session.data.pages.first { $0.url == "http://stub.test/" })
         #expect(page.html?.titles.first == "Чай улун")

@@ -51,16 +51,21 @@ public final class CrawlResults: @unchecked Sendable {
     public let summary: AnalysisSummary
     /// Почему результатов нет в файле обхода: при следующем открытии они посчитаются заново. nil – сохранены.
     public let notSaved: String?
+    /// Анализа ещё не было (`draft`): есть только то, что записал обходчик.
+    public let isDraft: Bool
     let db: SQLiteDB
     private let temporary: TemporaryFile?
 
-    init(file: URL, summary: AnalysisSummary, temporary: TemporaryFile? = nil, notSaved: String? = nil) throws {
+    init(file: URL, summary: AnalysisSummary, temporary: TemporaryFile? = nil, notSaved: String? = nil, isDraft: Bool = false) throws {
         self.file = file
         self.summary = summary
         self.temporary = temporary
         self.notSaved = notSaved
+        self.isDraft = isDraft
         db = try SQLiteDB(path: file.path, readOnly: true)
+        if isDraft { try db.exec(Self.draftViews) }
         if let temporary {
+            db.attached = temporary
             try db.prepare("ATTACH ? AS results").bind(temporary.url.path).run()
             for t in SchemaV2.resultTables { try db.exec("CREATE TEMP VIEW \(t) AS SELECT * FROM results.\(t)") }
         }
@@ -73,25 +78,48 @@ public final class CrawlResults: @unchecked Sendable {
         return try CrawlResults(file: file, summary: summary)
     }
 
+    /// Обход без результатов анализа – чтобы показать страницы сразу, пока проверки считаются в фоне (P-432): на 500 тысячах страниц это секунды.
+    /// Чего без прохода по ссылкам не узнать – входящие, исходящие, число проблем, – равно -1, глубины и веса нет, проверок нет.
+    /// Пока черновик читают, обход не продолжать: новые страницы сдвинули бы строки.
+    public static func draft(of file: URL, thresholds: Thresholds) throws -> CrawlResults {
+        try CrawlResults(file: file, summary: AnalysisSummary(source: .init(CrawlStore.open(at: file, readOnly: true).db), thresholds: thresholds), isDraft: true)
+    }
+
+    /// Canonical, индексируемость и sitemap – по тем же правилам, что у `StoreAnalyzer`; ссылки страницы читаются, только если они понадобились.
+    private static let draftViews = """
+        CREATE TEMP VIEW facts AS SELECT id, state, status, noindex,
+            (SELECT target FROM links WHERE source = p.id AND kind = \(LinkKind.canonical.rawValue) ORDER BY rowid LIMIT 1) AS canonical_target FROM pages AS p;
+        CREATE TEMP VIEW metrics AS SELECT id, NULL AS depth, -1 AS inlinks, -1 AS unique_inlinks, -1 AS out_internal, -1 AS out_external,
+            0 AS broken_outlinks, 0 AS redirect_outlinks, 0 AS nofollow_outlinks, canonical_target,
+            CASE WHEN state <> 'fetched' THEN state WHEN status BETWEEN 300 AND 399 THEN 'redirect' WHEN status = 429 THEN 'notChecked' WHEN status <> 200 THEN 'status'
+                WHEN noindex THEN 'noindex' WHEN canonical_target <> id THEN 'canonicalized' ELSE 'indexable' END AS indexability,
+            -1 AS issues_count, NULL AS weight, NULL AS weight_rank, 0 AS out_degree, NULL AS near_page, NULL AS near_percent,
+            CASE WHEN id IN (SELECT id FROM sitemap) THEN \(PageFlags.inSitemap.rawValue) ELSE 0 END AS flags FROM facts;
+        CREATE TEMP VIEW issues AS SELECT '' AS issue, 0 AS page WHERE 0;
+        CREATE TEMP VIEW redirects AS SELECT 0 AS id, 0 AS final_id, '' AS final_url, 0 AS final_status, 0 AS hops, 0 AS loop WHERE 0;
+        """
+
     /// Отметка, верная для нынешнего содержимого файла; пороги в ней могут быть другими.
     static func savedSummary(_ store: CrawlStore) throws -> AnalysisSummary? {
-        guard store.schema == SchemaV2.version, let data = try store.meta(AnalysisSummary.key),
-              let summary = try? JSONDecoder().decode(AnalysisSummary.self, from: data),
+        guard let data = try store.meta(AnalysisSummary.key), let summary = try? JSONDecoder().decode(AnalysisSummary.self, from: data),
               summary.source.rules == StoreAnalyzer.rules, try summary.source == AnalysisSummary.Source(store.db) else { return nil }
         return summary
     }
 
     /// Результаты в файле всё те же: после чтения `summary` их мог сменить другой анализ. Вызывать внутри транзакции, на которой будут читать.
     func checkIsCurrent() throws {
-        guard temporary == nil else { return }
+        guard temporary == nil, !isDraft else { return }
         let st = try db.prepare("SELECT value FROM meta WHERE key = ?").bind(AnalysisSummary.key)
         guard try st.step(), let data = st.data(0), try JSONDecoder().decode(AnalysisSummary.self, from: data) == summary else {
             throw StoreError(description: "Результаты анализа в файле обхода сменились, откройте обход заново: \(file.path)")
         }
     }
 
+    /// Удаляет временные базы, которые остались от прошлых запусков. Вызывать при старте приложения.
+    public static func removeLeftovers() { TemporaryFile.removeLeftovers() }
+
     /// Ещё одно соединение с теми же результатами – для другого потока.
-    public func reopen() throws -> CrawlResults { try CrawlResults(file: file, summary: summary, temporary: temporary, notSaved: notSaved) }
+    public func reopen() throws -> CrawlResults { try CrawlResults(file: file, summary: summary, temporary: temporary, notSaved: notSaved, isDraft: isDraft) }
 
     /// Страницы с проблемой по порядку id, порциями: `after` – последний id прошлой порции.
     public func pages(with issue: IssueID, after: Int32 = -1, limit: Int = .max) throws -> [Int32] {
@@ -152,10 +180,22 @@ public final class CrawlResults: @unchecked Sendable {
     }
 }
 
-/// Временная база результатов: живёт, пока жив хоть один читатель.
+/// Временная база результатов: живёт, пока открыто хоть одно соединение с ней (`SQLiteDB.attached`). Раньше удалять нельзя, даже при выходе из приложения: SQLite в macOS следит за
+/// открытым файлом, и любое чтение после удаления – «disk I/O error» (SQLITE_IOERR_VNODE).
 final class TemporaryFile: Sendable {
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-analysis-\(UUID().uuidString).sqlite")
+    private static let prefix = "seopars-results-"
+    /// В имени – номер процесса: по нему видно брошенные.
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(prefix)\(getpid())-\(UUID().uuidString).sqlite")
     deinit { try? FileManager.default.removeItem(at: url) }
+
+    /// При выходе из приложения и после `kill` до `deinit` не доходит, а на 500 тысячах страниц это 100 МБ. База процесса, которого уже нет, никем не
+    /// читается.
+    static func removeLeftovers(in directory: URL = FileManager.default.temporaryDirectory) {
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [] where name.hasPrefix(prefix) {
+            guard let pid = pid_t(name.dropFirst(prefix.count).prefix { $0 != "-" }), kill(pid, 0) != 0, errno == ESRCH else { continue }
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+        }
+    }
 }
 
 extension Indexability {
@@ -180,7 +220,7 @@ extension Indexability {
 }
 
 extension CrawlResults {
-    /// Чем результаты отличаются от `CrawlAnalyzer` на тех же данных: для тестов и `seopars-bench analyze --compare`. Уйдёт вместе с ним (P-432).
+    /// Чем результаты отличаются от `CrawlAnalyzer` на тех же данных: для тестов и `seopars-bench analyze --compare`. Нужно, пока прежний движок – образец для тестов.
     public func differences(from a: CrawlAnalysis, _ data: CrawlData) throws -> [String] {
         var out: [String] = []
         for i in IssueID.allCases {

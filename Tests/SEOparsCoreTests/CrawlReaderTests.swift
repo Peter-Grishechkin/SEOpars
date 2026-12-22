@@ -387,7 +387,7 @@ import Testing
             #expect(o.content == p.data.pages.count(where: \.isContentPage) && o.sitemapURLs == p.data.sitemapIds.count && o.robotsText == p.data.robotsText)
             #expect(o.internalLinks == p.data.links.count { !$0.external && ($0.kind == .anchor || $0.kind == .image) })
             #expect(o.responseMs == p.data.pages.map(\.responseTimeMs).reduce(0, +) / p.data.pages.count)
-            #expect(o.countsWholeText == p.data.countsWholeText && o.contentAreaEmpty == p.data.pages.count { $0.html?.contentAreaIsEmpty == true })
+            #expect(o.countsWholeText == ExportTests.countsWholeText(p.data) && o.contentAreaEmpty == p.data.pages.count { $0.html?.contentAreaIsEmpty == true })
         }
     }
 

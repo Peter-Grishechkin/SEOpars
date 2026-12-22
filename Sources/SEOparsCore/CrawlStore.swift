@@ -12,6 +12,8 @@ private nonisolated(unsafe) let emptyText = UnsafePointer(strdup("")!)
 /// Минимальная обёртка над SQLite.
 final class SQLiteDB {
     private(set) var handle: OpaquePointer?
+    /// Временная база, подключённая к соединению: её файл удалится не раньше, чем оно закроется. Держать её в `CrawlResults` мало: запросы живут дольше.
+    var attached: TemporaryFile?
 
     init(path: String, readOnly: Bool) throws {
         var target = path
@@ -30,6 +32,8 @@ final class SQLiteDB {
         let rc = sqlite3_prepare_v2(handle, "SELECT count(*) FROM sqlite_master", -1, &st, nil) == SQLITE_OK ? sqlite3_step(st) : SQLITE_ERROR
         sqlite3_finalize(st)
         guard rc == SQLITE_ROW else { throw openError(path) }
+        // Нет прав на запись – SQLite молча открывает для чтения, и ошибка всплыла бы только в первой записи.
+        if !readOnly, sqlite3_db_readonly(handle, "main") == 1 { throw StoreError(description: "Файл обхода \(path) доступен только для чтения") }
     }
 
     /// Закрывает соединение (handle = nil, чтобы deinit не закрыл его второй раз) и описывает ошибку.
@@ -45,8 +49,13 @@ final class SQLiteDB {
     /// Переносит всё из -wal в сам файл и обнуляет -wal: после этого копия одного файла полная (P-7).
     func checkpoint() throws {
         guard sqlite3_wal_checkpoint_v2(handle, nil, SQLITE_CHECKPOINT_TRUNCATE, nil, nil) == SQLITE_OK else {
-            throw StoreError(description: "SQLite: \(String(cString: sqlite3_errmsg(handle)))")
+            throw failure()
         }
+    }
+
+    /// Последняя ошибка соединения. С расширенным кодом: по словам «disk I/O error» не понять, что случилось, а кодов у неё три десятка.
+    fileprivate func failure() -> StoreError {
+        StoreError(description: "SQLite: \(String(cString: sqlite3_errmsg(handle))) (\(sqlite3_extended_errcode(handle)))")
     }
 
     deinit { sqlite3_close_v2(handle) }
@@ -63,7 +72,7 @@ final class SQLiteDB {
     func prepare(_ sql: String) throws -> Statement {
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(handle, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            throw StoreError(description: "SQLite: \(String(cString: sqlite3_errmsg(handle)))")
+            throw failure()
         }
         return Statement(stmt, db: self)
     }
@@ -141,7 +150,7 @@ final class Statement {
         switch sqlite3_step(stmt) {
         case SQLITE_ROW: return true
         case SQLITE_DONE: return false
-        default: throw StoreError(description: "SQLite: \(String(cString: sqlite3_errmsg(db.handle)))")
+        default: throw db.failure()
         }
     }
 
@@ -189,23 +198,24 @@ public struct StoredCrawl: Sendable {
     public var sitemapFiles: [SitemapEntry] = []
 }
 
-/// Новое в файле обхода с прошлого чтения: так окно догоняет обходчик (P-428).
-struct StoredChanges: Sendable {
-    /// Адреса по порядку id, начиная с запрошенного.
-    var urls: [String] = []
-    var pages: [PageRecord] = []
-    var links: [LinkRecord] = []
-    /// rowid последней прочитанной ссылки.
-    var lastLinkRow = 0
-    var start: StoredStart?
-}
-
-/// То, что пишется один раз, при подготовке обхода.
+/// Что пишется один раз, при подготовке обхода.
 struct StoredStart: Sendable {
     var startId: Int32?
     var robotsText: String?
     var sitemapIds: [Int32]
     var sitemapFiles: [SitemapEntry]
+}
+
+/// Что нужно обходчику, чтобы продолжить обход: без содержимого страниц и ссылок.
+struct StoredProgress {
+    var startId: Int32?
+    var urls: [String]
+    var crawled: [Int32]
+    var queue: [QueueItem]
+    var sitemapIds: [Int32]
+    var stats: CrawlStats
+    /// Есть страницы, где слова посчитаны по всему тексту: обход начат до области контента (P-5).
+    var hasWholeTextPages: Bool
 }
 
 /// Изменения за один сброс на диск. Применяются одной транзакцией: если приложение упадёт,
@@ -226,22 +236,18 @@ struct StoreWrite {
     }
 }
 
-/// Файл обхода `.seocrawl` (SQLite). Новые обходы – в схеме v2 (`SchemaV2`), файлы старых версий читаются
-/// и продолжаются в своей (`SchemaV1`): различаются только таблица страниц и сохранённый HTML.
+/// Файл обхода `.seocrawl` (SQLite), схема – `SchemaV2`. Файлы 0.9.0 и старше не открываются (решение 2026-12-21).
 public final class CrawlStore: @unchecked Sendable {
     public let fileURL: URL
     let db: SQLiteDB
-    /// 1 – файл версии до P-428, 2 – текущая схема. Больше – файл из более новой версии: `open` его не отдаёт.
-    let schema: Int
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
 
     public static let fileExtension = "seocrawl"
 
-    private init(fileURL: URL, db: SQLiteDB, schema: Int) {
+    private init(fileURL: URL, db: SQLiteDB) {
         self.fileURL = fileURL
         self.db = db
-        self.schema = schema
         encoder.outputFormatting = .withoutEscapingSlashes
     }
 
@@ -249,7 +255,7 @@ public final class CrawlStore: @unchecked Sendable {
 
     public static func create(at url: URL, config: CrawlConfig) throws -> CrawlStore {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let store = CrawlStore(fileURL: url, db: try SQLiteDB(path: url.path, readOnly: false), schema: SchemaV2.version)
+        let store = CrawlStore(fileURL: url, db: try SQLiteDB(path: url.path, readOnly: false))
         try store.db.exec(writerPragmas)
         // Одной транзакцией: файл без версии считался бы старым.
         try store.db.transaction {
@@ -267,38 +273,33 @@ public final class CrawlStore: @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw StoreError(description: "Файл не найден: \(url.path)")
         }
-        let db = try SQLiteDB(path: url.path, readOnly: readOnly)
-        // Версия – до любой записи: файл незнакомой версии остаётся нетронутым.
-        let schema = try schemaVersion(of: db)
-        guard schema <= SchemaV2.version else {
-            throw StoreError(description: "Файл обхода сделан в более новой версии SEOpars (формат \(schema), эта версия читает до \(SchemaV2.version)). "
-                + "Обновите SEOpars, чтобы его открыть: \(url.path)")
-        }
-        if !readOnly {
-            try db.exec(writerPragmas)
-            if schema == 1 { try db.exec(SchemaV1.ddl) }
-            // Сначала без блокировки: во время обхода настройки сохраняются вторым соединением, колонки тогда уже есть.
-            else if try !SchemaV2.missingColumns(db).isEmpty { try db.transaction { try SchemaV2.addMissingColumns(db) } }
-        }
-        return CrawlStore(fileURL: url, db: db, schema: schema)
+        // Версия – до записи и другим соединением: файл, который эта версия не открывает, остаётся нетронутым.
+        let reader = CrawlStore(fileURL: url, db: try SQLiteDB(path: url.path, readOnly: true))
+        try reader.checkVersion()
+        if readOnly { return reader }
+        let store = CrawlStore(fileURL: url, db: try SQLiteDB(path: url.path, readOnly: false))
+        try store.db.exec(writerPragmas)
+        // Сначала без блокировки: во время обхода настройки сохраняются вторым соединением, колонки тогда уже есть.
+        if try !SchemaV2.missingColumns(store.db).isEmpty { try store.db.transaction { try SchemaV2.addMissingColumns(store.db) } }
+        return store
     }
 
-    /// Обходы 0.9.0 и старше (схема v1) не поддерживаются (решение 2026-12-21). Файл открывается только для чтения и не меняется,
-    /// поэтому вызывать до `open` на запись.
-    public static func checkVersion(at url: URL) throws {
-        let store = try open(at: url, readOnly: true)
-        guard store.schema == 1 else { return }
-        // Настроек нет – это не старый обход, а пустой файл или копия без -wal: о них скажет `config()`.
-        _ = try store.config()
-        throw StoreError(description: "Обход сделан в SEOpars 0.9.0 или старше, эта версия такие файлы не открывает: \(url.path)")
+    private func checkVersion() throws {
+        guard let version = try version() else {
+            // Настроек тоже нет – это не старый обход, а пустой файл или копия без -wal: о них скажет `config()`.
+            _ = try config()
+            throw StoreError(description: "Обход сделан в SEOpars 0.9.0 или старше, эта версия такие файлы не открывает: \(fileURL.path)")
+        }
+        guard version <= SchemaV2.version else {
+            throw StoreError(description: "Файл обхода сделан в более новой версии SEOpars (формат \(version), эта версия читает до \(SchemaV2.version)). "
+                + "Обновите SEOpars, чтобы его открыть: \(fileURL.path)")
+        }
     }
 
-    /// Версии в файле нет – формат v1. Таблицы `meta` нет в пустом файле и в копии без -wal: об этом скажет `load()`.
-    private static func schemaVersion(of db: SQLiteDB) throws -> Int {
-        guard try db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").step() else { return 1 }
-        let st = try db.prepare("SELECT value FROM meta WHERE key = 'schema'")
-        guard try st.step() else { return 1 }
-        let value = st.data(0).map { String(decoding: $0, as: UTF8.self) } ?? ""
+    /// Версия схемы; nil – в файле её нет: он сделан в 0.9.0 или старше, пуст или скопирован без -wal.
+    private func version() throws -> Int? {
+        guard try db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta'").step(), let data = try meta("schema") else { return nil }
+        let value = String(decoding: data, as: UTF8.self)
         guard let version = Int(value), version >= 2 else { throw StoreError(description: "Неизвестная версия формата файла обхода: «\(value)»") }
         return version
     }
@@ -370,11 +371,6 @@ public final class CrawlStore: @unchecked Sendable {
     }
 
     private func insert(_ pages: [PageRecord]) throws {
-        if schema == 1 {
-            let st = try db.prepare("INSERT OR REPLACE INTO pages(id, record) VALUES(?, ?)")
-            for p in pages { try st.bind(p.id, try encoder.encode(p)).run() }
-            return
-        }
         let preset = try config().userAgentPreset
         var st: Statement?
         for p in pages {
@@ -388,7 +384,7 @@ public final class CrawlStore: @unchecked Sendable {
 
     // MARK: - Чтение
 
-    func config() throws -> CrawlConfig {
+    public func config() throws -> CrawlConfig {
         let data: Data?
         do { data = try meta("config") } catch {
             // Так выглядит копия обхода до P-7, у которого данные остались в -wal.
@@ -399,7 +395,7 @@ public final class CrawlStore: @unchecked Sendable {
         return try decoder.decode(CrawlConfig.self, from: data)
     }
 
-    private func state() throws -> CrawlState {
+    func state() throws -> CrawlState {
         try meta("state").flatMap { CrawlState(rawValue: String(decoding: $0, as: UTF8.self)) } ?? .idle
     }
 
@@ -407,13 +403,12 @@ public final class CrawlStore: @unchecked Sendable {
         try meta("createdAt").flatMap { Double(String(decoding: $0, as: UTF8.self)) }.map { Date(timeIntervalSince1970: $0) } ?? Date()
     }
 
-    /// Адреса по порядку id, начиная с `first`. id выдаются подряд с нуля; на случай дыр – пустые строки.
-    public func urls(from first: Int = 0) throws -> [String] {
+    /// Адреса по порядку id. id выдаются подряд с нуля; на случай дыр – пустые строки.
+    public func urls() throws -> [String] {
         var urls: [String] = []
-        let st = try db.prepare("SELECT id, url FROM urls WHERE id >= ? ORDER BY id").bind(first)
+        let st = try db.prepare("SELECT id, url FROM urls ORDER BY id")
         while try st.step() {
-            let i = st.int(0) - first
-            while urls.count < i { urls.append("") }
+            while urls.count < st.int(0) { urls.append("") }
             urls.append(st.string(1) ?? "")
         }
         return urls
@@ -421,89 +416,106 @@ public final class CrawlStore: @unchecked Sendable {
 
     /// Все страницы по порядку id или только указанные, в их порядке.
     public func pages(_ ids: [Int32]? = nil) throws -> [PageRecord] {
-        let st = try db.prepare((schema == 1 ? "SELECT record FROM pages" : "SELECT pages.*, urls.url FROM pages LEFT JOIN urls USING(id)")
-            + (ids == nil ? " ORDER BY id" : " WHERE id = ?"))
+        let st = try db.prepare("SELECT pages.*, urls.url FROM pages LEFT JOIN urls USING(id)" + (ids == nil ? " ORDER BY id" : " WHERE id = ?"))
         let row = NamedRow(st)
-        func page() throws -> PageRecord {
-            if schema == 1 { return try decoder.decode(PageRecord.self, from: st.data(0) ?? Data()) }
-            return try SchemaV2.page(row, decoder: decoder)
-        }
         var pages: [PageRecord] = []
         if let ids {
             for id in ids {
                 guard try st.bind(id).step() else { throw StoreError(description: "В файле обхода нет страницы \(id)") }
-                pages.append(try page())
+                pages.append(try SchemaV2.page(row, decoder: decoder))
             }
         } else {
-            while try st.step() {
-                // Нечитаемую запись старого файла пропускаем, как раньше.
-                if schema == 1 { if let p = try? page() { pages.append(p) } } else { pages.append(try page()) }
-            }
+            while try st.step() { pages.append(try SchemaV2.page(row, decoder: decoder)) }
         }
         return pages
     }
 
     /// Ссылки в порядке записи: rowid только растёт, ссылки не удаляются.
-    public func links(after row: Int = 0) throws -> (links: [LinkRecord], last: Int) {
+    public func links() throws -> [LinkRecord] {
         var links: [LinkRecord] = []
-        var last = row
-        let st = try db.prepare("SELECT source, target, anchor, rel, kind, zone, external, rowid FROM links WHERE rowid > ? ORDER BY rowid").bind(row)
+        let st = try db.prepare("SELECT source, target, anchor, rel, kind, zone, external FROM links ORDER BY rowid")
         while try st.step() {
             links.append(LinkRecord(
                 source: Int32(st.int(0)), target: Int32(st.int(1)), anchor: st.string(2) ?? "",
                 rel: RelFlags(rawValue: UInt8(st.int(3))), kind: LinkKind(rawValue: UInt8(st.int(4))) ?? .anchor,
                 zone: LinkZone(rawValue: UInt8(st.int(5))) ?? .other, external: st.int(6) != 0
             ))
-            last = st.int(7)
         }
-        return (links, last)
+        return links
     }
 
-    func lastLinkRow() throws -> Int {
-        let st = try db.prepare("SELECT MAX(rowid) FROM links")
+    private func number(_ sql: String) throws -> Int {
+        let st = try db.prepare(sql)
         return try st.step() ? st.int(0) : 0
     }
 
+    func lastLinkRow() throws -> Int { try number("SELECT MAX(rowid) FROM links") }
+
+    private func ids(_ table: String) throws -> [Int32] {
+        var ids: [Int32] = []
+        let st = try db.prepare("SELECT id FROM \(table)")
+        while try st.step() { ids.append(Int32(st.int(0))) }
+        return ids
+    }
+
+    func startId() throws -> Int32? { try meta("startId").flatMap { Int32(String(decoding: $0, as: UTF8.self)) } }
+    /// Стартовый адрес, как его обошли; пусто – обход ещё не подготовлен.
+    func startURL() throws -> String {
+        let st = try db.prepare("SELECT url FROM urls WHERE id = ?").bind(try startId())
+        return try st.step() ? st.string(0) ?? "" : ""
+    }
+    func robotsText() throws -> String? { try meta("robots").map { String(decoding: $0, as: UTF8.self) } }
+
     private func start() throws -> StoredStart {
-        var start = StoredStart(
-            startId: try meta("startId").flatMap { Int32(String(decoding: $0, as: UTF8.self)) },
-            robotsText: try meta("robots").map { String(decoding: $0, as: UTF8.self) }, sitemapIds: [], sitemapFiles: [])
-        let ss = try db.prepare("SELECT id FROM sitemap")
-        while try ss.step() { start.sitemapIds.append(Int32(ss.int(0))) }
-        // Таблицы нет в файлах старше 2026-11-12, а только для чтения она не создаётся (`report`): тогда пусто.
-        if let fs = try? db.prepare("SELECT id, file FROM sitemap_files ORDER BY rowid") {
-            while try fs.step() { start.sitemapFiles.append(SitemapEntry(id: Int32(fs.int(0)), file: fs.string(1) ?? "")) }
-        }
+        var start = StoredStart(startId: try startId(), robotsText: try robotsText(), sitemapIds: try ids("sitemap"), sitemapFiles: [])
+        let fs = try db.prepare("SELECT id, file FROM sitemap_files ORDER BY rowid")
+        while try fs.step() { start.sitemapFiles.append(SitemapEntry(id: Int32(fs.int(0)), file: fs.string(1) ?? "")) }
         return start
     }
 
-    /// Новое в файле одним снимком: ссылка не может прийти раньше своего адреса, даже если обходчик как раз пишет.
-    func changes(urlsFrom first: Int, pages ids: [Int32], linksAfter row: Int, withStart: Bool) throws -> StoredChanges {
-        try db.exec("BEGIN")
-        defer { try? db.exec("COMMIT") }
-        let (links, last) = try links(after: row)
-        return StoredChanges(urls: try urls(from: first), pages: try pages(ids), links: links, lastLinkRow: last, start: withStart ? try start() : nil)
-    }
-
-    public func load() throws -> StoredCrawl {
-        let config = try config()
-        let start = try start()
+    private func queue() throws -> [QueueItem] {
         var queue: [QueueItem] = []
         let qs = try db.prepare("SELECT id, depth, priority, seq FROM queue ORDER BY priority, seq")
-        while try qs.step() {
-            queue.append(QueueItem(id: Int32(qs.int(0)), depth: qs.int(1), priority: qs.int(2), seq: qs.int(3)))
-        }
-        return StoredCrawl(config: config, state: try state(), createdAt: try createdAt(), startId: start.startId, robotsText: start.robotsText,
-                           urls: try urls(), pages: try pages(), links: try links().links, queue: queue,
-                           sitemapIds: start.sitemapIds, sitemapFiles: start.sitemapFiles)
+        while try qs.step() { queue.append(QueueItem(id: Int32(qs.int(0)), depth: qs.int(1), priority: qs.int(2), seq: qs.int(3))) }
+        return queue
     }
 
-    /// Исходный код, сохранённый во время обхода: есть только в файлах версий до P-425.
-    public func html(for id: Int32) -> String? {
-        guard schema == 1, let st = try? db.prepare("SELECT html FROM pages WHERE id = ?").bind(id),
-              (try? st.step()) == true, let blob = st.data(0),
-              let raw = try? (blob as NSData).decompressed(using: .lzfse) as Data else { return nil }
-        return String(decoding: raw, as: UTF8.self)
+    /// Весь обход в память. Окну и CLI не нужен: только вкладке «Граф», тестам и стенду.
+    public func load() throws -> StoredCrawl {
+        // Одним снимком: обходчик может в это время писать.
+        try db.exec("BEGIN")
+        defer { try? db.exec("COMMIT") }
+        let start = try start()
+        return StoredCrawl(config: try config(), state: try state(), createdAt: try createdAt(), startId: start.startId, robotsText: start.robotsText,
+                           urls: try urls(), pages: try pages(), links: try links(), queue: try queue(), sitemapIds: start.sitemapIds, sitemapFiles: start.sitemapFiles)
+    }
+
+    /// Адресов, которые ещё предстоит обойти.
+    public func queueCount() throws -> Int { try number("SELECT COUNT(*) FROM queue WHERE id NOT IN (SELECT id FROM pages)") }
+
+    /// Счётчики обхода по записанным страницам. Адрес и заголовки берутся только у отказов и редиректов – на них смотрит подсказка про защиту от
+    /// роботов (P-765), а разбирать заголовки каждой страницы дольше всего остального.
+    public func stats() throws -> CrawlStats {
+        var stats = CrawlStats()
+        let st = try db.prepare("""
+            SELECT state, status, CASE WHEN special THEN (SELECT url FROM urls WHERE urls.id = p.id) END, CASE WHEN special THEN redirect_url END,
+            CASE WHEN special THEN headers END FROM (SELECT *, status IN (403, 429, 503) OR status BETWEEN 300 AND 399 AS special FROM pages) AS p
+            """)
+        while try st.step() {
+            var p = PageRecord(id: 0, url: st.string(2) ?? "", state: st.string(0).flatMap(PageState.init(rawValue:)) ?? .failed)
+            p.statusCode = st.int(1)
+            p.redirectURL = st.string(3)
+            p.headers = try st.data(4).map { try decoder.decode([String: String].self, from: $0) } ?? [:]
+            stats.add(p)
+        }
+        stats.queued = try queueCount()
+        return stats
+    }
+
+    func progress() throws -> StoredProgress {
+        StoredProgress(startId: try startId(), urls: try urls(), crawled: try ids("pages"), queue: try queue(), sitemapIds: try ids("sitemap"),
+                       stats: try stats(),
+                       hasWholeTextPages: try number("SELECT EXISTS(SELECT 1 FROM pages WHERE word_count IS NOT NULL AND total_words IS NULL)") != 0)
     }
 
     /// Краткие сведения для списка обходов.
@@ -513,6 +525,8 @@ public final class CrawlStore: @unchecked Sendable {
         public var createdAt: Date
         public var pages: Int
         public var state: CrawlState
+        /// Файл 0.9.0 или старше: в списке он есть, но не открывается.
+        public var isOutdated = false
     }
 
     /// Нечитаемый файл в список обходов не попадает.
@@ -520,14 +534,19 @@ public final class CrawlStore: @unchecked Sendable {
         try? readSummary(at: url)
     }
 
-    /// Версию схемы не проверяет: обход из более новой версии SEOpars виден в списке, а при открытии будет понятная ошибка.
+    /// Обход, который эта версия не открывает, в списке виден: иначе он выглядел бы пропавшим.
     private static func readSummary(at url: URL) throws -> Summary {
-        let db = try SQLiteDB(path: url.path, readOnly: true)
-        let store = CrawlStore(fileURL: url, db: db, schema: try schemaVersion(of: db))
-        let cfg = try store.config()
-        var count = 0
-        if let st = try? db.prepare("SELECT COUNT(*) FROM pages"), try st.step() { count = st.int(0) }
-        let start = cfg.mode == .list ? (cfg.listURLs.first ?? "Список URL") : cfg.startURL
-        return Summary(fileURL: url, startURL: start, createdAt: try store.createdAt(), pages: count, state: try store.state())
+        let store = CrawlStore(fileURL: url, db: try SQLiteDB(path: url.path, readOnly: true))
+        let cfg = try store.config(), state = try store.state()
+        return Summary(fileURL: url, startURL: cfg.mode == .list ? (cfg.listURLs.first ?? "Список URL") : cfg.startURL, createdAt: try store.createdAt(),
+                       pages: try store.pageCount(state), state: state, isOutdated: try store.version() == nil)
+    }
+
+    /// Число страниц для списка. Счёт по таблице читает её всю, на 500 тысячах страниц – до полутора секунд (P-747-23), поэтому у стоящего обхода,
+    /// где после анализа не прибавилось ссылок, оно берётся из отметки анализа.
+    private func pageCount(_ state: CrawlState) throws -> Int {
+        if !state.isActive, let data = try meta(AnalysisSummary.key), let summary = try? decoder.decode(AnalysisSummary.self, from: data),
+           summary.source.lastLink == (try lastLinkRow()) { return summary.pages }
+        return try number("SELECT COUNT(*) FROM pages")
     }
 }

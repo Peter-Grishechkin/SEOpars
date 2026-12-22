@@ -365,6 +365,8 @@ final class CSVFile {
     }
 
     private func flush() throws {
+        // Выгрузку отменили.
+        try Task.checkCancellation()
         try handle.write(contentsOf: buf)
         buf.removeAll(keepingCapacity: true)
     }

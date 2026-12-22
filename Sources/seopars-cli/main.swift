@@ -140,7 +140,7 @@ func runCrawler(_ crawler: Crawler) async {
             if !batch.state.isActive, batch.state != .idle { break }
         }
     }
-    await crawler.start()
+    if let problem = await crawler.start() { fail(problem) }
     await crawler.waitUntilIdle()
     await printer.value
 }
@@ -254,22 +254,22 @@ do {
         let headers = headerOptions()
         guard let path = positional() else { fail("Не указан файл.\(helpHint)") }
         let file = URL(fileURLWithPath: path)
-        try CrawlStore.checkVersion(at: file)
         let store = try CrawlStore.open(at: file)
-        var stored = try store.load()
+        var cfg = try store.config()
         // Скорость можно сменить: например, после совета снизить её из-за ответов 429 (P-4). Заголовок – добавить: владелец сайта
         // дал доступ, когда обход уже упёрся в защиту (P-23).
-        let newHeaders = headers.keys.sorted().filter { name in !stored.config.customHeaders.contains { $0.name.lowercased() == name.lowercased() } }
-        stored.config.customHeaders += newHeaders.map { CustomHeader(name: $0) }
+        let newHeaders = headers.keys.sorted().filter { name in !cfg.customHeaders.contains { $0.name.lowercased() == name.lowercased() } }
+        cfg.customHeaders += newHeaders.map { CustomHeader(name: $0) }
         let vault = MemoryVault(headers, fallback: KeychainVault())
-        if let problem = Crawler.accessProblem(stored.config, vault: vault) { fail(problem) }
+        if let problem = Crawler.accessProblem(cfg, vault: vault) { fail(problem) }
         if delay != nil || threads != nil || !newHeaders.isEmpty {
-            if let delay { stored.config.delayMs = delay }
-            if let threads { stored.config.concurrency = threads }
-            try store.saveConfig(stored.config)
+            if let delay { cfg.delayMs = delay }
+            if let threads { cfg.concurrency = threads }
+            try store.saveConfig(cfg)
         }
-        print("Продолжаю: \(stored.pages.count) страниц уже обойдено, в очереди \(stored.queue.filter { !Set(stored.pages.map(\.id)).contains($0.id) }.count)")
-        await runCrawler(Crawler(config: stored.config, store: store, restored: stored, headerVault: vault))
+        let stats = try store.stats()
+        print("Продолжаю: \(stats.crawled) страниц уже обойдено, в очереди \(stats.queued)")
+        await runCrawler(Crawler(config: cfg, store: store, resuming: true, headerVault: vault))
         try report(file, csvDir: csv, afterCrawl: true)
 
     case "report":

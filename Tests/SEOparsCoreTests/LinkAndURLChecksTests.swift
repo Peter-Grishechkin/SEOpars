@@ -299,9 +299,9 @@ extension CrawlSessionTests {
         #expect(try columns() == bare)
 
         // На запись: колонки появляются один раз, обход продолжается, новые страницы проверяются, старые молчат.
-        for _ in 1...2 { #expect(try CrawlStore.open(at: file).schema == 2) }
+        for _ in 1...2 { _ = try CrawlStore.open(at: file) }
         #expect(try columns() == all)
-        let session = try CrawlSession.open(file, protocolClasses: [StubProtocol.self])
+        let session = try await CrawlSession.open(file, protocolClasses: [StubProtocol.self])
         #expect(session.canResume)
         session.resume()
         await session.waitUntilIdle()

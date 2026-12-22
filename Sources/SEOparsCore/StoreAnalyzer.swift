@@ -3,38 +3,44 @@ import Foundation
 /// Независимые куски работы на нескольких потоках.
 enum Parallel {
     static func map<T>(_ count: Int, threads: Int, _ body: @Sendable (Int) -> T) -> [T] {
-        // Без ошибок `run` не бросает.
-        try! run(count, threads: threads, { Results<T>() }) { r, i in r.items.append((i, body(i))) }
+        // Без ошибок и без отмены `run` не бросает.
+        try! run(count, threads: threads, cancellable: false, { Results<T>() }) { r, i in r.items.append((i, body(i))) }
             .flatMap(\.items).sorted { $0.0 < $1.0 }.map(\.1)
     }
 
     private final class Results<T> { var items: [(Int, T)] = [] }
 
     /// Каждый поток получает своего работника от `make` (соединение с файлом, счётчики) и берёт следующий свободный кусок.
-    /// Первая ошибка останавливает всех.
-    static func run<W>(_ count: Int, threads: Int, _ make: @Sendable () throws -> W, _ body: @Sendable (W, Int) throws -> Void) throws -> [W] {
-        let lock = NSLock()
-        nonisolated(unsafe) var next = 0
-        nonisolated(unsafe) var failure: (any Error)?
-        nonisolated(unsafe) var workers: [W] = []
-        DispatchQueue.concurrentPerform(iterations: max(1, min(threads, count))) { _ in
-            do {
-                let w = try make()
-                while true {
-                    let i = lock.withLock { () -> Int in
-                        defer { next += 1 }
-                        return failure == nil ? next : count
+    /// Первая ошибка останавливает всех, отмена задачи – тоже, на границе куска.
+    static func run<W>(_ count: Int, threads: Int, cancellable: Bool = true, _ make: @Sendable () throws -> W,
+                       _ body: @Sendable (W, Int) throws -> Void) throws -> [W] {
+        try withUnsafeCurrentTask { task in
+            // В потоках `concurrentPerform` задачи нет, а спросить об отмене эту можно из любого.
+            nonisolated(unsafe) let task = cancellable ? task : nil
+            let lock = NSLock()
+            nonisolated(unsafe) var next = 0
+            nonisolated(unsafe) var failure: (any Error)?
+            nonisolated(unsafe) var workers: [W] = []
+            DispatchQueue.concurrentPerform(iterations: max(1, min(threads, count))) { _ in
+                do {
+                    let w = try make()
+                    while true {
+                        let i = lock.withLock { () -> Int in
+                            defer { next += 1 }
+                            return failure == nil ? next : count
+                        }
+                        guard i < count else { break }
+                        if task?.isCancelled == true { throw CancellationError() }
+                        try autoreleasepool { try body(w, i) }
                     }
-                    guard i < count else { break }
-                    try autoreleasepool { try body(w, i) }
+                    lock.withLock { workers.append(w) }
+                } catch {
+                    lock.withLock { failure = failure ?? error }
                 }
-                lock.withLock { workers.append(w) }
-            } catch {
-                lock.withLock { failure = failure ?? error }
             }
+            if let failure { throw failure }
+            return workers
         }
-        if let failure { throw failure }
-        return workers
     }
 }
 
@@ -51,6 +57,8 @@ public enum StoreAnalyzer {
     ///
     /// Если в файле есть верные результаты с другими порогами, ссылки и граф заново не читаются. Исключение – список
     /// неинформативных анкоров.
+    ///
+    /// Отмена задачи останавливает расчёт, но не запись: начатая доходит до конца.
     /// - Parameters:
     ///   - thresholds: по умолчанию – из файла.
     ///   - preliminary: обход ещё идёт. Файл не меняется, запись обходчика не ждёт; страницы, записанные во время анализа, в него не входят.
@@ -77,6 +85,7 @@ public enum StoreAnalyzer {
                         onStage: ((String, Duration) -> Void)? = nil, sizes: Sizes, afterPortion: () throws -> Void) throws -> CrawlResults {
         let run = try AnalysisRun(file, thresholds: thresholds, threads: threads, sizes: sizes, onStage: onStage)
         try run.compute(fresh: fresh)
+        try Task.checkCancellation()
         var problem = "обход ещё идёт"
         if !preliminary {
             do {
@@ -111,7 +120,7 @@ final class SystemMemory: @unchecked Sendable {
 }
 
 /// Массив постоянного размера, который заполняют несколько потоков: каждый – свои ячейки.
-private final class Slots<T>: @unchecked Sendable {
+final class Slots<T>: @unchecked Sendable {
     private let memory: SystemMemory
     private let p: UnsafeMutableBufferPointer<T>
     init(_ count: Int, _ value: T) {
@@ -149,7 +158,7 @@ private struct Metric {
 }
 
 /// Рёбра графа блоками по 4 МБ: общий массив рос бы удвоением, и в пике память занимали бы обе копии.
-private final class EdgeBlocks {
+final class EdgeBlocks {
     private var blocks: [SystemMemory] = []
     private var free = UnsafeMutableBufferPointer<UInt32>(start: nil, count: 0)
 
@@ -190,10 +199,9 @@ private final class AnalysisRun: @unchecked Sendable {
 
     init(_ file: URL, thresholds: Thresholds?, threads: Int, sizes: StoreAnalyzer.Sizes, onStage: ((String, Duration) -> Void)?) throws {
         path = file.path
-        try CrawlStore.checkVersion(at: file)
         store = try CrawlStore.open(at: file, readOnly: true)
         config = try store.config()
-        startId = try store.meta("startId").flatMap { Int32(String(decoding: $0, as: UTF8.self)) }
+        startId = try store.startId()
         self.threads = max(1, threads)
         self.sizes = sizes
         self.onStage = onStage
