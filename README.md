@@ -298,3 +298,5 @@ build/seopars-cli crawl https://stand.example.ru/ --user demo --no-robots --csv 
 ## Автор
 
 Пётр Гришечкин, SEO-специалист. О SEO, AI и своих инструментах, включая SEOpars, пишу в Telegram-канале [«Разум Петра (SEO, AI и около)»](https://t.me/seo_and_sem). Контакты для вопросов и договорённостей о коммерческом использовании — в закрепе канала. В приложении канал открывается из меню «Справка».
+
+Страница проекта: [SEOpars – SEO-парсер сайта для Mac](https://grish.me/proekty/seopars/?utm_source=github&utm_medium=social&utm_campaign=readme)
