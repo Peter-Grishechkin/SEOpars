@@ -20,6 +20,8 @@ public final class RowList<Row: Identifiable & Sendable> where Row.ID: Sendable 
     public typealias Load = @Sendable ([Row.ID]) async throws -> [Row]
 
     public private(set) var ids: [Row.ID] = []
+    /// Сколько строк под запросом всего. Больше, чем в списке, – в нём только первые.
+    public private(set) var matched = 0
     /// Идёт смена списка: сортировка и фильтр на сотнях тысяч страниц занимают до секунды, прежний список всё это время на месте.
     public private(set) var isUpdating = false
     /// Почему не прочитались список или строки. Следующая удача сбрасывает.
@@ -53,33 +55,42 @@ public final class RowList<Row: Identifiable & Sendable> where Row.ID: Sendable 
     /// `query` – фильтр, поиск и сортировка. Тот же запрос – обновились данные (идёт обход), и на экране остаётся та же страница, сколько бы строк
     /// ни добавилось над ней. Другой запрос – таблица переходит в начало.
     public func show(for query: some Hashable & Sendable, order: @Sendable () async throws -> [Row.ID], load: @escaping Load) async {
+        await replace(for: query) {
+            let ids = try await order()
+            return (ids, ids.count, load)
+        }
+    }
+
+    /// То же, когда строки читаются сразу, а показываются только первые: «Ссылки» и вкладки инспектора. `matched` – сколько их всего.
+    public func show(for query: some Hashable & Sendable, first: @Sendable () async throws -> (rows: [Row], matched: Int)) async {
+        await replace(for: query) {
+            let (rows, matched) = try await first(), byId = Dictionary(rows.map { ($0.id, $0) }) { a, _ in a }
+            return (rows.map(\.id), matched, { ids in ids.compactMap { byId[$0] } })
+        }
+    }
+
+    private func replace(for query: some Hashable & Sendable, with read: @Sendable () async throws -> (ids: [Row.ID], matched: Int, load: Load)) async {
         lastShow += 1
         let show = lastShow
         isUpdating = true
         defer { if show == lastShow { isUpdating = false } }
         do {
-            let new = try await order()
+            let (new, matched, load) = try await read()
             try stop(unless: show)
             let first = place(in: new, query)
             let rows = new.isEmpty ? [] : try await load(Array(new[first..<min(new.count, first + block)]))
             try stop(unless: show)
             // Пока строки читались, таблицу могли прокрутить.
             let from = visible.lowerBound, to = place(in: new, query)
-            (ids, self.load, self.query, version, error) = (new, load, AnyHashable(query), show, nil)
+            (ids, self.matched, self.load, self.query, version, error) = (new, matched, load, AnyHashable(query), show, nil)
             store(rows, asked: rows.map(\.id), show)
             visible = min(to, new.count)..<min(to + visible.count, new.count)
             table?.listReplaced(from: from, to: to)
             loadNext()
         } catch is CancellationError {
         } catch {
-            if show == lastShow { self.error = error }
+            if show == lastShow, !Task.isCancelled { self.error = error }
         }
-    }
-
-    /// Готовые строки: «Ссылки» (первые 5 000) и вкладки инспектора.
-    public func show(_ rows: [Row], for query: some Hashable & Sendable) async {
-        let byId = Dictionary(rows.map { ($0.id, $0) }) { a, _ in a }
-        await show(for: query, order: { rows.map(\.id) }) { ids in ids.compactMap { byId[$0] } }
     }
 
     private func stop(unless show: Int) throws {

@@ -486,6 +486,7 @@ public enum Punycode {
         }.joined(separator: ".")
     }
 
+    /// nil – не punycode или числа в нём переполняются (RFC 3492, 6.4): домен из чужой ссылки бывает любым (P-747-31).
     public static func decode(_ input: String) -> String? {
         let base = 36, tMin = 1, tMax = 26, skew = 38, damp = 700
         var n = 128, i = 0, bias = 72
@@ -522,9 +523,11 @@ public enum Punycode {
                 default: return nil
                 }
                 i += digit * w
+                guard i <= Int(Int32.max) else { return nil }
                 let t = k <= bias ? tMin : (k >= bias + tMax ? tMax : k - bias)
                 if digit < t { break }
                 w *= base - t
+                guard w <= Int(Int32.max) else { return nil }
                 k += base
             }
             bias = adapt(i - oldI, output.count + 1, oldI == 0)

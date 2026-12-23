@@ -158,7 +158,7 @@ public struct LinkAdvice: Sendable, Identifiable {
         if endShare >= minNaturalLoss {
             try add("deadEnds", .wasted, "Страницы без ссылок", "\(pct(endShare)) веса", "Добавьте ссылки на раздел и соседние страницы.",
                     "Исходящих ссылок нет, вес дальше не идёт. Файлы и закрытое в robots.txt лучше убрать из меню и подвала.", share: endShare, ends) { n in
-                nodes[n].state == .blockedByRobots ? "закрыта в robots.txt" : nodes[n].isContent ? "нет ссылок" : "не HTML"
+                nodes[n].indexability == .blockedByRobots ? "закрыта в robots.txt" : nodes[n].isContent ? "нет ссылок" : "не HTML"
             }
         }
 

@@ -151,6 +151,24 @@ public enum UserAgentPreset: String, Codable, Sendable, CaseIterable {
     }
 }
 
+/// Как обход относится к запретам robots.txt (P-747-32).
+public enum RobotsMode: String, Codable, Sendable, CaseIterable {
+    /// Закрытые адреса не загружаются.
+    case respect
+    /// Загружается всё, пометок нет.
+    case ignore
+    /// Загружается всё, у закрытой страницы записано её правило.
+    case warn
+
+    public var title: String {
+        switch self {
+        case .respect: "Соблюдать"
+        case .ignore: "Игнорировать"
+        case .warn: "Игнорировать, но предупреждать"
+        }
+    }
+}
+
 public struct CrawlConfig: Codable, Sendable, Equatable {
     public var startURL: String = ""
     public var mode: CrawlMode = .spider
@@ -169,7 +187,10 @@ public struct CrawlConfig: Codable, Sendable, Equatable {
     public var login = ""
     /// Cookie живут в памяти, пока открыт обход, и в файл не пишутся.
     public var acceptCookies = false
-    public var respectRobots = true
+    public var robotsMode = RobotsMode.respect { didSet { respectRobots = robotsMode == .respect } }
+    /// Прежний переключатель – только для файла и черновика: 0.15 и старше читают его, а о режимах не знают. Без него они продолжили бы обход
+    /// «Игнорировать» с соблюдением robots.txt.
+    public private(set) var respectRobots = true
     public var useSitemap = true
     /// Пусто — sitemap из robots.txt или /sitemap.xml.
     public var sitemapURL = ""
@@ -224,7 +245,10 @@ public struct CrawlConfig: Codable, Sendable, Equatable {
         customHeaders = try c.decodeIfPresent([CustomHeader].self, forKey: .customHeaders) ?? d.customHeaders
         login = try c.decodeIfPresent(String.self, forKey: .login) ?? d.login
         acceptCookies = try c.decodeIfPresent(Bool.self, forKey: .acceptCookies) ?? d.acceptCookies
-        respectRobots = try c.decodeIfPresent(Bool.self, forKey: .respectRobots) ?? d.respectRobots
+        // Наблюдатель свойства внутри init не срабатывает, поэтому прежний ключ – отдельной строкой.
+        robotsMode = try c.decodeIfPresent(RobotsMode.self, forKey: .robotsMode)
+            ?? (c.decodeIfPresent(Bool.self, forKey: .respectRobots) ?? d.respectRobots ? .respect : .ignore)
+        respectRobots = robotsMode == .respect
         useSitemap = try c.decodeIfPresent(Bool.self, forKey: .useSitemap) ?? d.useSitemap
         sitemapURL = try c.decodeIfPresent(String.self, forKey: .sitemapURL) ?? d.sitemapURL
         crawlSitemapURLs = try c.decodeIfPresent(Bool.self, forKey: .crawlSitemapURLs) ?? d.crawlSitemapURLs
@@ -264,7 +288,7 @@ public struct ImageAltSample: Codable, Sendable, Hashable {
     public var length: Int
 }
 
-public enum LinkKind: UInt8, Codable, Sendable, CaseIterable {
+public enum LinkKind: UInt8, Sendable, CaseIterable {
     /// `hreflang` — `<link rel="alternate" hreflang>`, в анкоре код языка (№ 101).
     case anchor = 0, image = 1, canonical = 2, redirect = 3, hreflang = 4
     public var title: String {
@@ -338,7 +362,7 @@ public enum LinkZone: UInt8, Codable, Sendable, CaseIterable {
     }
 }
 
-public struct RelFlags: OptionSet, Codable, Sendable, Hashable {
+public struct RelFlags: OptionSet, Sendable, Hashable {
     public let rawValue: UInt8
     public init(rawValue: UInt8) { self.rawValue = rawValue }
     public static let nofollow = RelFlags(rawValue: 1)
@@ -397,7 +421,7 @@ public struct FragmentLink: Codable, Sendable, Hashable {
 }
 
 /// Результат разбора HTML.
-public struct HTMLInfo: Codable, Sendable, Equatable {
+public struct HTMLInfo: Sendable, Equatable {
     public var titles: [String] = []
     public var descriptions: [String] = []
     public var keywords: String?
@@ -474,57 +498,6 @@ public struct HTMLInfo: Codable, Sendable, Equatable {
 
     public init() {}
 
-    // Полей становится больше, а записи страниц в старых обходах без них: ключа нет — значение по умолчанию.
-    // Без этого `CrawlStore.load()` молча пропустил бы такие страницы.
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        titles = try c.decodeIfPresent([String].self, forKey: .titles) ?? []
-        descriptions = try c.decodeIfPresent([String].self, forKey: .descriptions) ?? []
-        keywords = try c.decodeIfPresent(String.self, forKey: .keywords)
-        metaRobots = try c.decodeIfPresent([String].self, forKey: .metaRobots) ?? []
-        metaGooglebot = try c.decodeIfPresent([String].self, forKey: .metaGooglebot) ?? []
-        metaYandex = try c.decodeIfPresent([String].self, forKey: .metaYandex) ?? []
-        canonicals = try c.decodeIfPresent([String].self, forKey: .canonicals) ?? []
-        hreflang = try c.decodeIfPresent([Hreflang].self, forKey: .hreflang) ?? []
-        lang = try c.decodeIfPresent(String.self, forKey: .lang)
-        viewport = try c.decodeIfPresent(String.self, forKey: .viewport)
-        ogTitle = try c.decodeIfPresent(String.self, forKey: .ogTitle)
-        ogDescription = try c.decodeIfPresent(String.self, forKey: .ogDescription)
-        ogImage = try c.decodeIfPresent(String.self, forKey: .ogImage)
-        twitterCard = try c.decodeIfPresent(String.self, forKey: .twitterCard)
-        metaRefresh = try c.decodeIfPresent(String.self, forKey: .metaRefresh)
-        metaRefreshURL = try c.decodeIfPresent(String.self, forKey: .metaRefreshURL)
-        headCount = try c.decodeIfPresent(Int.self, forKey: .headCount)
-        bodyCount = try c.decodeIfPresent(Int.self, forKey: .bodyCount)
-        headBreaker = try c.decodeIfPresent(String.self, forKey: .headBreaker)
-        headHiddenTags = try c.decodeIfPresent([String].self, forKey: .headHiddenTags) ?? []
-        headings = try c.decodeIfPresent([Heading].self, forKey: .headings) ?? []
-        wordCount = try c.decodeIfPresent(Int.self, forKey: .wordCount) ?? 0
-        contentHash = try c.decodeIfPresent(String.self, forKey: .contentHash) ?? ""
-        totalWords = try c.decodeIfPresent(Int.self, forKey: .totalWords)
-        contentAreaIsEmpty = try c.decodeIfPresent(Bool.self, forKey: .contentAreaIsEmpty)
-        textSketch = try c.decodeIfPresent(Data.self, forKey: .textSketch)
-        anchorIds = try c.decodeIfPresent(Data.self, forKey: .anchorIds)
-        fragmentLinks = try c.decodeIfPresent([FragmentLink].self, forKey: .fragmentLinks) ?? []
-        scriptCount = try c.decodeIfPresent(Int.self, forKey: .scriptCount)
-        scriptOnlyLinks = try c.decodeIfPresent(Int.self, forKey: .scriptOnlyLinks)
-        anchorTargets = try c.decodeIfPresent(Int.self, forKey: .anchorTargets)
-        scriptOnlyLinkSamples = try c.decodeIfPresent([String].self, forKey: .scriptOnlyLinkSamples) ?? []
-        imagesCount = try c.decodeIfPresent(Int.self, forKey: .imagesCount) ?? 0
-        imagesWithoutAlt = try c.decodeIfPresent(Int.self, forKey: .imagesWithoutAlt) ?? 0
-        imagesWithoutAltSamples = try c.decodeIfPresent([String].self, forKey: .imagesWithoutAltSamples) ?? []
-        imagesEmptyAlt = try c.decodeIfPresent(Int.self, forKey: .imagesEmptyAlt) ?? 0
-        imagesEmptyAltSamples = try c.decodeIfPresent([String].self, forKey: .imagesEmptyAltSamples) ?? []
-        altLengths = try c.decodeIfPresent([Int].self, forKey: .altLengths) ?? []
-        longestAlts = try c.decodeIfPresent([ImageAltSample].self, forKey: .longestAlts) ?? []
-        insecureResources = try c.decodeIfPresent(Int.self, forKey: .insecureResources)
-        insecureResourceSamples = try c.decodeIfPresent([String].self, forKey: .insecureResourceSamples) ?? []
-        schemaTypes = try c.decodeIfPresent(SchemaTypes.self, forKey: .schemaTypes)
-        schemaFaults = try c.decodeIfPresent([SchemaFault].self, forKey: .schemaFaults) ?? []
-        jsonLDErrors = try c.decodeIfPresent([JSONLDError].self, forKey: .jsonLDErrors) ?? []
-        customFields = try c.decodeIfPresent([FieldValue].self, forKey: .customFields)
-    }
-
     /// Сколько картинок с alt длиннее порога.
     public func longAltCount(max: Int) -> Int { altLengths.filter { $0 > max }.count }
 
@@ -575,7 +548,7 @@ public struct HTMLInfo: Codable, Sendable, Equatable {
     public var firstH2: String? { headings.first { $0.level == 2 && $0.excluded != true }?.text }
 }
 
-public enum PageState: String, Codable, Sendable {
+public enum PageState: String, Sendable {
     /// Загружена (код ответа есть).
     case fetched
     /// Запрещена в robots.txt, не загружалась.
@@ -606,7 +579,7 @@ public enum ResponseClass: Sendable, Equatable {
     }
 }
 
-public struct PageRecord: Codable, Sendable, Identifiable, Equatable {
+public struct PageRecord: Sendable, Identifiable, Equatable {
     public var id: Int32
     public var url: String
     public var state: PageState
@@ -620,10 +593,12 @@ public struct PageRecord: Codable, Sendable, Identifiable, Equatable {
     public var sizeBytes: Int = 0
     public var truncated = false
     public var headers: [String: String] = [:]
-    /// Тело похоже на HTML, а заголовка Content-Type с html нет: `text/plain` или заголовка нет вовсе (№ 103).
-    /// Optional, чтобы записи старых обходов без этого ключа читались.
+    /// Тело похоже на HTML, а заголовка Content-Type с html нет: `text/plain` или заголовка нет вовсе (№ 103). `nil` – нет.
     public var sniffedHTML: Bool?
     public var html: HTMLInfo?
+    /// Правило robots.txt, которое закрывает адрес: «Disallow: /blocked/ (User-agent: *)». Есть и у загруженной страницы – в режиме «Игнорировать,
+    /// но предупреждать». `nil` – не закрыт, обход правила игнорировал или сделан в 0.15 и старше.
+    public var robotsRule: String?
     /// Глубина обнаружения при обходе (-1 — пришла из sitemap или списка).
     public var discoveryDepth: Int = 0
     public var crawledAt: Date = Date()
@@ -632,26 +607,27 @@ public struct PageRecord: Codable, Sendable, Identifiable, Equatable {
         self.id = id; self.url = url; self.state = state
     }
 
-    public var isHTML: Bool { contentType.lowercased().contains("html") }
+    /// Закрыта ли страница в robots.txt – одно определение для проверки, фильтра, счётчика и индексируемости (P-747-32). `state` при этом говорит,
+    /// загружалась ли она. То же в SQL – `SchemaV2.isClosedByRobots`.
+    static func isClosedByRobots(_ state: PageState, rule: String?) -> Bool { state == .blockedByRobots || rule != nil }
+    public var isClosedByRobots: Bool { Self.isClosedByRobots(state, rule: robotsRule) }
     public var isRedirect: Bool { (300..<400).contains(statusCode) }
-    /// Ответ 429: сайт ограничил частоту запросов, страница не проверена – это не ошибка 4xx (P-4).
-    public var isRateLimited: Bool { state == .fetched && statusCode == 429 }
     /// Страница с контентом: HTML и код 200.
     public var isContentPage: Bool { statusCode == 200 && html != nil }
     public var xRobotsTag: String { headers["x-robots-tag"] ?? "" }
 }
 
-/// Ссылка между URL. URL хранятся числовыми id (см. CrawlData.urls).
-public struct LinkRecord: Codable, Sendable, Equatable {
-    public var source: Int32
-    public var target: Int32
-    public var anchor: String
-    public var rel: RelFlags
-    public var kind: LinkKind
-    public var zone: LinkZone
-    public var external: Bool
+/// Ссылка между URL. URL хранятся числовыми id, сами адреса – в таблице `urls`.
+struct LinkRecord: Sendable, Equatable {
+    var source: Int32
+    var target: Int32
+    var anchor: String
+    var rel: RelFlags
+    var kind: LinkKind
+    var zone: LinkZone
+    var external: Bool
 
-    public init(source: Int32, target: Int32, anchor: String, rel: RelFlags, kind: LinkKind, zone: LinkZone, external: Bool) {
+    init(source: Int32, target: Int32, anchor: String, rel: RelFlags, kind: LinkKind, zone: LinkZone, external: Bool) {
         self.source = source; self.target = target; self.anchor = anchor
         self.rel = rel; self.kind = kind; self.zone = zone; self.external = external
     }
@@ -682,6 +658,7 @@ public struct CrawlStats: Sendable, Equatable {
     public var queued = 0
     public var inFlight = 0
     public var errors = 0
+    /// Закрыты в robots.txt. Загруженные из них (`RobotsMode.warn`) посчитаны и по своему коду ответа.
     public var blocked = 0
     public var status2xx = 0
     public var status3xx = 0
@@ -701,10 +678,10 @@ public struct URLEntry: Sendable, Equatable {
 }
 
 /// URL и файл sitemap, где он записан (№ 104). Адрес файла — как его запросил обходчик.
-public struct SitemapEntry: Sendable, Equatable, Hashable {
-    public var id: Int32
-    public var file: String
-    public init(id: Int32, file: String) { self.id = id; self.file = file }
+struct SitemapEntry: Sendable, Equatable, Hashable {
+    var id: Int32
+    var file: String
+    init(id: Int32, file: String) { self.id = id; self.file = file }
 }
 
 /// Сообщение обходчика интерфейсу после записи в файл: счётчики, состояние, журнал. Самих страниц и ссылок в нём нет, они уже в файле обхода.

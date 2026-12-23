@@ -46,7 +46,7 @@ struct ReadError: View {
 
     var body: some View {
         if let error {
-            Text("Не удалось прочитать файл обхода: \(String(describing: error))")
+            Text("Не удалось прочитать файл обхода: \(error.localizedDescription)")
                 .font(.caption)
                 .foregroundStyle(StatusColor.error)
                 .textSelection(.enabled)
@@ -54,6 +54,44 @@ struct ReadError: View {
                 .padding(.horizontal, 12)
                 .padding(.bottom, 6)
         }
+    }
+}
+
+/// Строки над таблицей, где показаны только первые: сколько их, где остальные (`rest`) и почему она не прочиталась.
+struct FirstRowsNote<Row: Identifiable & Sendable>: View where Row.ID: Sendable {
+    let list: RowList<Row>
+    let rest: String
+
+    var body: some View {
+        if list.matched > list.ids.count {
+            Text("В таблице первые \(list.ids.count) из \(list.matched). \(rest)")
+                .font(.caption)
+                .foregroundStyle(StatusColor.warning)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 6)
+        }
+        ReadError(list.error)
+    }
+}
+
+/// Кнопка «Экспорт таблицы». Она же выполняет пункт меню и ⌘E, а он активен, только пока такая кнопка на экране (P-747-48). Отмечается в `AppModel`,
+/// а не через `focusedSceneValue`: от фокуса – в таблице, поиске или инспекторе – ничего не зависит.
+struct TableExportButton: View {
+    @Environment(AppModel.self) private var app
+    let session: CrawlSession
+    let help: String
+    let action: () -> Void
+    @State private var id = UUID()
+
+    var body: some View {
+        Button(action: action) { Label("Экспорт таблицы", systemImage: "square.and.arrow.down") }
+            .help("\(help) (⌘E)")
+            .disabled(session.summary == nil)
+            // По id, а не счётчиком: при смене вкладки новая кнопка появляется раньше, чем исчезает прежняя.
+            .onAppear { app.exportButtons.insert(id) }
+            .onDisappear { app.exportButtons.remove(id) }
+            .onChange(of: app.exportTableRequest) { action() }
     }
 }
 
@@ -112,10 +150,8 @@ struct PagesTableView: View {
                 DelayedProgress(list.isUpdating)
                 Spacer()
                 Text("\(list.ids.count) из \(session.reader?.pageCount ?? 0)").foregroundStyle(.secondary).monospacedDigit()
-                Button { export() } label: { Label("Экспорт таблицы", systemImage: "square.and.arrow.down") }
+                TableExportButton(session: session, help: "Выгрузить эту таблицу в CSV с текущим фильтром и сортировкой", action: export)
                     .fixedSize()
-                    .help("Выгрузить эту таблицу в CSV с текущим фильтром и сортировкой (⌘E)")
-                    .disabled(session.summary == nil)
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
@@ -142,7 +178,6 @@ struct PagesTableView: View {
             await list.show(for: q, order: { try q.order(reader) }) { try reader.rows($0) }
         }
         .onChange(of: app.searchFocusRequest) { searchFocused = true }
-        .onChange(of: app.exportTableRequest) { export() }
     }
 
     /// Свои поля обхода – только на «Страницах». Из настроек, а не из файла: колонки таблица создаёт один раз, когда файл ещё может читаться.
@@ -153,7 +188,7 @@ struct PagesTableView: View {
 
     private var columns: [LazyColumn<PageRow, PageSortKey>] {
         let summary = session.reader?.summary
-        var columns = kind.columns(origin: session.displayOrigin, thresholds: summary?.thresholds ?? session.config.thresholds, weightScale: weightScale,
+        var columns = kind.columns(origin: session.displayOrigin, thresholds: session.thresholds, weightScale: weightScale,
                                    graphPages: summary?.graph?.pages ?? 0).map(\.forPages)
         // После URL, кода и индексируемости: дальше таблица шире окна.
         if !fields.isEmpty { columns.insert(contentsOf: CustomField.columns(fields), at: 3) }

@@ -6,7 +6,6 @@ import SwiftUI
 struct SettingsView: View {
     @Binding var config: CrawlConfig
     @Binding var headerValues: [UUID: String]
-    let editable: Bool
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -21,7 +20,7 @@ struct SettingsView: View {
                 Section("Скорость") {
                     SpeedSteppers(config: $config)
                     Stepper("Тайм-аут: \(config.timeoutSeconds) с", value: $config.timeoutSeconds, in: 5...120, step: 5)
-                    Text("Пауза общая для всех потоков. Если в robots.txt задан Crawl-delay больше паузы, используется он.")
+                    Text("Пауза общая для всех потоков. Если robots.txt соблюдается и Crawl-delay в нём больше паузы, используется он.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("Робот") {
@@ -30,8 +29,15 @@ struct SettingsView: View {
                     }
                     if config.userAgentPreset == .custom {
                         TextField("Строка User-Agent", text: $config.customUserAgent)
+                        if !config.customUserAgent.isEmpty, let problem = CustomHeader.valueProblem(config.customUserAgent, name: "User-Agent") {
+                            Text(problem).font(.caption).foregroundStyle(StatusColor.error)
+                        }
                     }
-                    Toggle("Учитывать robots.txt", isOn: $config.respectRobots)
+                    Picker("robots.txt", selection: $config.robotsMode) {
+                        ForEach(RobotsMode.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }
+                    Text("«Соблюдать» – закрытые адреса не загружаются. «Игнорировать» – загружается всё, как будто запретов нет. «Игнорировать, но предупреждать» – загружается всё, а закрытые страницы видны в проверке «Закрыто в robots.txt» со своим правилом и считаются неиндексируемыми.")
+                        .font(.caption).foregroundStyle(.secondary)
                     Text("Для YandexBot применяется Clean-param из robots.txt. Группа правил выбирается по роботу: YandexBot → Yandex → *, Googlebot → *.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -58,13 +64,11 @@ struct SettingsView: View {
                 ThresholdsSection(thresholds: $config.thresholds)
             }
             .formStyle(.grouped)
-            .disabled(!editable)
             HStack {
                 Button("Сбросить настройки") {
                     config = CrawlConfig(startURL: config.startURL, mode: config.mode, listURLs: config.listURLs)
                     headerValues = [:]
                 }
-                    .disabled(!editable)
                 Spacer()
                 Button("Готово") { dismiss() }.keyboardShortcut(.defaultAction)
             }
@@ -102,11 +106,6 @@ extension CrawlConfig {
             + (acceptCookies ? ["cookie принимаются"] : [])
         return parts.isEmpty ? nil : parts.joined(separator: "; ")
     }
-
-    var rewriteSummary: String? {
-        let parts = rewriteRules.map(\.summary) + (lowercaseURLs ? ["нижний регистр"] : [])
-        return parts.isEmpty ? nil : parts.joined(separator: "; ")
-    }
 }
 
 extension Binding {
@@ -138,7 +137,7 @@ struct LoginSection: View {
                 Label { Text(warning) } icon: { Image(systemName: "lock.open.fill").foregroundStyle(StatusColor.warningIcon).accessibilityHidden(true) }
                     .font(.caption)
             }
-            Text("Для стендов, где браузер спрашивает логин и пароль в отдельном окне (HTTP Basic). Форма входа на самой странице так не работает. Пароль хранится в Связке ключей отдельно для каждого сайта, в файле обхода – один логин. Пустой пароль – взять сохранённый для этого сайта. Стенды обычно закрыты и от роботов: если robots.txt запрещает весь сайт, отключите «Учитывать robots.txt».")
+            Text("Для стендов, где браузер спрашивает логин и пароль в отдельном окне (HTTP Basic). Форма входа на самой странице так не работает. Пароль хранится в Связке ключей отдельно для каждого сайта, в файле обхода – один логин. Пустой пароль – взять сохранённый для этого сайта. Стенды обычно закрыты и от роботов: если robots.txt запрещает весь сайт, выберите для него «Игнорировать».")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -240,11 +239,54 @@ struct RewriteSection: View {
     }
 }
 
+/// «Проверить на вставленном HTML»: поле и под ним то, что получилось. Разбор – в фоне и через 200 мс после последней правки: он запускается на каждую букву
+/// и в поле, и в самих настройках (`input`), а регулярка с большим перебором занимает до секунды (P-747-45).
+struct HTMLPreview<Input: Equatable & Sendable, Output: Sendable, Content: View>: View {
+    private struct Sample: Equatable { var input: Input, html: String }
+
+    /// Подпись поля для «Универсального доступа».
+    let label: String
+    /// Показывается, пока HTML не вставлен или показывать нечего.
+    let hint: String
+    let input: Input
+    /// nil – показывать нечего.
+    let parse: @Sendable (Input, String) -> Output?
+    @ViewBuilder let content: (Output) -> Content
+    @State private var html = ""
+    @State private var output: Output?
+    @State private var isExpanded = false
+
+    private var isBlank: Bool { html.allSatisfy(\.isWhitespace) }
+
+    var body: some View {
+        // В Form у треугольника DisclosureGroup нет действий «Универсального доступа»: блок не раскрывали
+        // ни VoiceOver, ни AXPress (2026-11-12). Действие на подписи добавляет треугольнику AXPress.
+        DisclosureGroup(isExpanded: $isExpanded) {
+            TextEditor(text: $html)
+                .font(.system(.callout, design: .monospaced))
+                .frame(height: 90)
+                .accessibilityLabel(label)
+            if !isBlank, let output { content(output) } else { Text(hint).font(.caption).foregroundStyle(.secondary) }
+        } label: {
+            Text("Проверить на вставленном HTML")
+                .accessibilityAction { isExpanded.toggle() }
+        }
+        .task(id: Sample(input: input, html: html)) {
+            if isBlank {
+                output = nil
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled else { return }
+            let new = await Task.detached { [parse, input, html] in parse(input, html) }.value
+            if !Task.isCancelled { output = new }
+        }
+    }
+}
+
 /// Область контента (P-5): что не считать текстом страницы, и проверка на вставленном HTML.
 struct ContentAreaSection: View {
     @Binding var exclusion: ContentExclusion
-    @State private var sample = ""
-    @State private var showPreview = false
 
     var body: some View {
         Section("Область контента: что не считать текстом страницы") {
@@ -256,22 +298,11 @@ struct ContentAreaSection: View {
             }
             Text("По тексту без этих блоков считаются слова, полные и почти дубли, «Нет H2» и «Первый H2 повторяется». <header> и <footer> внутри <main> и <article> остаются в тексте, названные классом или id исключаются везде. Если вне блоков текста нет, страница считается целиком. Настройка действует только на новый обход: в готовом числа не пересчитываются.")
                 .font(.caption).foregroundStyle(.secondary)
-            DisclosureGroup(isExpanded: $showPreview) {
-                TextEditor(text: $sample)
-                    .font(.system(.callout, design: .monospaced))
-                    .frame(height: 90)
-                    .accessibilityLabel("HTML для проверки области контента")
-                if sample.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text("Вставьте HTML страницы – появятся число слов и первый H2.").font(.caption).foregroundStyle(.secondary)
-                } else {
-                    let info = HTMLAnalyzer.parse(sample, exclusion: exclusion).info
-                    LabeledContent("Слов", value: info.wordsSummary)
-                    LabeledContent("Первый H2", value: info.firstH2.map { $0.isEmpty ? "(пусто)" : $0 } ?? "нет")
-                }
-            } label: {
-                // Действие на подписи – как у «Зон ссылок» ниже: без него блок не раскрыть «Универсальным доступом».
-                Text("Проверить на вставленном HTML")
-                    .accessibilityAction { showPreview.toggle() }
+            HTMLPreview(label: "HTML для проверки области контента", hint: "Вставьте HTML страницы – появятся число слов и первый H2.", input: exclusion) {
+                HTMLAnalyzer.parse($1, exclusion: $0).info
+            } content: { info in
+                LabeledContent("Слов", value: info.wordsSummary)
+                LabeledContent("Первый H2", value: info.firstH2.map { $0.isEmpty ? "(пусто)" : $0 } ?? "нет")
             }
         }
     }
@@ -279,12 +310,7 @@ struct ContentAreaSection: View {
 
 /// Свои поля со страниц (P-1066) и проверка на вставленном HTML.
 struct CustomFieldsSection: View {
-    private struct Sample: Equatable { var fields: [CustomField], html: String }
-
     @Binding var fields: [CustomField]
-    @State private var html = ""
-    @State private var values: [UUID: FieldValue] = [:]
-    @State private var showPreview = false
 
     var body: some View {
         Section("Свои поля со страниц: цена, артикул, наличие") {
@@ -318,44 +344,23 @@ struct CustomFieldsSection: View {
             if fields.allSatisfy({ $0.problem == nil }), let problem = CustomField.problem(in: fields) { Text(problem).font(.caption).foregroundStyle(StatusColor.error) }
             Text("Каждое поле – колонка на вкладке «Страницы» и в pages.csv. Селектор ищет по всей странице, а не по области контента, регулярка – по исходному HTML вместе со скриптами и JSON-LD; из неё берётся первая группа в скобках, а без групп – всё совпадение. Если совпадений несколько, показано первое и их число. Настройка действует только на новый обход: HTML страниц в файле не хранится.")
                 .font(.caption).foregroundStyle(.secondary)
-            DisclosureGroup(isExpanded: $showPreview) {
-                TextEditor(text: $html)
-                    .font(.system(.callout, design: .monospaced))
-                    .frame(height: 90)
-                    .accessibilityLabel("HTML для проверки своих полей")
-                if html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || fields.isEmpty {
-                    Text("Добавьте поле и вставьте HTML страницы – появятся значения.").font(.caption).foregroundStyle(.secondary)
-                } else {
-                    ForEach(fields) { field in
-                        if field.problem == nil, let v = values[field.id] {
-                            LabeledContent(field.title, value: (v.isEmpty ? "пусто" : v.shown) + (v.matches > 1 ? " (совпадений: \(v.matches), показано первое)" : ""))
-                        }
+            HTMLPreview(label: "HTML для проверки своих полей", hint: "Добавьте поле и вставьте HTML страницы – появятся значения.", input: fields) { fields, html in
+                let ready = fields.filter { $0.problem == nil }
+                return fields.isEmpty ? nil : Dictionary(zip(ready.map(\.id), CustomField.preview(ready, html: html))) { a, _ in a }
+            } content: { values in
+                ForEach(fields) { field in
+                    if field.problem == nil, let v = values[field.id] {
+                        LabeledContent(field.title, value: (v.isEmpty ? "пусто" : v.shown) + (v.matches > 1 ? " (совпадений: \(v.matches), показано первое)" : ""))
                     }
                 }
-            } label: {
-                Text("Проверить на вставленном HTML")
-                    .accessibilityAction { showPreview.toggle() }
-            }
-            // В фоне: регулярка с большим перебором занимает до секунды.
-            .task(id: Sample(fields: fields, html: html)) {
-                try? await Task.sleep(for: .milliseconds(200))
-                guard !Task.isCancelled else { return }
-                let found = await Self.preview(fields.filter { $0.problem == nil }, html)
-                if !Task.isCancelled { values = found }
             }
         }
-    }
-
-    private nonisolated static func preview(_ fields: [CustomField], _ html: String) async -> [UUID: FieldValue] {
-        Dictionary(zip(fields.map(\.id), CustomField.preview(fields, html: html))) { a, _ in a }
     }
 }
 
 /// Свои правила зон ссылок (№ 115) и проверка на вставленном HTML.
 struct ZoneRulesSection: View {
     @Binding var rules: [ZoneRule]
-    @State private var sample = ""
-    @State private var showPreview = false
 
     var body: some View {
         Section("Зоны ссылок: свои правила раньше эвристики") {
@@ -383,19 +388,12 @@ struct ZoneRulesSection: View {
             Button("Добавить правило") { rules.append(ZoneRule(zone: .header, selector: "")) }
             Text("Ссылка внутри элемента, подходящего под селектор, получает зону правила. Срабатывает ближайший подходящий предок, при равенстве — правило выше. Правила применяются во время обхода: в готовом обходе зоны не пересчитываются.")
                 .font(.caption).foregroundStyle(.secondary)
-            // В Form у треугольника DisclosureGroup нет действий «Универсального доступа»: блок не раскрывали
-            // ни VoiceOver, ни AXPress (2026-11-12). Действие на подписи добавляет треугольнику AXPress.
-            DisclosureGroup(isExpanded: $showPreview) {
-                TextEditor(text: $sample)
-                    .font(.system(.callout, design: .monospaced))
-                    .frame(height: 90)
-                    .accessibilityLabel("HTML для проверки правил")
-                let results = preview
-                if results.isEmpty {
-                    Text("Вставьте HTML со ссылками — появятся их зоны.").font(.caption).foregroundStyle(.secondary)
-                }
-                ForEach(results.indices, id: \.self) { i in
-                    let r = results[i]
+            HTMLPreview(label: "HTML для проверки правил", hint: "Вставьте HTML со ссылками – появятся их зоны.", input: rules) { rules, html in
+                let links = ZoneRule.preview(rules, html: html)
+                return links.isEmpty ? nil : links
+            } content: { links in
+                ForEach(links.indices, id: \.self) { i in
+                    let r = links[i]
                     HStack(alignment: .firstTextBaseline) {
                         Text(r.link).lineLimit(1).truncationMode(.middle)
                         Spacer()
@@ -407,20 +405,7 @@ struct ZoneRulesSection: View {
                     .font(.callout)
                     .accessibilityElement(children: .combine)
                 }
-            } label: {
-                Text("Проверить на вставленном HTML")
-                    .accessibilityAction { showPreview.toggle() }
             }
-        }
-    }
-
-    /// Ссылки из вставленного HTML: зона по правилам и зона по одной эвристике.
-    var preview: [(link: String, zone: LinkZone, heuristic: LinkZone)] {
-        guard !sample.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
-        let byRules = HTMLAnalyzer.parse(sample, zoneRules: rules).links
-        let byHeuristic = HTMLAnalyzer.parse(sample).links
-        return zip(byRules, byHeuristic).prefix(50).map { r, h in
-            (link: r.anchor.isEmpty ? r.href : "\(r.anchor) — \(r.href)", zone: r.zone, heuristic: h.zone)
         }
     }
 }
@@ -507,11 +492,10 @@ struct ThresholdsSheet: View {
             Form {
                 ThresholdsSection(thresholds: $thresholds)
                 Section("Настройки этого обхода") {
-                    LabeledContent("Границы", value: config.scope.title)
-                    LabeledContent("Глубина", value: config.maxDepth == 0 ? "без ограничения" : "\(config.maxDepth)")
+                    // Сначала то, что можно менять, потом остальное.
                     if session.canResume {
                         SpeedSteppers(config: $config)
-                        Text("Новая скорость действует после «Продолжить». Если в robots.txt задан Crawl-delay больше паузы, используется он.")
+                        Text("Новая скорость действует после «Продолжить». Если robots.txt соблюдается и Crawl-delay в нём больше паузы, используется он.")
                             .font(.caption).foregroundStyle(.secondary)
                     } else {
                         let c = session.config
@@ -521,10 +505,9 @@ struct ThresholdsSheet: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
-                    LabeledContent("Робот", value: config.userAgentPreset.title)
-                    if let access = config.accessSummary { LabeledContent("Доступ", value: access) }
                     if !config.login.isEmpty, !session.isRunning {
                         PasswordField(login: config.login, values: $headerValues)
+                        if let warning = config.passwordWarning { Text(warning).font(.caption) }
                         Text("Пароль – в Связке ключей. Введите новый, если его сменили или на этом Mac его ещё нет.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
@@ -533,15 +516,7 @@ struct ThresholdsSheet: View {
                         Text("Значения заголовков – в Связке ключей. Введите новое, если владелец сайта его сменил или на этом Mac его ещё нет.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                    LabeledContent("robots.txt", value: config.respectRobots ? "учитывается" : "игнорируется")
-                    LabeledContent("Sitemap", value: config.useSitemap ? (config.sitemapURL.isEmpty ? "авто" : config.sitemapURL) : "не загружается")
-                    if let whole = session.overview?.countsWholeText {
-                        LabeledContent("Не считается текстом", value: whole ? "ничего: слова – по всей странице" : config.contentExclusion.summary)
-                    }
-                    if let rewrite = config.rewriteSummary { LabeledContent("Переписывание адресов", value: rewrite) }
-                    if !config.customFields.isEmpty { LabeledContent("Свои поля", value: config.customFields.map(\.summary).joined(separator: "\n")) }
-                    if !config.excludePatterns.isEmpty { LabeledContent("Исключить", value: config.excludePatterns.joined(separator: ", ")) }
-                    if !config.includePatterns.isEmpty { LabeledContent("Только", value: config.includePatterns.joined(separator: ", ")) }
+                    ForEach(session.settingLines, id: \.name) { LabeledContent($0.name, value: $0.value) }
                     Text("Чтобы обойти сайт с другими границами, роботом или фильтрами, начните новый обход (⌘N): настройки этого подставятся.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -553,7 +528,7 @@ struct ThresholdsSheet: View {
                 Button("Отмена") { dismiss() }
                 Button("Применить") {
                     do { try config.saveHeaderValues(headerValues, to: session.headerVault) } catch {
-                        self.error = "\(error)"
+                        self.error = error.localizedDescription
                         return
                     }
                     session.updateSpeed(concurrency: config.concurrency, delayMs: config.delayMs)
@@ -565,246 +540,5 @@ struct ThresholdsSheet: View {
             .padding(12)
         }
         .frame(width: 560, height: 620)
-    }
-}
-
-// MARK: - Экспорт
-
-struct ExportMenu: View {
-    let session: CrawlSession
-    @Binding var showBrief: Bool
-    @Binding var showSitemap: Bool
-    @AppStorage("csvDelimiter") private var delimiter = CSVDelimiter.semicolon.rawValue
-
-    var body: some View {
-        Menu {
-            Button("Подготовить ТЗ…") { showBrief = true }
-                .help("Задание программисту и контент-менеджеру по найденным проблемам")
-            Button("Создать sitemap.xml…") { showSitemap = true }
-                .help("sitemap.xml из индексируемых страниц обхода")
-            Button("Всё в папку (CSV)…") { Export.exportAll(session) }
-            Divider()
-            table("Страницы", .pages)
-            table("Мета-теги", .meta)
-            table("Заголовки (сводка)", .headings)
-            table("Заголовки (все по порядку)", .headingOutline)
-            table("Ссылки", .links)
-            table("Редиректы", .redirects)
-            table("Цепочки редиректов и canonical", .chains)
-            table("Проблемы", .issues)
-            Button("Вес для списка URL…") { Export.weightReport(session) }
-                .disabled(session.summary?.graph == nil)
-                .help("Файл с адресами по одному в строке → CSV: вес, место, входящие, доноры и анкоры каждого адреса")
-            Divider()
-            Picker("Разделитель", selection: $delimiter) {
-                ForEach(CSVDelimiter.allCases, id: \.rawValue) { Text($0.title).tag($0.rawValue) }
-            }
-            WeightScalePicker()
-        } label: {
-            Label("Экспорт обхода", systemImage: "square.and.arrow.up")
-        }
-        .fixedSize()
-        // Без результатов анализа в файлах не было бы ни входящих, ни проблем.
-        .disabled(session.summary == nil)
-        .help("Экспорт обхода: ТЗ по проблемам, sitemap.xml, таблицы и отчёты в CSV. Только текущая таблица – «Экспорт таблицы» во вкладке (⌘E)")
-    }
-
-    private func table(_ title: String, _ table: CrawlExport.Table) -> some View {
-        Button(title) { Export.save(session, name: table.fileName) { try $0.write(table, to: $1) } }
-    }
-}
-
-@MainActor
-enum Export {
-    static var delimiter: CSVDelimiter {
-        CSVDelimiter(rawValue: UserDefaults.standard.string(forKey: "csvDelimiter") ?? ";") ?? .semicolon
-    }
-
-    /// Шкала веса (P-706-8): одна на граф, таблицу, инспектор и CSV.
-    static var weightScale: WeightScale {
-        WeightScale(rawValue: UserDefaults.standard.string(forKey: "weightScale") ?? "") ?? .average
-    }
-
-    /// Спрашивает, куда сохранить, и пишет файл из файла обхода в фоне: большая выгрузка не подвешивает окно (P-426).
-    static func save(_ session: CrawlSession, name: String, _ write: @escaping @Sendable (CrawlExport, URL) throws -> Void) {
-        guard session.summary != nil else { return }
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = datedName(name)
-        panel.allowedContentTypes = [.commaSeparatedText]
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        // Результаты – после диалога: пока он открыт, анализ мог закончиться.
-        start(session, to: url, write)
-    }
-
-    static func start(_ session: CrawlSession, to url: URL, _ write: @escaping @Sendable (CrawlExport, URL) throws -> Void, done: (() -> Void)? = nil) {
-        guard let reader = session.reader, session.summary != nil else { return }
-        let export = CrawlExport(reader, delimiter: delimiter, scale: weightScale)
-        ExportJobs.shared.run(url, done: done) { try write(export, $0) }
-    }
-
-    static func datedName(_ name: String) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        // У папки расширения нет: «.ru» в имени – часть адреса.
-        guard name.hasSuffix(".csv") else { return "\(name)-\(f.string(from: Date()))" }
-        return "\(name.dropLast(4))-\(f.string(from: Date())).csv"
-    }
-
-    static func host(_ session: CrawlSession) -> String { CrawlScope.host(of: session.reader?.startURL ?? "").map { Punycode.decodeHost($0) } ?? "crawl" }
-
-    static func chooseFolder(_ prompt: String) -> URL? {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.canCreateDirectories = true
-        panel.prompt = prompt
-        return panel.runModal() == .OK ? panel.url : nil
-    }
-
-    static func exportAll(_ session: CrawlSession) {
-        guard session.summary != nil, let dir = chooseFolder("Выгрузить сюда") else { return }
-        let folder = dir.appendingPathComponent(datedName(host(session)), isDirectory: true)
-        start(session, to: folder) {
-            try FileManager.default.createDirectory(at: $1, withIntermediateDirectories: true)
-            try $0.writeAll(to: $1)
-        } done: {
-            NSWorkspace.shared.activateFileViewerSelecting([folder])
-        }
-    }
-
-    /// Отчёт по весам (P-18): выбрать файл со списком адресов, затем куда сохранить CSV.
-    static func weightReport(_ session: CrawlSession) {
-        let open = NSOpenPanel()
-        open.canChooseFiles = true
-        open.canChooseDirectories = false
-        open.allowedContentTypes = [.plainText, .commaSeparatedText]
-        open.message = "Файл с адресами, по одному в строке"
-        open.prompt = "Выбрать"
-        guard open.runModal() == .OK, let listURL = open.url else { return }
-        let list: [String]
-        do { list = WeightReport.readList(try String(contentsOf: listURL, encoding: .utf8)) } catch {
-            NSAlert(error: error).runModal()
-            return
-        }
-        guard !list.isEmpty else {
-            let alert = NSAlert()
-            alert.messageText = "В файле нет адресов"
-            alert.informativeText = "Нужны адреса по одному в строке. Строки с «#» в начале пропускаются."
-            alert.runModal()
-            return
-        }
-        save(session, name: "weights.csv") { try $0.writeWeights(list, to: $1) }
-    }
-
-    static func openInBrowser(_ url: String) {
-        if let u = URL(string: url) { NSWorkspace.shared.open(u) }
-    }
-
-    /// Адрес по id: у цели ссылки страницы в обходе может и не быть.
-    static func openInBrowser(_ id: Int32, _ session: CrawlSession) {
-        guard let reader = session.reader else { return }
-        Task { if let url = try? await reader.background({ try $0.url(id) }) { openInBrowser(url) } }
-    }
-
-    static func copy(_ s: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(s, forType: .string)
-    }
-}
-
-/// Выгрузки, которые сейчас пишутся.
-@MainActor @Observable
-final class ExportJobs {
-    static let shared = ExportJobs()
-
-    struct Job: Identifiable {
-        let id = UUID()
-        let url: URL
-        /// Куда пишется, пока не готово: под своим именем файл или папка появляются только целыми, а прежние до тех пор на месте.
-        let part: URL
-        let task: Task<Void, any Error>
-    }
-    private(set) var jobs: [Job] = []
-
-    func run(_ url: URL, done: (() -> Void)? = nil, _ write: @escaping @Sendable (URL) throws -> Void) {
-        let part = URL(fileURLWithPath: url.path + ".part", isDirectory: url.hasDirectoryPath)
-        // Второе ТЗ в ту же папку, пока пишется первое, – после него: место у них одно.
-        let before = jobs.last { $0.url == url }?.task
-        let job = Job(url: url, part: part, task: Task {
-            _ = await before?.result
-            try Task.checkCancellation()
-            try await Self.write(to: part, then: url, write)
-        })
-        jobs.append(job)
-        Task {
-            do {
-                try await job.task.value
-                done?()
-            } catch {
-                try? FileManager.default.removeItem(at: part)
-                if !(error is CancellationError) {
-                    let alert = NSAlert()
-                    alert.messageText = "Не удалось выгрузить \(url.lastPathComponent)"
-                    alert.informativeText = (error as? StoreError)?.description ?? error.localizedDescription
-                    alert.runModal()
-                }
-            }
-            jobs.removeAll { $0.id == job.id }
-        }
-    }
-
-    private nonisolated static func write(to part: URL, then url: URL, _ body: @Sendable (URL) throws -> Void) async throws {
-        let manager = FileManager.default
-        try body(part)
-        guard url.hasDirectoryPath, manager.fileExists(atPath: url.path) else {
-            if manager.fileExists(atPath: url.path) { _ = try manager.replaceItemAt(url, withItemAt: part) } else { try manager.moveItem(at: part, to: url) }
-            return
-        }
-        // Папка этого дня уже есть: в ней могут быть и чужие файлы, поэтому меняются только свои.
-        for file in try manager.contentsOfDirectory(at: part, includingPropertiesForKeys: nil) {
-            let to = url.appendingPathComponent(file.lastPathComponent)
-            if manager.fileExists(atPath: to.path) { _ = try manager.replaceItemAt(to, withItemAt: file) } else { try manager.moveItem(at: file, to: to) }
-        }
-        try manager.removeItem(at: part)
-    }
-}
-
-/// Строка под таблицей: что выгружается и сколько уже записано. Появляется, если выгрузка идёт дольше полусекунды.
-struct ExportProgress: View {
-    var body: some View { ForEach(ExportJobs.shared.jobs) { Row(job: $0) } }
-
-    private struct Row: View {
-        let job: ExportJobs.Job
-        @State private var visible = false
-
-        var body: some View {
-            VStack(spacing: 0) {
-                if visible {
-                    Divider()
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("Выгружаю \(job.url.lastPathComponent)").lineLimit(1).truncationMode(.middle)
-                        TimelineView(.periodic(from: .now, by: 1)) { _ in
-                            Text(written, format: .byteCount(style: .file)).monospacedDigit().foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("Отменить") { job.task.cancel() }
-                    }
-                    .font(.callout)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                }
-            }
-            .task {
-                try? await Task.sleep(for: .milliseconds(500))
-                if !Task.isCancelled { visible = true }
-            }
-        }
-
-        /// Размер файла или всех файлов папки.
-        private var written: Int64 {
-            let files = job.part.hasDirectoryPath ? (try? FileManager.default.contentsOfDirectory(at: job.part, includingPropertiesForKeys: nil)) ?? [] : [job.part]
-            return files.reduce(0) { $0 + ((try? FileManager.default.attributesOfItem(atPath: $1.path)[.size] as? Int64) ?? 0) }
-        }
     }
 }

@@ -79,7 +79,9 @@ struct RefusalTally: Sendable, Equatable {
         default: return
         }
         total += 1
-        if sections.count < 3 { sections.insert(CrawlScope.path(of: p.url).split(separator: "/").first ?? "") }
+        sections.insert(CrawlScope.path(of: p.url).split(separator: "/").first ?? "")
+        // Остаются первые по алфавиту, а не первые встреченные: в файле страницы идут в другом порядке, чем загружались.
+        if sections.count > 3, let last = sections.max() { sections.remove(last) }
         if cdn == nil { cdn = Self.cdn(p.headers) }
     }
 
@@ -104,7 +106,8 @@ extension CrawlStats {
     /// Почему в обходе нет страниц: сайт закрыт паролем, запрещён в robots.txt или не пускает робота. nil – не похоже.
     /// `robotsText` – robots.txt стартового сайта.
     public func accessNotice(_ config: CrawlConfig, robotsText: String?, final: Bool) -> String? {
-        passwordNotice(config, final: final) ?? (final ? robotsNotice(config, robotsText) : nil) ?? accessNotice(userAgent: config.userAgent, final: final)
+        // Отказы – раньше robots.txt: сайту, который не пускает робота, «Игнорировать» не поможет.
+        passwordNotice(config, final: final) ?? accessNotice(userAgent: config.userAgent, final: final) ?? (final ? robotsNotice(config, robotsText) : nil)
     }
 
     /// Открытая страница есть – закрыт раздел, а не сайт: подсказки нет.
@@ -131,13 +134,16 @@ extension CrawlStats {
         return "Сайт не принял логин и пароль (\(codes)). Проверьте логин \(config.login) и введите пароль заново в настройках нового обхода, в CLI – ключ --user."
     }
 
-    /// Обход остановился на первой же странице, потому что robots.txt закрыт целиком, – так закрывают стенды. Запрет одного раздела не считается.
+    /// Обход остановился на первой же странице или пометил закрытой каждую, потому что robots.txt закрыт целиком, – так закрывают стенды. Запрет
+    /// одного раздела не считается. Загружалось всё, но ни одной страницы сайт не отдал – дело не в robots.txt.
     private func robotsNotice(_ config: CrawlConfig, _ robotsText: String?) -> String? {
-        guard config.respectRobots, crawled > 0, blocked == crawled, let robotsText,
+        guard config.robotsMode == .respect || config.robotsMode == .warn && status2xx > 0, crawled > 0, blocked == crawled, let robotsText,
               let (rule, agent) = RobotsTxt(text: robotsText).decisiveRule("/", token: config.userAgentPreset.robotsToken),
               !rule.allow, ["/", "/*", "*"].contains(rule.pattern) else { return nil }
-        return "robots.txt запрещает весь сайт (User-agent: \(agent), \(rule.line)), поэтому страницы не загружались. Для стенда отключите «Учитывать robots.txt» "
-            + "в настройках нового обхода, в CLI – ключ --no-robots."
+        return "robots.txt запрещает весь сайт (User-agent: \(agent), \(rule.line))"
+            + (config.robotsMode == .respect ? ", поэтому страницы не загружались."
+                : ": все страницы считаются закрытыми, и проверки дублей, входящих ссылок и отсутствия в sitemap по ним не считаются.")
+            + " Для стенда выберите «Игнорировать» у robots.txt в настройках нового обхода, в CLI – ключ --no-robots."
     }
 
     /// Подсказка, что сайт не пускает робота, или nil. `final` – обход стоит: новых ответов пока не будет.

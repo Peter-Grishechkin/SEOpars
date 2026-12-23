@@ -5,26 +5,13 @@ import SwiftUI
 // MARK: - Ссылки
 
 struct LinksView: View {
-    struct Query: Hashable, Sendable {
-        var filter = LinkFilter.internalLinks
-        var search = ""
-        var sort: [ColumnSort<LinkColumn>] = []
-        var links: LinkQuery { LinkQuery(filter: filter, search: search, sort: sort) }
-    }
-
     @Environment(AppModel.self) private var app
     let session: CrawlSession
     @Binding var selection: Int32?
     @State private var list = RowList<LinkRow>()
-    @State private var matched = 0
-    @State private var query = Query()
-    @State private var loading = false
-    @State private var error: (any Error)?
+    @State private var query = LinkQuery(filter: .internalLinks)
     @State private var selectedLink: LinkRow.ID?
     @FocusState private var searchFocused: Bool
-
-    /// Больше строк в таблице не показываем: дальше первых тысяч ищут фильтром и поиском. CSV выгружается полностью.
-    nonisolated static let displayLimit = 5000
 
     var body: some View {
         VStack(spacing: 0) {
@@ -37,12 +24,10 @@ struct LinksView: View {
                     .textFieldStyle(.roundedBorder)
                     .frame(maxWidth: 360)
                     .focused($searchFocused)
-                DelayedProgress(loading)
+                DelayedProgress(list.isUpdating)
                 Spacer()
-                Text("\(matched) из \(session.reader?.linkCount ?? 0)").foregroundStyle(.secondary).monospacedDigit()
-                Button { export() } label: { Label("Экспорт таблицы", systemImage: "square.and.arrow.down") }
-                    .help("Выгрузить в CSV все ссылки под текущий фильтр, без ограничения в \(Self.displayLimit) строк (⌘E)")
-                    .disabled(session.summary == nil)
+                Text("\(list.matched) из \(session.reader?.linkCount ?? 0)").foregroundStyle(.secondary).monospacedDigit()
+                TableExportButton(session: session, help: "Выгрузить в CSV все ссылки под текущий фильтр, без ограничения в \(LinkRow.displayLimit) строк", action: export)
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
@@ -51,16 +36,8 @@ struct LinksView: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 12)
-                .padding(.bottom, matched > list.ids.count ? 2 : 6)
-            if matched > list.ids.count {
-                Text("В таблице первые \(list.ids.count) из \(matched). Уточните фильтр или поиск, все строки – в CSV.")
-                    .font(.caption)
-                    .foregroundStyle(StatusColor.warning)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 6)
-            }
-            ReadError(error)
+                .padding(.bottom, list.matched > list.ids.count ? 2 : 6)
+            FirstRowsNote(list: list, rest: "Уточните фильтр или поиск, все строки – в CSV.")
             LazyTable(list: list, columns: LinkRow.columns(origin: session.displayOrigin), selection: $selectedLink, sort: $query.sort, saved: "columns.links",
                       open: { selection = $0.sourceId }) { l in
                 Button("Перейти к источнику") { selection = l.sourceId }
@@ -71,34 +48,33 @@ struct LinksView: View {
                 Button("Скопировать строку") { Export.copy("\(l.source)\t\(l.target)\t\(l.anchor)") }
             }
         }
-        .task(id: Reload(query: query, revision: session.revision)) { await load() }
+        .task(id: Reload(query: query, revision: session.revision)) { await list.show(query, of: session) }
         .onChange(of: app.searchFocusRequest) { searchFocused = true }
-        .onChange(of: app.exportTableRequest) { export() }
-    }
-
-    private func load() async {
-        guard let reader = session.reader else { return }
-        let q = query
-        loading = true
-        defer { if !Task.isCancelled { loading = false } }
-        do {
-            let page = try await reader.background { try $0.links(q.links, limit: Self.displayLimit) }
-            await list.show(page.rows, for: q)
-            if !Task.isCancelled { (matched, error) = (page.matched, nil) }
-        } catch {
-            if !Task.isCancelled { self.error = error }
-        }
     }
 
     private func export() {
-        let q = query.links
+        let q = query
         Export.save(session, name: "links.csv") { try $0.writeLinks(q, to: $1) }
     }
 }
 
 extension LinkRow {
+    /// Больше строк в таблице не показываем: дальше первых тысяч ищут фильтром и поиском. CSV выгружается полностью.
+    static let displayLimit = 5000
+
     /// Цель загружалась в этом обходе: её можно открыть в инспекторе.
     var targetIsCrawled: Bool { !targetStatusText.isEmpty }
+}
+
+extension RowList<LinkRow> {
+    /// Первые ссылки под запрос – во вкладке «Ссылки» и в инспекторе.
+    func show(_ query: LinkQuery, of session: CrawlSession) async {
+        guard let reader = session.reader else { return }
+        await show(for: query) {
+            let page = try reader.links(query, limit: LinkRow.displayLimit)
+            return (page.rows, page.matched)
+        }
+    }
 }
 
 extension CrawlReader {
@@ -109,7 +85,6 @@ extension CrawlReader {
 // MARK: - Редиректы
 
 struct RedirectsView: View {
-    @Environment(AppModel.self) private var app
     let session: CrawlSession
     @Binding var selection: Int32?
     @State private var showChains = false
@@ -132,16 +107,13 @@ struct RedirectsView: View {
                     : "Внутренние адреса с ответом 3xx и куда они в итоге ведут.").foregroundStyle(.secondary)
                 DelayedProgress(showChains ? chains.isUpdating : redirects.isUpdating)
                 Spacer()
-                Button { export() } label: { Label("Экспорт таблицы", systemImage: "square.and.arrow.down") }
-                    .help("Выгрузить эту таблицу в CSV (⌘E)")
-                    .disabled(session.summary == nil)
+                TableExportButton(session: session, help: "Выгрузить эту таблицу в CSV", action: export)
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 8)
             ReadError(showChains ? chains.error : redirects.error)
             if showChains { chainTable } else { redirectTable }
         }
-        .onChange(of: app.exportTableRequest) { export() }
     }
 
     private func export() {
@@ -185,7 +157,7 @@ struct IssuesView: View {
 
     var body: some View {
         let summary = session.summary
-        let t = summary?.thresholds ?? session.config.thresholds
+        let t = session.thresholds
         let counts = IssueCounts { summary?.count($0) ?? 0 }
         let isEmpty = counts == IssueCounts { _ in 0 }
         HSplitView {
@@ -278,7 +250,6 @@ extension CrawlSession {
 }
 
 struct IssueDetail: View {
-    @Environment(AppModel.self) private var app
     let session: CrawlSession
     let issue: IssueID
     @Binding var selection: Int32?
@@ -286,7 +257,7 @@ struct IssueDetail: View {
     @State private var list = RowList<IssueRow>()
 
     var body: some View {
-        let t = session.summary?.thresholds ?? session.config.thresholds
+        let t = session.thresholds
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 SeverityIcon(severity: issue.severity)
@@ -294,9 +265,7 @@ struct IssueDetail: View {
                 DelayedProgress(list.isUpdating)
                 Spacer()
                 IssueBriefMenu(session: session, issue: issue)
-                Button { export() } label: { Label("Экспорт таблицы", systemImage: "square.and.arrow.down") }
-                    .help("Выгрузить страницы этой проверки в CSV (⌘E)")
-                    .disabled(session.summary == nil)
+                TableExportButton(session: session, help: "Выгрузить страницы этой проверки в CSV", action: export)
             }
             Text(issue.help).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             (Text("Как исправить: ").bold() + Text(issue.howToFix(t)))
@@ -314,7 +283,6 @@ struct IssueDetail: View {
                 return zip(rows, try reader.values(of: issue, rows)).map(IssueRow.init)
             }
         }
-        .onChange(of: app.exportTableRequest) { export() }
     }
 
     private func export() {
@@ -379,17 +347,14 @@ struct OverviewView: View {
                         Spacer()
                         Button("Все проблемы") { app.crawlTab = .issues }
                     }
-                    let top = summary.map { summary in
-                        IssueID.allCases.map { ($0, summary.count($0)) }.filter { $0.1 > 0 }
-                            .sorted { ($0.0.severity, -$0.1) < ($1.0.severity, -$1.1) }.prefix(12)
-                    } ?? []
+                    let top = summary.map { summary in summary.found.prefix(12).map { ($0, summary.count($0)) } } ?? []
                     if top.isEmpty { Text(session.emptyIssuesText).foregroundStyle(.secondary) }
-                    ForEach(Array(top), id: \.0) { id, n in
+                    ForEach(top, id: \.0) { id, n in
                         // Строка – кнопка (P-730-1): «Проблемы» с этой проверкой. Число рядом с названием (P-730-9).
                         Button { app.showIssue(id) } label: {
                             HStack(spacing: 8) {
                                 SeverityIcon(severity: id.severity)
-                                Text(id.title(summary?.thresholds ?? session.config.thresholds))
+                                Text(id.title(session.thresholds))
                                 Spacer(minLength: 12)
                                 Text("\(n)").monospacedDigit().foregroundStyle(.secondary)
                                 Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
@@ -412,9 +377,9 @@ struct OverviewView: View {
                     }
                 }
 
-                if let robots = o?.robotsText {
+                if let robots = o?.robotsShown {
                     DisclosureGroup("robots.txt") {
-                        Text(robots.isEmpty ? "(пусто или не найден)" : robots)
+                        Text(robots)
                             .font(.system(.callout, design: .monospaced))
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)

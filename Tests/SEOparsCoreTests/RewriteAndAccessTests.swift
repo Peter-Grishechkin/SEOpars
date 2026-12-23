@@ -176,6 +176,7 @@ import Testing
         let paused = try await Self.crawl(exclude: ["(a+)+$"])
         #expect(paused.state == .paused && paused.paths == ["/"])
         #expect(paused.messages.filter { $0.contains("Выражение фильтра «(a+)+$» перебирает слишком много вариантов") }.count == 1, "\(paused.messages)")
+        #expect(paused.messages.filter { $0.hasPrefix("Обход поставлен на паузу") && $0.contains("продолжите этот") }.count == 1, "\(paused.messages)")
         let resumed = try await Self.crawl(exclude: ["(a+)+$"], resume: true)
         #expect(resumed.state == .finished && resumed.paths == ["/", "/b/", "/c/"])
         #expect(resumed.messages.filter { $0.contains("перебирает") }.count == 1)
@@ -188,6 +189,18 @@ import Testing
         let resumed = try await Self.crawl(include: ["/b/$", "(a+)+$"], resume: true)
         #expect(resumed.state == .finished && resumed.paths == ["/", "/b/"], "\(resumed.paths)")
         #expect(resumed.messages.filter { $0.contains("перебирает") }.count == 1)
+    }
+
+    /// Обходить больше нечего – обход закончен, и звать «продолжить этот» незачем.
+    @Test @MainActor func lastAddressFinishesTheCrawl() async throws {
+        let server = try await MiniServer { r in .init(r.path == "/" ? "<a href=\(Self.slow)>А</a>" : "") }
+        let dir = CrawlEngineFixesTests.folder()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let session = try await CrawlEngineFixesTests.start(CrawlEngineFixesTests.config(server) { $0.excludePatterns = ["(a+)+$"] }, in: dir)
+        await session.waitUntilIdle()
+        #expect(session.state == .finished && session.stats.crawled == 1)
+        let messages = session.messages.filter { $0.contains("Адрес не обойдён") || $0.contains("паузу") }
+        #expect(messages.count == 1 && messages[0].hasSuffix("Адрес не обойдён."), "\(messages)")
     }
 
     @Test func ordinaryFiltersWorkAsBefore() async throws {
@@ -594,7 +607,8 @@ final class Mutex2: @unchecked Sendable {
         (["--header", "X-A: \(token)", "--header", "x-a: \(token)"], "Заголовок x-a задан дважды"),
         (["--header", "X-A: \(token)", "--cookies", "--foo"], "Неизвестный ключ: --foo"),
         (["--ua", "googlebot", "--user-agent", "X/1"], "Нужен один ключ: --ua или --user-agent"),
-        (["--user-agent", ""], "Неверное значение --user-agent"),
+        (["--user-agent", ""], "У заголовка User-Agent нет значения"),
+        (["--user-agent", "Робот/1"], "В значении заголовка User-Agent допустимы только латинские буквы"),
         (["--user-agent", "X/1", "--lowercase", "--rewrite", "a=>b", "--foo"], "Неизвестный ключ: --foo"),
         (["--rewrite", "PAGEN"], "Неверное значение --rewrite: PAGEN"),
         (["--rewrite", "(amp=>x"], "Ошибка в регулярном выражении --rewrite: (amp=>x"),

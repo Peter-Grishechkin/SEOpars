@@ -219,6 +219,21 @@ public struct GraphSnapshot: Sendable {
     public static func groupId(_ section: Int) -> Int32 { Int32(-3 - section) }
 }
 
+extension GraphSnapshot {
+    /// Индекс раздела по названию, -1 – «прочие».
+    public func section(named name: String) -> Int? { ([-1] + sections.indices).first { sectionName($0) == name } }
+
+    /// Места узлов (`moved` для `arranged`), когда свёрнутый раздел развернули. Если его группу перетащили, страницы раздела встают вокруг её нового
+    /// места так же, как стояли вокруг прежнего.
+    public func expanding(_ name: String, moved: [Int32: SIMD2<Double>]) -> [Int32: SIMD2<Double>] {
+        var moved = moved
+        guard let section = section(named: name), let at = moved.removeValue(forKey: Self.groupId(section)),
+              let g = arranged(collapsed: [name], moved: moved).nodes.first(where: \.isGroup) else { return moved }
+        for n in nodes where n.section == section { moved[n.pageId] = (moved[n.pageId] ?? SIMD2(n.x, n.y)) + at - SIMD2(g.x, g.y) }
+        return moved
+    }
+}
+
 /// Размер узла по весу (P-706-2). Вес на сайте расходится в десятки раз, и от корня из доли наибольшего веса
 /// почти все узлы выходили одинаково мелкими. Поэтому шкала логарифмическая: от 5-го процентиля до наибольшего
 /// веса, размах не меньше 8 раз – иначе на сайте с почти равными страницами разница была бы преувеличена.
@@ -328,7 +343,7 @@ public enum GraphLayout {
         s.sizes = NodeSizes(s.nodes.map(\.weight))
 
         let slots = slot, shown = top, portion = 100
-        s.edges = pairs(try Parallel.collect((top.count + portion - 1) / portion, g.source) { c, k, out in
+        s.edges = pairs(try Parallel.collect((top.count + portion - 1) / portion, g.source.open) { c, k, out in
             for n in shown[(k * portion)..<min(shown.count, (k + 1) * portion)] {
                 var to: Set<Int32> = []
                 try c.links(g.nodes[n].id..<g.nodes[n].id + 1) { l in if let t = g.followed(l, from: n), slots[t] >= 0 { to.insert(slots[t]) } }

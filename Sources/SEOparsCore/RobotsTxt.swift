@@ -1,8 +1,8 @@
 import Foundation
 
 /// Сопоставление шаблонов robots.txt: `*` — любая последовательность, `$` в конце — конец адреса.
-public enum RobotsPattern {
-    public static func matches(pattern: String, path: String) -> Bool {
+enum RobotsPattern {
+    static func matches(pattern: String, path: String) -> Bool {
         var p = Array(normalize(pattern).utf8)
         let text = Array(path.utf8)
         var anchored = false
@@ -50,28 +50,32 @@ public enum RobotsPattern {
 }
 
 /// Разбор robots.txt: группы по User-agent, Allow/Disallow, Crawl-delay, Sitemap, Clean-param.
-public struct RobotsTxt: Sendable, Equatable {
-    public struct Rule: Sendable, Equatable {
-        public var allow: Bool
-        public var pattern: String
+struct RobotsTxt: Sendable, Equatable {
+    struct Rule: Sendable, Equatable {
+        var allow: Bool
+        var pattern: String
         /// Строка, как в robots.txt: `Disallow: /blocked/`.
-        public var line: String { (allow ? "Allow: " : "Disallow: ") + pattern }
+        var line: String { (allow ? "Allow: " : "Disallow: ") + pattern }
     }
 
-    public struct Group: Sendable, Equatable {
-        public var agents: [String] = []
-        public var rules: [Rule] = []
-        public var crawlDelay: Double?
+    struct Group: Sendable, Equatable {
+        var agents: [String] = []
+        var rules: [Rule] = []
+        var crawlDelay: Double?
     }
 
-    public var groups: [Group] = []
-    public var sitemaps: [String] = []
-    public var cleanParams: [CleanParamRule] = []
-    public var raw: String = ""
+    var groups: [Group] = []
+    var sitemaps: [String] = []
+    var cleanParams: [CleanParamRule] = []
+    var raw: String = ""
 
-    public init() {}
+    /// Больше этого числа секунд Crawl-delay не ждём (P-747-31). Час – заведомо больше любого осмысленного значения: занизить предел
+    /// значило бы обходить сайт чаще, чем он просит. Нужен он, чтобы чужое число поместилось в `Int` и `Duration`.
+    static let maxCrawlDelay: Double = 3600
 
-    public init(text: String) {
+    init() {}
+
+    init(text: String) {
         raw = text
         var current: Group?
         var lastWasAgent = false
@@ -96,7 +100,10 @@ public struct RobotsTxt: Sendable, Equatable {
                     current?.rules.append(Rule(allow: key == "allow", pattern: value))
                 }
             case "crawl-delay":
-                if let v = Double(value.replacingOccurrences(of: ",", with: ".")) { current?.crawlDelay = v }
+                // `Double` понимает и «inf» с «nan».
+                if let v = Double(value.replacingOccurrences(of: ",", with: ".")), v.isFinite, v >= 0 {
+                    current?.crawlDelay = min(v, Self.maxCrawlDelay)
+                }
             case "sitemap":
                 if !value.isEmpty { sitemaps.append(value) }
             case "clean-param":
@@ -116,7 +123,7 @@ public struct RobotsTxt: Sendable, Equatable {
 
     /// Самая точная группа для робота: самое длинное имя агента, которое является началом токена.
     /// Если подходящей нет — группа `*`. Одноимённые группы объединяются.
-    public func group(for token: String) -> Group? {
+    func group(for token: String) -> Group? {
         let token = token.lowercased()
         var bestAgent: String?
         for g in groups {
@@ -137,30 +144,73 @@ public struct RobotsTxt: Sendable, Equatable {
 
     /// Разрешён ли путь (путь + `?запрос`, в нормализованном виде). Побеждает самое длинное правило,
     /// при равенстве — Allow.
-    public func isAllowed(_ pathAndQuery: String, token: String) -> Bool {
+    func isAllowed(_ pathAndQuery: String, token: String) -> Bool {
         if pathAndQuery == "/robots.txt" { return true }
         return decisiveRule(pathAndQuery, token: token)?.rule.allow ?? true
     }
 
     /// Правило, которое решает, разрешён ли путь, и User-agent его группы. `nil` — ни одно правило не подошло.
-    public func decisiveRule(_ pathAndQuery: String, token: String) -> (rule: Rule, agent: String)? {
+    /// Длина – в октетах закодированного правила (RFC 9309, 2.2.2): буква кириллицы – шесть, как в адресе. Как считает Яндекс, не проверено.
+    func decisiveRule(_ pathAndQuery: String, token: String) -> (rule: Rule, agent: String)? {
         guard let g = group(for: token) else { return nil }
-        var best: Rule?
+        var best: Rule?, bestLen = -1
         for rule in g.rules where RobotsPattern.matches(pattern: rule.pattern, path: pathAndQuery) {
-            let len = rule.pattern.count, bestLen = best?.pattern.count ?? -1
-            if len > bestLen || (len == bestLen && rule.allow) { best = rule }
+            let len = RobotsPattern.normalize(rule.pattern).utf8.count
+            if len > bestLen || (len == bestLen && rule.allow) { (best, bestLen) = (rule, len) }
         }
         return best.map { ($0, g.agents.first ?? "*") }
     }
 
-    public func crawlDelay(token: String) -> Double? { group(for: token)?.crawlDelay }
+    /// Правило, запретившее адрес, с группой: «Disallow: /blocked/ (User-agent: *)». nil – адрес не запрещён.
+    func blockingRule(for url: String, token: String) -> String? {
+        let path = Self.pathAndQuery(of: url)
+        guard !isAllowed(path, token: token), let (rule, agent) = decisiveRule(path, token: token) else { return nil }
+        return "\(rule.line) (User-agent: \(agent))"
+    }
+
+    func crawlDelay(token: String) -> Double? { group(for: token)?.crawlDelay }
 
     /// Путь и запрос из нормализованного URL.
-    public static func pathAndQuery(of url: String) -> String {
+    static func pathAndQuery(of url: String) -> String {
         guard let r = url.range(of: "://") else { return "/" }
         let rest = url[r.upperBound...]
         guard let slash = rest.firstIndex(where: { $0 == "/" || $0 == "?" }) else { return "/" }
         let tail = String(rest[slash...])
         return tail.hasPrefix("?") ? "/" + tail : tail
+    }
+}
+
+/// robots.txt, который не загрузился, когда других правил у обхода не было (P-747-32): страницы хоста обойдены без него. Лежит в `meta` файла обхода,
+/// по схеме и хосту, даже пустым: значит, сбоев не было. Нет его – обход сделан в 0.15 или старше. Пишется и в режиме «Игнорировать»: запреты там
+/// не действуют, но Clean-param и адреса sitemap неизвестны.
+struct RobotsFailure: Codable, Sendable, Equatable {
+    /// «код 503», «Тайм-аут».
+    var reason: String
+    /// Загрузился после «Продолжить»: без правил обойдена только часть страниц.
+    var isResolved = false
+
+    /// «robots.txt не загрузился (код 503)», стартовый сайт – первым. nil – сбоев не было.
+    static func note(_ failures: [String: RobotsFailure], start: String?) -> String? {
+        if failures.isEmpty { return nil }
+        let sorted = failures.sorted { ($0.key == start ? 0 : 1, $0.key) < ($1.key == start ? 0 : 1, $1.key) }
+        return sorted.prefix(3).map { origin, failure in
+            "robots.txt" + (origin == start ? "" : " на \(URLNormalizer.display(origin))") + (failure.isResolved ? " сначала" : "") + " не загрузился (\(failure.reason))"
+        }.joined(separator: "; ") + (sorted.count > 3 ? "; ещё сайтов: \(sorted.count - 3)" : "")
+    }
+}
+
+extension RobotsMode {
+    /// Что стало с запретами robots.txt в обходе – для ТЗ и сравнения: «соблюдались».
+    func report(_ failures: [String: RobotsFailure] = [:], start: String? = nil) -> String {
+        guard self != .ignore, let note = RobotsFailure.note(failures, start: start) else {
+            return switch self {
+            case .respect: "соблюдались"
+            case .ignore: "не соблюдались"
+            case .warn: "не соблюдались, закрытые страницы помечены"
+            }
+        }
+        let never = start.flatMap { failures[$0] }?.isResolved == false
+        let result = self == .warn ? "не соблюдались, закрытые страницы " + (never ? "не помечены" : "помечены не все") : never ? "не соблюдались" : "соблюдались не везде"
+        return "\(result): \(note)"
     }
 }

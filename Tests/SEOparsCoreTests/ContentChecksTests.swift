@@ -29,7 +29,7 @@ import Testing
         #expect(a.contentHash == b.contentHash)
         #expect(b.wordsSummary == "5 (на всей странице 11)" && b.contentAreaIsEmpty == nil)
         let pages = [a, b].enumerated().map { i, h in SFChecksTests.page(Int32(i), "https://e.com/\(i)") { $0 = h } }
-        #expect(CrawlAnalyzer.analyze(SFChecksTests.crawl(pages)).issues[.duplicateContent] == [0, 1])
+        #expect(try StoreAnalyzerTests.check(SFChecksTests.crawl(pages)).issues[.duplicateContent] == [0, 1])
         // Без исключений – весь текст, как раньше.
         let whole = Self.info("<nav><a href='/'>Главная</a></nav>\(text)", nil)
         #expect(whole.wordCount == 6 && whole.totalWords == nil && whole.contentHash != a.contentHash && whole.textSketch == nil)
@@ -72,7 +72,7 @@ import Testing
 
     /// Меню и подвал в HTML, а текст рисует JavaScript: слова – по всей странице, но H2 из подвала первым не становится,
     /// и по одинаковым меню страницы – не почти дубли.
-    @Test func contentDrawnByJavaScript() {
+    @Test func contentDrawnByJavaScript() throws {
         func page(_ id: Int32, _ item: String) -> PageRecord {
             let menu = (1...30).map { "Раздел \($0)" }.joined(separator: " ")
             return SFChecksTests.page(id, "https://e.com/\(id)") {
@@ -80,13 +80,13 @@ import Testing
             }
         }
         let d = SFChecksTests.crawl([page(0, "Чай"), page(1, "Кофе")])
-        let a = CrawlAnalyzer.analyze(d)
+        let a = try StoreAnalyzerTests.check(d)
         #expect(d.pages.allSatisfy { $0.html?.wordCount == 62 && $0.html?.contentAreaIsEmpty == true })
         #expect(a.issues[.h2Missing] == [0, 1] && a.issues[.h2Duplicate] == nil && a.issues[.nearDuplicateContent] == nil)
     }
 
     /// «Нет H2» и «Первый H2 повторяется» – по H2 вне исключённых блоков, список заголовков полный, проверки H1 прежние.
-    @Test func headingsOutsideContent() {
+    @Test func headingsOutsideContent() throws {
         func page(_ id: Int32, _ body: String, _ e: ContentExclusion?) -> PageRecord {
             var p = SFChecksTests.page(id, "https://e.com/\(id)")
             p.html?.headings = Self.info(body, e).headings
@@ -95,10 +95,10 @@ import Testing
         let footer = "<footer><h2>Рассылка</h2></footer>"
         let bodies = ["<main><h1>А</h1></main>\(footer)", "<main><h1>Б</h1></main>\(footer)", "<main><h1>В</h1><h2>Свой</h2></main>\(footer)",
                       "<header><h1>Г</h1></header><main><h2>Ещё один</h2></main>"]
-        let new = CrawlAnalyzer.analyze(SFChecksTests.crawl(bodies.enumerated().map { page(Int32($0.offset), $0.element, ContentExclusion()) }))
+        let new = try StoreAnalyzerTests.check(SFChecksTests.crawl(bodies.enumerated().map { page(Int32($0.offset), $0.element, ContentExclusion()) }))
         #expect(new.issues[.h2Missing] == [0, 1] && new.issues[.h2Duplicate] == nil && new.issues[.h1Missing] == nil)
         // Обход без области контента – по-старому.
-        let old = CrawlAnalyzer.analyze(SFChecksTests.crawl(bodies.enumerated().map { page(Int32($0.offset), $0.element, nil) }))
+        let old = try StoreAnalyzerTests.check(SFChecksTests.crawl(bodies.enumerated().map { page(Int32($0.offset), $0.element, nil) }))
         #expect(old.issues[.h2Missing] == nil && old.issues[.h2Duplicate] == [0, 1])
         #expect(Self.info(bodies[2]).headings == [Heading(level: 1, text: "В"), Heading(level: 2, text: "Свой"), Heading(level: 2, text: "Рассылка", excluded: true)])
     }
@@ -152,42 +152,42 @@ import Testing
     }
 
     /// Критерий TASKS-SF 4.3: одно другое предложение из 30 – почти дубль с процентом; полный дубль – только в своей проверке.
-    @Test func nearDuplicates() {
+    @Test func nearDuplicates() throws {
         let base = Self.sentences(1)
         var other = base
         other[16] = "Здесь стоит совсем другое предложение про доставку заказов в город"
         let half = Array(base.prefix(15)) + Self.sentences(2, 15)
         var d = SFChecksTests.crawl([Self.textPage(0, base), Self.textPage(1, other), Self.textPage(2, Self.sentences(3)),
                                      Self.textPage(3, Self.sentences(4)), Self.textPage(4, Self.sentences(4)), Self.textPage(5, half)])
-        var a = CrawlAnalyzer.analyze(d)
+        var a = try StoreAnalyzerTests.check(d)
         #expect(a.issues[.nearDuplicateContent] == [0, 1] && a.issues[.duplicateContent] == [3, 4])
         let near = a.metrics[0]?.nearDuplicate
         #expect(near?.page == 1 && (93...98).contains(near?.percent ?? 0), "\(String(describing: near))")
         #expect(IssueDetails(d, a).text(.nearDuplicateContent, page: 1) == "\(near?.percent ?? 0) % – https://e.com/0")
         // Порог меняется без обхода.
         d.config.thresholds.nearDuplicatePercent = 99
-        a = CrawlAnalyzer.analyze(d)
+        a = try StoreAnalyzerTests.check(d)
         #expect(a.issues[.nearDuplicateContent] == nil && a.metrics[0]?.nearDuplicate == nil)
     }
 
     /// Копии одного текста сравниваются с похожими вместе, а не друг с другом.
-    @Test func exactCopiesShareNeighbour() {
+    @Test func exactCopiesShareNeighbour() throws {
         let base = Self.sentences(1)
         var other = base
         other[3] = "Другое предложение"
-        let a = CrawlAnalyzer.analyze(SFChecksTests.crawl([Self.textPage(0, base), Self.textPage(1, base), Self.textPage(2, other)]))
+        let a = try StoreAnalyzerTests.check(SFChecksTests.crawl([Self.textPage(0, base), Self.textPage(1, base), Self.textPage(2, other)]))
         #expect(a.issues[.nearDuplicateContent] == [0, 1, 2] && a.issues[.duplicateContent] == [0, 1])
         #expect((0...2).map { a.metrics[$0]?.nearDuplicate?.page } == [2, 2, 0])
     }
 
-    @Test func nearDuplicateScope() {
+    @Test func nearDuplicateScope() throws {
         let base = Self.sentences(1)
         var other = base
         other[3] = "Другое предложение"
         var d = SFChecksTests.crawl([Self.textPage(0, base), Self.textPage(1, other) { $0.metaRobots = ["noindex"] }])
-        #expect(CrawlAnalyzer.analyze(d).issues[.nearDuplicateContent] == nil)
+        #expect(try StoreAnalyzerTests.check(d).issues[.nearDuplicateContent] == nil)
         d.config.thresholds.nearDuplicateIndexableOnly = false
-        #expect(CrawlAnalyzer.analyze(d).issues[.nearDuplicateContent] == [0, 1])
+        #expect(try StoreAnalyzerTests.check(d).issues[.nearDuplicateContent] == [0, 1])
         // Короткие тексты без подписи: одно слово из 40 – это другой адрес или телефон, а не дубль.
         let short = Array(repeating: "слово", count: TextSketch.minWords - 1)
         #expect(TextSketch.make(short.joined(separator: " ")) == nil)
@@ -244,14 +244,14 @@ import Testing
     }
 
     /// Якоря внутри страницы проверяются при разборе: в записи остаются только те, которых на ней нет.
-    @Test func anchorsOnTheSamePage() {
+    @Test func anchorsOnTheSamePage() throws {
         let d = LinkAndURLChecksTests.crawl(["https://e.com/": """
             <h2 id="a">А</h2><a href="#a">А</a><a href="https://e.com/#a">А</a><a href="#b">Б</a><a href="https://e.com/#b">Б</a><a href="#top">Наверх</a>
             """])
         #expect(d.pages[0].html?.fragmentLinks == [FragmentLink(target: 0, fragment: "b")])
         // «#b» по-прежнему не ссылка: счётчики исходящих не меняются.
         #expect(d.links.count == 2 && d.urls == ["https://e.com/"])
-        let a = CrawlAnalyzer.analyze(d)
+        let a = try StoreAnalyzerTests.check(d)
         #expect(a.issues[.brokenAnchors] == [0] && IssueDetails(d, a).text(.brokenAnchors, page: 0) == "1: #b")
     }
 
@@ -273,7 +273,7 @@ import Testing
 
     // MARK: P-747-8
 
-    @Test func chains() {
+    @Test func chains() throws {
         func redirect(_ id: Int32, _ to: Int32?, _ code: Int = 301, url: String? = nil) -> PageRecord {
             var p = PageRecord(id: id, url: "https://e.com/r\(id)", state: .fetched)
             p.statusCode = code
@@ -288,7 +288,7 @@ import Testing
         // 3 → canonical на 0; 0 – на себя; 6 ↔ 10 – петля canonical; 8 – чужой адрес, не загружался.
         var d = SFChecksTests.crawl(pages, links: [canonical(0, 0), canonical(3, 0), canonical(6, 10), canonical(10, 6)])
         d.urls[8] = "https://other.test/чай"
-        let rows = Dictionary(uniqueKeysWithValues: ChainRow.build(d, CrawlAnalyzer.analyze(d)).map { ($0.id, $0) })
+        let rows = try Dictionary(uniqueKeysWithValues: ChainRow.build(d, StoreAnalyzerTests.check(d)).map { ($0.id, $0) })
         #expect(rows.keys.sorted() == [1, 2, 3, 4, 5, 6, 7, 9, 10])
         #expect(rows[1]?.path == "/r1 → 301 → /r2 → 302 → /r3 → canonical → /")
         #expect(rows[1].map { [$0.redirects, $0.canonicals, $0.finalStatus] } == [2, 1, 200] && rows[1]?.finalURL == "https://e.com/" && rows[1]?.loop == "")

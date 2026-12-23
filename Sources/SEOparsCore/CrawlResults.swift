@@ -39,6 +39,8 @@ public struct AnalysisSummary: Codable, Sendable, Equatable {
     public var pages: Int { source.pages }
     /// Сколько страниц с проблемой.
     public func count(_ issue: IssueID) -> Int { issues[issue.rawValue] ?? 0 }
+    /// Проверки, которые что-то нашли: сначала важнее, среди равных – где страниц больше.
+    public var found: [IssueID] { IssueID.allCases.filter { count($0) > 0 }.sorted { ($0.severity, -count($0)) < ($1.severity, -count($1)) } }
 
     static let key = "analysis"
 }
@@ -63,7 +65,7 @@ public final class CrawlResults: @unchecked Sendable {
         self.notSaved = notSaved
         self.isDraft = isDraft
         db = try SQLiteDB(path: file.path, readOnly: true)
-        if isDraft { try db.exec(Self.draftViews) }
+        if isDraft { try db.exec(Self.draftViews(missing: Set(SchemaV2.missingColumns(db).map(\.0)))) }
         if let temporary {
             db.attached = temporary
             try db.prepare("ATTACH ? AS results").bind(temporary.url.path).run()
@@ -86,18 +88,19 @@ public final class CrawlResults: @unchecked Sendable {
     }
 
     /// Canonical, индексируемость и sitemap – по тем же правилам, что у `StoreAnalyzer`; ссылки страницы читаются, только если они понадобились.
-    private static let draftViews = """
-        CREATE TEMP VIEW facts AS SELECT id, state, status, noindex,
+    private static func draftViews(missing: Set<String>) -> String { """
+        CREATE TEMP VIEW facts AS SELECT id, state, status, noindex, \(SchemaV2.isClosedByRobots(missing: missing)) AS closed,
             (SELECT target FROM links WHERE source = p.id AND kind = \(LinkKind.canonical.rawValue) ORDER BY rowid LIMIT 1) AS canonical_target FROM pages AS p;
         CREATE TEMP VIEW metrics AS SELECT id, NULL AS depth, -1 AS inlinks, -1 AS unique_inlinks, -1 AS out_internal, -1 AS out_external,
             0 AS broken_outlinks, 0 AS redirect_outlinks, 0 AS nofollow_outlinks, canonical_target,
-            CASE WHEN state <> 'fetched' THEN state WHEN status BETWEEN 300 AND 399 THEN 'redirect' WHEN status = 429 THEN 'notChecked' WHEN status <> 200 THEN 'status'
+            CASE WHEN closed THEN '\(Indexability.blockedByRobots.code)' WHEN state <> 'fetched' THEN state WHEN status BETWEEN 300 AND 399 THEN 'redirect'
+                WHEN status = 429 THEN 'notChecked' WHEN status <> 200 THEN 'status'
                 WHEN noindex THEN 'noindex' WHEN canonical_target <> id THEN 'canonicalized' ELSE 'indexable' END AS indexability,
             -1 AS issues_count, NULL AS weight, NULL AS weight_rank, 0 AS out_degree, NULL AS near_page, NULL AS near_percent,
             CASE WHEN id IN (SELECT id FROM sitemap) THEN \(PageFlags.inSitemap.rawValue) ELSE 0 END AS flags FROM facts;
         CREATE TEMP VIEW issues AS SELECT '' AS issue, 0 AS page WHERE 0;
         CREATE TEMP VIEW redirects AS SELECT 0 AS id, 0 AS final_id, '' AS final_url, 0 AS final_status, 0 AS hops, 0 AS loop WHERE 0;
-        """
+        """ }
 
     /// Отметка, верная для нынешнего содержимого файла; пороги в ней могут быть другими.
     static func savedSummary(_ store: CrawlStore) throws -> AnalysisSummary? {
@@ -135,7 +138,6 @@ public final class CrawlResults: @unchecked Sendable {
         // Отдельного индекса по странице нет: по ключу (проблема, страница) это столько поисков, сколько всего проверок.
         let list = IssueID.allCases.map { "'\($0.rawValue)'" }.joined(separator: ", ")
         let issues = try db.prepare("SELECT issue FROM issues WHERE issue IN (\(list)) AND page = ?")
-        let canonicals = try db.prepare("SELECT target FROM links WHERE source = ? AND kind = \(LinkKind.canonical.rawValue) ORDER BY rowid")
         let row = NamedRow(st)
         var out: [Int32: PageMetrics] = [:]
         for id in ids {
@@ -160,10 +162,6 @@ public final class CrawlResults: @unchecked Sendable {
             var found: Set<String> = []
             while try issues.step() { found.insert(issues.string(0) ?? "") }
             m.issues = IssueID.allCases.filter { found.contains($0.rawValue) }
-            if m.canonicalTarget != nil {
-                canonicals.bind(id)
-                while try canonicals.step() { m.canonicalTargets.append(Int32(canonicals.int(0))) }
-            }
             out[id] = m
         }
         return out
@@ -216,39 +214,5 @@ extension Indexability {
     init(code: String, status: Int) {
         let all: [Indexability] = [.indexable, .blockedByRobots, .redirect(status), .status(status), .notChecked, .noindex, .canonicalized]
         self = all.first { $0.code == code } ?? .failed
-    }
-}
-
-extension CrawlResults {
-    /// Чем результаты отличаются от `CrawlAnalyzer` на тех же данных: для тестов и `seopars-bench analyze --compare`. Нужно, пока прежний движок – образец для тестов.
-    public func differences(from a: CrawlAnalysis, _ data: CrawlData) throws -> [String] {
-        var out: [String] = []
-        for i in IssueID.allCases {
-            let old = Set(a.issues[i] ?? []), new = Set(try pages(with: i))
-            if old != new { out.append("\(i.rawValue): лишние \(new.subtracting(old).sorted().prefix(5)), пропущены \(old.subtracting(new).sorted().prefix(5))") }
-            if summary.count(i) != new.count { out.append("\(i.rawValue): в итоге \(summary.count(i)), в таблице \(new.count)") }
-        }
-        let new = try metrics(data.pages.map(\.id))
-        if new.count != a.metrics.count { out.append("страниц \(new.count), было \(a.metrics.count)") }
-        for p in data.pages {
-            guard var old = a.metrics[p.id], var m = new[p.id] else { out.append("\(p.id): нет метрик"); continue }
-            if abs((old.weight ?? -1) - (m.weight ?? -1)) > 1e-9 { out.append("\(p.id): вес \(String(describing: old.weight)) → \(String(describing: m.weight))") }
-            (old.weight, m.weight) = (nil, nil)
-            old.issues = IssueID.allCases.filter(old.issues.contains)
-            if old != m { out.append("\(p.id): \(old) → \(m)") }
-            let redirect = try p.isRedirect ? self.redirect(p.id) : nil
-            if redirect != a.redirects[p.id] { out.append("\(p.id): \(String(describing: a.redirects[p.id])) → \(String(describing: redirect))") }
-        }
-        let indexable = a.metrics.values.count { $0.indexability.isIndexable }
-        if indexable != summary.indexable { out.append("индексируются \(summary.indexable), было \(indexable)") }
-        switch (summary.graph, a.pageRank) {
-        case (nil, nil): break
-        case let (g?, pr?):
-            let l = g.leaks, k = pr.leaks
-            let off = [l.external - k.external, l.nofollow - k.nofollow, l.notCrawled - k.notCrawled, l.deadEnds - k.deadEnds, l.redirects - k.redirects].map(abs).max()!
-            if (g.pages, g.edges, g.iterations) != (pr.graph.nodeCount, pr.graph.from.count, pr.iterations) || off > 1e-9 { out.append("граф: \(g), было \(pr.graph.nodeCount), \(pr.graph.from.count), \(pr.iterations), \(k)") }
-        default: out.append("граф есть только у одного")
-        }
-        return out
     }
 }

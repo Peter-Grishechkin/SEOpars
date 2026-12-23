@@ -135,6 +135,29 @@ import Testing
         #expect(!advice.contains { $0.id == "redirects" })
     }
 
+    /// У страницы без ссылок названа причина. Закрытая в robots.txt – закрытая и тогда, когда обход её загрузил («Игнорировать, но предупреждать»).
+    @Test func deadEndSaysWhy() throws {
+        let kinds = ["closed", "unloaded", "open", "file"], first = Self.sectionPaths.count
+        let paths = Self.sectionPaths + kinds.flatMap { k in (1...3).map { "/x/\(k)\($0)" } }
+        // На каждую ссылаются четыре обычные страницы разделов. Главная – на раздел, иначе без ссылок была бы и она.
+        let links = Self.silo + [(0, 1)] + (first..<paths.count).flatMap { i in (0..<4).map { (heads: Self.heads[$0] + 1 + (i - first), to: i) }.map { ($0.heads, $0.to) } }
+        let (d, a) = Self.site(paths, links: links) { d in
+            for i in first..<paths.count {
+                switch kinds[(i - first) / 3] {
+                case "closed": d.pages[i].robotsRule = "Disallow: /x/closed (User-agent: *)"
+                case "unloaded": (d.pages[i].state, d.pages[i].statusCode, d.pages[i].html) = (.blockedByRobots, 0, nil)
+                case "file": (d.pages[i].contentType, d.pages[i].html) = ("application/pdf", nil)
+                default: break
+                }
+            }
+        }
+        let ends = try #require(LinkInsight(d, a)?.advice.first { $0.id == "deadEnds" })
+        let notes = Dictionary(uniqueKeysWithValues: ends.pages.map { (Int($0.pageId), $0.note) })
+        #expect(notes == Dictionary(uniqueKeysWithValues: (first..<paths.count).map { i in
+            (i, ["закрыта в robots.txt", "закрыта в robots.txt", "нет ссылок", "не HTML"][(i - first) / 3])
+        }))
+    }
+
     @Test func adviceFindsExcessAndWeakSections() throws {
         // Корзина в меню; раздел b не ссылается на свою главную; все разделы оторваны друг от друга.
         var links = Self.silo.filter { !($0.1 == 16 && $0.0 > 16) }
@@ -336,6 +359,32 @@ import Testing
         #expect(all.nodes.first { $0.url == "/b/" }.map { $0.x == 1 && $0.y == 1 } == true)
         let crossing = s.edges.filter { s.nodes[Int($0.a)].section != s.nodes[Int($0.b)].section }.count
         #expect(all.edges.reduce(0) { $0 + Int($1.count) } == crossing)
+    }
+
+    /// Раздел свернули, перетащили и развернули: его страницы сдвинулись ровно на столько, на сколько группа, остальные узлы стоят (P-747-51).
+    @Test func expandedSectionFollowsItsGroup() throws {
+        let (d, a) = Self.site(Self.sectionPaths + ["/cart/", "/about/"], links: Self.silo)
+        let s = try #require(GraphLayout.snapshot(d, a, limit: 100, iterations: 20))
+        #expect(s.section(named: "/b/") == s.sections.firstIndex(of: "/b/") && s.section(named: GraphSnapshot.otherSections) == -1 && s.section(named: "/нет/") == nil)
+        for name in ["/b/", GraphSnapshot.otherSections] {
+            let section = try #require(s.section(named: name)), own = s.nodes.filter { $0.section == section }, id = GraphSnapshot.groupId(section)
+            #expect(own.count > 1)
+            // Одну страницу раздела и одну чужую ещё раньше сдвинули руками.
+            let page = own[0].pageId, stranger = try #require(s.nodes.first { $0.section != section }).pageId
+            let before = [page: SIMD2(0.3, -0.2), stranger: SIMD2(-0.7, 0.1)]
+            let group = try #require(s.arranged(collapsed: [name], moved: before).nodes.first { $0.isGroup })
+            #expect(group.pageId == id)
+
+            let to = SIMD2(1.1, 0.6), after = s.expanding(name, moved: before.merging([id: to]) { $1 })
+            #expect(Set(after.keys) == Set(own.map(\.pageId) + [stranger]) && after[stranger] == before[stranger])
+            for n in own {
+                let was = before[n.pageId] ?? SIMD2(n.x, n.y), now = try #require(after[n.pageId])
+                #expect(abs(now.x - was.x - (to.x - group.x)) < 1e-9 && abs(now.y - was.y - (to.y - group.y)) < 1e-9, "\(name) \(n.url)")
+            }
+            // Группу не двигали – места прежние.
+            #expect(s.expanding(name, moved: before) == before)
+        }
+        #expect(s.expanding("/нет/", moved: [1: .zero]) == [1: .zero])
     }
 
     // MARK: Большой граф

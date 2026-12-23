@@ -72,6 +72,7 @@ public enum HTMLTextDecoder {
         return name.isEmpty ? nil : name
     }
 
+    /// UTF-16 из `<meta>` – это UTF-8, как в браузерах (WHATWG): раз сам тег прочитан как ASCII, страница не в UTF-16 (P-747-38).
     static func sniffMetaCharset(_ data: Data) -> String? {
         let head = String(decoding: data.prefix(4096).map { $0 < 0x80 ? $0 : UInt8(ascii: " ") }, as: UTF8.self)
         let pattern = #"<meta[^>]+charset\s*=\s*["']?\s*([A-Za-z0-9_:.\-]+)"#
@@ -79,7 +80,9 @@ public enum HTMLTextDecoder {
               let m = re.firstMatch(in: head, range: NSRange(head.startIndex..., in: head)),
               let r = Range(m.range(at: 1), in: head)
         else { return nil }
-        return String(head[r])
+        let name = String(head[r])
+        let isUTF16 = encoding(named: name).map { [.utf16, .utf16LittleEndian, .utf16BigEndian].contains($0) } == true
+        return isUTF16 ? "utf-8" : name
     }
 
     static func encoding(named name: String) -> String.Encoding? {

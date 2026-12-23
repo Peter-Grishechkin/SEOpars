@@ -26,6 +26,8 @@ public final class CrawlSession {
     public private(set) var analysisIsFinal = true
     /// Почему обход не продолжился или проверки не посчитались: нет значений своих заголовков (P-23), файл не прочитался.
     public private(set) var lastError: String?
+    /// Подготовка – robots.txt и sitemap – ещё не пройдена. Прервана на ней – очереди нет, «Продолжить» начинает с неё же (P-747-54).
+    private var isUnstarted = false
     /// Почему файл обхода нельзя менять: такой обход можно смотреть, но не продолжить. nil – можно.
     public private(set) var readOnlyReason: String?
 
@@ -62,8 +64,9 @@ public final class CrawlSession {
         let f = try await openFile(url, headerVault, protocolClasses)
         let s = CrawlSession(config: f.config, headerVault: headerVault, protocolClasses: protocolClasses)
         s.fileURL = url
-        s.state = f.state.isActive ? .interrupted : f.state
-        s.stats.queued = f.queued
+        s.state = f.state
+        s.stats.queued = f.unfinished ?? 0
+        s.isUnstarted = f.unfinished == 0
         s.readOnlyReason = f.problem
         s.analysisIsFinal = false
         s.listen(to: f.crawler)
@@ -73,20 +76,22 @@ public final class CrawlSession {
     }
 
     private nonisolated static func openFile(_ url: URL, _ headerVault: any HeaderVault, _ protocolClasses: [AnyClass]?) async throws
-        -> (config: CrawlConfig, state: CrawlState, queued: Int, crawler: Crawler, problem: String?) {
+        -> (config: CrawlConfig, state: CrawlState, unfinished: Int?, crawler: Crawler, problem: String?) {
         // Прочитать до соединения на запись: без -wal рядом это соединение считает файл неизменяемым.
-        let file = try CrawlStore.open(at: url, readOnly: true), config = try file.config(), state = try file.state(), queued = try file.queueCount()
+        let file = try CrawlStore.open(at: url, readOnly: true), config = try file.config(), state = try file.restingState(), unfinished = try file.unfinishedQueue()
         var store: CrawlStore?, problem: String?
-        do { store = try CrawlStore.open(at: url) } catch { problem = "\(error)" }
+        do { store = try CrawlStore.open(at: url) } catch { problem = error.localizedDescription }
         let crawler = Crawler(config: config, store: store, resuming: true, headerVault: headerVault, protocolClasses: protocolClasses)
-        return (config, state, queued, crawler, problem)
+        return (config, state, unfinished, crawler, problem)
     }
 
     public var isRunning: Bool { state.isActive }
     public var canStart: Bool { crawler == nil && !state.isActive }
-    public var canResume: Bool {
-        crawler != nil && readOnlyReason == nil && !state.isActive && (state == .paused || state == .interrupted || state == .finished) && stats.queued > 0
-    }
+    /// То же, что `CrawlStore.unfinishedQueue()`, для открытого обхода. Пока он идёт, он не закончен и при пустой очереди.
+    public var unfinishedQueue: Int? { stats.queued > 0 || isUnstarted || isRunning ? stats.queued : nil }
+    public var canResume: Bool { crawler != nil && readOnlyReason == nil && !isRunning && unfinishedQueue != nil }
+    /// Пороги, по которым посчитаны проверки на экране.
+    public var thresholds: Thresholds { summary?.thresholds ?? config.thresholds }
 
     /// Новый обход: создаёт файл в `directory` и запускает.
     public func start(in directory: URL) async throws {
@@ -95,7 +100,7 @@ public final class CrawlSession {
         // До создания файла и один раз: Связка ключей может спросить разрешение.
         let headers = try config.headerValues(from: headerVault)
         // Состояние меняем сразу: второй «Старт» не создаст второй файл, а интерфейс не ждёт первого сообщения обходчика.
-        state = .preparing
+        (state, isUnstarted) = (.preparing, true)
         let url = CrawlLibrary.newFileURL(for: config, in: directory), store: CrawlStore
         do { store = try await Self.createFile(at: url, config) } catch {
             state = .idle
@@ -142,14 +147,14 @@ public final class CrawlSession {
         Task { await body(crawler) }
     }
 
-    /// Перед выходом из приложения: идущий обход ставится на паузу (ждём не дольше `timeout`), начатая запись результатов анализа доходит до конца
+    /// Перед выходом из приложения: идущий обход встаёт на паузу, не дочитывая sitemap (ждём не дольше `timeout`), начатая запись результатов анализа доходит до конца
     /// (на 500 тысячах страниц – до 2,5 с, недосчитанный анализ бросается), и всё из -wal переносится в сам файл обхода, чтобы копия одного
     /// .seocrawl была полной (P-7).
     public func prepareForQuit(timeout: Duration = .seconds(5)) async {
         isClosing = true
         cancelJob?()
         if state.isActive {
-            pause()
+            interrupt { await $0.suspend() }
             let deadline = ContinuousClock.now + timeout
             while state.isActive, ContinuousClock.now < deadline { try? await Task.sleep(for: .milliseconds(50)) }
         }
@@ -173,6 +178,15 @@ public final class CrawlSession {
         await saving?.value
     }
 
+    /// Отпускает файл перед удалением обхода: ждёт, пока он встанет и запись дойдёт до конца, и закрывает соединения. После этого сессией не пользоваться:
+    /// нужен тот же обход – открыть файл заново.
+    func releaseFile() async {
+        await prepareForQuit()
+        // Выход из приложения ждёт недолго, а здесь – до конца: пока обходчик жив, он пишет в файл.
+        await waitUntilIdle()
+        (crawler, reader, overview) = (nil, nil, nil)
+    }
+
     private func listen(to crawler: Crawler) {
         self.crawler = crawler
         let stream = crawler.events
@@ -182,6 +196,8 @@ public final class CrawlSession {
     private func apply(_ batch: CrawlBatch) {
         let grew = batch.stats.crawled != stats.crawled, stopped = state.isActive && !batch.state.isActive
         (stats, statsAreLive) = (batch.stats, true)
+        // Подготовка пройдена. Дальше «Продолжить» зависит только от очереди, иначе обход, где обходить нечего, продолжали бы без конца.
+        if batch.state == .running || batch.state == .finished { isUnstarted = false }
         if batch.state != state { state = batch.state }
         if !batch.messages.isEmpty { messages += batch.messages }
         if grew { analysisIsFinal = false }
@@ -238,7 +254,7 @@ public final class CrawlSession {
             if !statsAreLive { stats = numbers.stats }
         } catch is CancellationError {
         } catch {
-            let m = "Не удалось посчитать проверки по файлу обхода, на экране не все данные: \(error). Если так и останется, откройте обход заново."
+            let m = "Не удалось посчитать проверки по файлу обхода, на экране не все данные: \(error.localizedDescription). Если так и останется, откройте обход заново."
             if messages.last != m { messages.append(m) }
             // Обход стоит, и сама ошибка не исчезнет: журнал виден только на «Обзоре», а о ней надо сказать сразу.
             if !live { lastError = m }
@@ -318,7 +334,7 @@ public final class CrawlSession {
         let (config, previous) = (config, saving)
         saving = Task {
             await previous?.value
-            do { try await Self.save(config, to: url) } catch { messages.append("Не удалось сохранить настройки обхода: \(error)") }
+            do { try await Self.save(config, to: url) } catch { messages.append("Не удалось сохранить настройки обхода: \(error.localizedDescription)") }
         }
     }
 
@@ -350,4 +366,70 @@ public enum CrawlLibrary {
             .compactMap { CrawlStore.summary(at: $0) }
             .sorted { $0.createdAt > $1.createdAt }
     }
+
+    /// Переносит обход в корзину (P-747-30). `sessions` – сессии этого файла: сначала они встают и закрывают его, иначе обходчик писал бы в файл, который уже
+    /// в корзине. `move` – чем перемещать: другой способ нужен только тестам.
+    @MainActor public static func moveToTrash(_ url: URL, closing sessions: [CrawlSession],
+                                              move: @escaping @Sendable (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }) async throws {
+        for s in sessions { await s.releaseFile() }
+        try await moveFiles(of: url, move)
+    }
+
+    private nonisolated static func moveFiles(of url: URL, _ move: @Sendable (URL) throws -> Void) async throws {
+        func exists(_ path: String) -> Bool { FileManager.default.fileExists(atPath: path) }
+        // Последние записи – в сам файл: из корзины могут вернуть его один, без -wal. Повреждённый и чужой файл так не открыть, но удалить его можно.
+        if exists(url.path), exists(url.path + "-wal") { try? SQLiteDB(path: url.path, readOnly: false).checkpoint() }
+        // Первым – сам файл: не переместился – остаётся вместе со своим -wal.
+        for path in [url.path, url.path + "-wal", url.path + "-shm"] where path == url.path || exists(path) {
+            let file = URL(fileURLWithPath: path)
+            do { try move(file) } catch {
+                throw StoreError(description: "Не удалось переместить в корзину файл \(file.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+    }
+}
+
+/// Настройки нового обхода между запусками приложения. Пишутся не сразу, а через `delay` после последней правки и в фоне: кодировать их и искать пароли
+/// в адресах списка на каждую букву долго, 50 000 адресов – около 115 мс (P-747-47). Перед выходом из приложения – `saveNow()`.
+@MainActor
+public final class DraftStore {
+    private static let key = "draftConfig"
+    private let defaults: UserDefaults
+    private let delay: Duration
+    private var unsaved: CrawlConfig?
+    private var saving: Task<Void, Never>?
+
+    public init(_ defaults: UserDefaults = .standard, delay: Duration = .milliseconds(500)) {
+        self.defaults = defaults
+        self.delay = delay
+    }
+
+    public func load() -> CrawlConfig {
+        defaults.data(forKey: Self.key).flatMap { try? JSONDecoder().decode(CrawlConfig.self, from: $0) } ?? CrawlConfig()
+    }
+
+    public func save(_ config: CrawlConfig) {
+        unsaved = config
+        saving?.cancel()
+        saving = Task {
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            let data = await Task.detached { Self.encoded(config) }.value
+            // Пока настройки кодировались, их снова изменили или уже записали.
+            if !Task.isCancelled { write(data) }
+        }
+    }
+
+    public func saveNow() {
+        guard let unsaved else { return }
+        saving?.cancel()
+        write(Self.encoded(unsaved))
+    }
+
+    private func write(_ data: Data?) {
+        if let data { defaults.set(data, forKey: Self.key) }
+        unsaved = nil
+    }
+
+    private nonisolated static func encoded(_ config: CrawlConfig) -> Data? { try? JSONEncoder().encode(config.withoutCredentials) }
 }

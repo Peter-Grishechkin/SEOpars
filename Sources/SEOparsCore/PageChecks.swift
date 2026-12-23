@@ -77,8 +77,7 @@ struct LinkChecks: Sendable {
             let text = String(decoding: anchor, as: UTF8.self).unicodeScalars
             if let first = text.first, let last = text.last, !AnchorText.edge.contains(first), !AnchorText.edge.contains(last) { return 0 }
         }
-        var h: UInt64 = 0xcbf2_9ce4_8422_2325
-        for b in anchor { h = (h ^ UInt64(b)) &* 0x100_0000_01b3 }
+        let h = UInt64(bitPattern: SchemaV2.key(anchor))
         let slot = Int(truncatingIfNeeded: (h ^ (h >> 32)) & 4095)
         if known.hashes[slot] == h { return known.masks[slot] }
         let key = AnchorText.normalized(String(decoding: anchor, as: UTF8.self))
@@ -191,24 +190,23 @@ enum PageAnchors {
 struct TargetResponse: Sendable {
     var state: PageState
     var status: Int
+    /// `PageRecord.isClosedByRobots`. Нужно canonical и индексируемости; ссылка на закрытую страницу – не битая.
+    var isClosed = false
 
     var isRedirect: Bool { (300..<400).contains(status) }
     var isRateLimited: Bool { state == .fetched && status == 429 }
     var isBroken: Bool { state == .failed || (status >= 400 && !isRateLimited) }
     /// Canonical должен вести на код 200, закрытый в robots.txt адрес тоже не годится.
-    var isWrongForCanonical: Bool { state != .fetched || (status != 200 && !isRateLimited) }
+    var isWrongForCanonical: Bool { isClosed || state != .fetched || (status != 200 && !isRateLimited) }
     var isWrongForHreflang: Bool { state == .failed || (state == .fetched && status != 200 && !isRateLimited) }
 }
 
-extension PageRecord {
-    var response: TargetResponse { TargetResponse(state: state, status: statusCode) }
-}
-
-/// Что проверкам нужно от записи страницы. `CrawlAnalyzer` берёт это из `PageRecord`, `StoreAnalyzer` – из колонок `pages`,
+/// Что проверкам нужно от записи страницы. `StoreAnalyzer` берёт это из колонок `pages`, образец в тестах – из `PageRecord`,
 /// правила у них одни – `PageRules`.
 struct PageFacts {
     var state = PageState.fetched
     var status = 0
+    var isClosedByRobots = false
     var responseMs = 0
     var sniffedHTML = false
     /// nil – не страница с контентом (`PageRecord.isContentPage`).
@@ -249,37 +247,6 @@ struct PageFacts {
     }
 
     init() {}
-    init(_ p: PageRecord) {
-        state = p.state
-        status = p.statusCode
-        responseMs = p.responseTimeMs
-        sniffedHTML = p.sniffedHTML == true
-        guard p.isContentPage, let h = p.html else { return }
-        var c = Content()
-        c.metaRefresh = h.metaRefresh.map { HTMLAnalyzer.parseMetaRefresh($0) != nil } ?? false
-        c.headBroken = h.headBreaker != nil
-        (c.headCount, c.bodyCount) = (h.headCount, h.bodyCount)
-        (c.titleLength, c.titleCount) = (h.title?.count ?? 0, h.titles.count)
-        (c.descriptionLength, c.descriptionCount) = (h.description?.count ?? 0, h.descriptions.count)
-        let h1 = h.h1s
-        (c.h1Count, c.h1MaxLength) = (h1.count, h1.map(\.count).max() ?? 0)
-        if let first = h1.first, !first.isEmpty { c.h1EqualsTitle = first.lowercased() == (h.title ?? "").lowercased() }
-        c.hasH2 = h.firstH2 != nil
-        c.h2MaxLength = h.headings.lazy.filter { $0.level == 2 }.map(\.text.count).max() ?? 0
-        c.headings = HeadingFaults(h.headings)
-        c.hasCanonicalTag = !h.canonicals.isEmpty
-        c.canonicalRelative = h.canonicals.contains(where: CrawlAnalyzer.isRelativeURL)
-        c.hasHreflang = !h.hreflang.isEmpty
-        c.hreflangInvalid = h.hreflang.contains { !CrawlAnalyzer.isValidHreflang($0.lang) }
-        c.hreflangXDefault = h.hreflang.contains(where: \.isXDefault)
-        c.words = h.wordCount
-        (c.imagesWithoutAlt, c.imagesEmptyAlt, c.altMaxLength) = (h.imagesWithoutAlt, h.imagesEmptyAlt, h.altLengths.max() ?? 0)
-        c.clientRendered = IssueID.looksClientRendered(h)
-        c.insecureResources = h.insecureResources ?? 0
-        c.jsonLDInvalid = !p.truncated && h.jsonLDErrors.contains { !$0.reason.isLimit }
-        c.schemaFieldMissing = !p.truncated && !h.schemaFaults.isEmpty
-        content = c
-    }
 }
 
 extension Hreflang {
@@ -321,7 +288,7 @@ struct PageFlags: OptionSet, Sendable {
     static let urlDuplicate = PageFlags(rawValue: 1 << 26)
 }
 
-/// Правила проверок страницы – одни для `CrawlAnalyzer` (обход в памяти) и `StoreAnalyzer` (файл обхода).
+/// Правила проверок страницы – одни для `StoreAnalyzer` и образца в тестах (обход в памяти).
 /// Изменилось правило или то, что считается до него, – поднять `StoreAnalyzer.rulesVersion`: готовые результаты в файлах обхода устареют.
 struct PageRules {
     let t: Thresholds
@@ -336,8 +303,9 @@ struct PageRules {
         func add(_ i: IssueID, _ condition: Bool = true) { if condition { out.append(i) } }
         let indexable = m.indexability.isIndexable
 
+        add(.blockedByRobots, p.isClosedByRobots)
         switch p.state {
-        case .blockedByRobots: add(.blockedByRobots)
+        case .blockedByRobots: break
         case .failed: add(.connectionError)
         case .fetched:
             if p.status == 429 { add(.rateLimited429) } else { add(.client4xx, (400..<500).contains(p.status)) }
@@ -436,146 +404,5 @@ struct PageRules {
             add(.nofollowInlinksOnly, !f.contains(.followedInlink))
             add(.nonIndexableInlinksOnly, !f.contains(.indexableInlink))
         }
-    }
-}
-
-// MARK: - Подробности
-
-/// Что именно нашла проверка на странице: число ссылок и цели, адреса ресурсов, повтор в адресе. Для таблицы проблемы и CSV.
-/// Класс, а не структура, ради разобранных анкоров и адресов: меню одно и то же на тысячах страниц.
-public final class IssueDetails {
-    /// Откуда брать данные: обход в памяти или файл обхода (`CrawlConnection.issueDetails`).
-    struct Source {
-        var page: (Int32) throws -> PageRecord?
-        var metrics: (Int32) throws -> PageMetrics?
-        var url: (Int32) throws -> String
-        /// Ссылки страницы по порядку записи.
-        var outlinks: (Int32) throws -> [LinkRecord]
-        /// Такая же страница и сколько их всего (`DuplicateGroups.twin`).
-        var twin: (IssueID, Int32) throws -> (page: Int32, total: Int)?
-    }
-    private let source: Source
-    private let links: LinkChecks
-    private var anchors = LinkChecks.KnownAnchors()
-    private var addresses: [Int32: LinkChecks.Address] = [:]
-    /// Прошлая «такая же страница»: у шаблонного сайта она одна на всех.
-    private var lastTwin: (id: Int32, name: String)?
-    /// Сколько разных целей перечислять.
-    static let maxShown = IssueItems.maxShown
-
-    public convenience init(_ data: CrawlData, _ analysis: CrawlAnalysis) {
-        var groups: [IssueID: DuplicateGroups] = [:]
-        self.init(.init(page: data.page, metrics: { analysis.metrics[$0] }, url: data.url, outlinks: { (analysis.outlinks[$0] ?? []).map { data.links[$0] } }) { issue, id in
-            if groups[issue] == nil { groups[issue] = DuplicateGroups(data, analysis, issue) }
-            return groups[issue]?.twin(of: id)
-        }, data.config.thresholds)
-    }
-
-    init(_ source: Source, _ t: Thresholds) {
-        self.source = source
-        links = LinkChecks(t)
-    }
-
-    /// `nil` – у проверки подробностей здесь нет: у старых проверок их собирает таблица приложения.
-    public func text(_ issue: IssueID, page id: Int32) -> String? {
-        // Обход в памяти ошибок чтения не даёт.
-        try? details(issue, page: id)
-    }
-
-    /// Проверки, у которых есть подробности: остальным страницу и читать незачем.
-    static func has(_ issue: IssueID) -> Bool {
-        switch issue {
-        case .tooManyInternalOutlinks, .tooManyExternalOutlinks, .mixedContent, .nearDuplicateContent, .brokenAnchors, .lowWordCount,
-             .jsonLDInvalid, .schemaFieldMissing: true
-        default: issue.group == .urls || issue.duplicate != nil || LinkChecks.ids.contains(issue)
-        }
-    }
-
-    func details(_ issue: IssueID, page id: Int32) throws -> String? {
-        if issue.duplicate != nil { return try twin(issue, id) }
-        if let items = try items(issue, page: id) { return items.text }
-        guard Self.has(issue), let p = try source.page(id), let m = try source.metrics(id) else { return nil }
-        switch issue {
-        case .tooManyInternalOutlinks: return "внутренних: \(m.outInternal)"
-        case .tooManyExternalOutlinks: return "внешних: \(m.outExternal)"
-        case .nearDuplicateContent:
-            guard let near = m.nearDuplicate else { return nil }
-            return "\(near.percent) % – \(URLNormalizer.display(try source.url(near.page)))"
-        case .lowWordCount: return p.html.map { "слов: \($0.wordsSummary)" }
-        case .jsonLDInvalid:
-            let errors = (p.html?.jsonLDErrors ?? []).filter { !$0.reason.isLimit }
-            return Self.list(errors.count, errors.prefix(Self.maxShown).map(\.text), of: errors.count)
-        case .schemaFieldMissing:
-            let faults = p.html?.schemaFaults ?? []
-            return Self.list(faults.count, faults.prefix(Self.maxShown).map(\.text), of: faults.count)
-        case .urlTooLong: return "символов: \(URLChecks.length(p.url))"
-        case .urlRepeatedSegment: return "повтор: \(URLChecks.repeatedPart(CrawlScope.path(of: URLNormalizer.display(p.url))) ?? "")"
-        // Закрытую страницу видно сразу: у неё исправлять нечего.
-        case _ where issue.group == .urls: return m.indexability.title
-        default: return nil
-        }
-    }
-
-    /// «как у https://e.ru/a, всего одинаковых: 4».
-    private func twin(_ issue: IssueID, _ id: Int32) throws -> String? {
-        guard let (page, total) = try source.twin(issue, id) else { return nil }
-        if lastTwin?.id != page { lastTwin = (page, URLNormalizer.display(try source.url(page))) }
-        return (issue == .urlVariantDuplicate ? "" : "как у ") + lastTwin!.name + (total > 2 ? ", всего одинаковых: \(total)" : "")
-    }
-
-    /// Находки по штукам – у проверок ссылок, смешанного контента и якорей; остальные – `CrawlConnection.items`. Имён не больше `limit`.
-    func items(_ issue: IssueID, page id: Int32, limit: Int = maxShown) throws -> IssueItems? {
-        switch issue {
-        case .mixedContent:
-            guard let h = try source.page(id)?.html else { return nil }
-            return IssueItems(total: h.insecureResources ?? 0, items: h.insecureResourceSamples.prefix(limit).map { .init(name: URLNormalizer.display($0)) })
-        case .brokenAnchors:
-            let broken = try (source.page(id)?.html?.fragmentLinks ?? []).filter { PageAnchors.isBroken($0, target: try source.page($0.target)) }
-            return IssueItems(total: broken.count, items: try broken.prefix(limit).map { l in
-                .init(name: (l.target == id ? "" : URLNormalizer.display(try source.url(l.target))) + "#" + (l.fragment.removingPercentEncoding ?? l.fragment))
-            })
-        case _ where LinkChecks.ids.contains(issue):
-            let from = try address(id)
-            return try targets(id, withAnchors: issue == .nonDescriptiveAnchors, limit: limit) {
-                links.mask($0, source: from, target: try address($0.target), &anchors) & LinkChecks.bit(issue) != 0
-            }
-        default: return nil
-        }
-    }
-
-    private struct Found: Hashable {
-        var target: Int32
-        var anchor: String
-    }
-
-    /// Куда ведут ссылки страницы, подходящие под `matches`. С анкором – «подробнее» → e.ru/a.
-    func targets(_ id: Int32, withAnchors: Bool = false, limit: Int = maxShown, _ matches: (LinkRecord) throws -> Bool) throws -> IssueItems {
-        var place: [Found: Int] = [:]
-        var found: [(link: Found, count: Int, zones: UInt8)] = []
-        for l in try source.outlinks(id) where try matches(l) {
-            let f = Found(target: l.target, anchor: withAnchors ? l.anchor : ""), n = place[f] ?? found.count
-            if n == found.count {
-                place[f] = n
-                found.append((f, 0, 0))
-            }
-            found[n].count += 1
-            found[n].zones |= 1 << l.zone.rawValue
-        }
-        return IssueItems(total: found.reduce(0) { $0 + $1.count }, items: try found.prefix(limit).map { f in
-            .init(name: (withAnchors ? "«\(f.link.anchor)» → " : "") + URLNormalizer.display(try source.url(f.link.target)), count: f.count, zones: f.zones)
-        }, distinct: found.count)
-    }
-
-    private func address(_ id: Int32) throws -> LinkChecks.Address {
-        if let a = addresses[id] { return a }
-        let a = LinkChecks.Address(try source.url(id))
-        // Меню повторяется на каждой странице, остальное – редко: без предела здесь собрались бы адреса всего обхода.
-        if addresses.count >= 20_000 { addresses.removeAll(keepingCapacity: true) }
-        addresses[id] = a
-        return a
-    }
-
-    static func list(_ total: Int, _ shown: [String], of distinct: Int) -> String {
-        "\(total): " + (shown + (distinct > shown.count ? ["ещё \(distinct - shown.count)"] : [])).joined(separator: " | ")
     }
 }

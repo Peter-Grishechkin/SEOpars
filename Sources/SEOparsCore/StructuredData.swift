@@ -7,7 +7,7 @@ import SwiftSoup
 // MARK: - Что хранится о странице
 
 /// Типы schema.org страницы, без повторов: сначала самостоятельные сущности, затем вложенные.
-public struct SchemaTypes: Codable, Sendable, Equatable {
+public struct SchemaTypes: Sendable, Equatable {
     public var jsonLD: [String] = []
     public var microdata: [String] = []
 

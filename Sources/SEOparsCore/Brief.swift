@@ -82,15 +82,13 @@ extension CrawlExport {
     /// не учтено: не названы, не отнесены к шаблону и не посчитаны в своей группе повторов.
     private func brief(_ issues: some Collection<IssueID>, rest: (IssueID, _ ids: [Int32], _ hidden: Int) throws -> String) throws -> String {
         let t = reader.context.thresholds, summary = reader.summary
-        let found = IssueID.allCases.filter { issues.contains($0) && summary.count($0) > 0 }
-        let parts = [BriefAudience.developer, .content].map { who in
-            (who, issues: found.filter(who.includes).sorted { ($0.severity, -summary.count($0)) < ($1.severity, -summary.count($1)) })
-        }.filter { !$0.issues.isEmpty }
-        let store = try CrawlStore.open(at: reader.results.file, readOnly: true), queued = try store.queueCount()
-        let isUnfinished = try queued > 0 || store.state().isActive
+        let found = summary.found.filter(issues.contains)
+        let parts = [BriefAudience.developer, .content].map { who in (who, issues: found.filter(who.includes)) }.filter { !$0.issues.isEmpty }
+        let store = try CrawlStore.open(at: reader.results.file, readOnly: true), unfinished = try store.unfinishedQueue()
 
-        var out = try header(parts.map(\.0), date: store.createdAt(), queued: isUnfinished ? queued : nil)
-        if parts.isEmpty { out.append("Проблем не найдено.") }
+        var out = try header(parts.map(\.0), date: store.createdAt(), queued: unfinished)
+        // Не начат – ничего и не проверялось.
+        if parts.isEmpty, unfinished != 0 { out.append("Проблем не найдено.") }
         var number = 0
         try snapshot { c in
             let details = c.issueDetails()
@@ -102,7 +100,7 @@ extension CrawlExport {
                     let title = BriefText.prose(issue.title(t))
                     out.append("### \(number). \(title)")
                     out.append("**\(issue.severity.title) · страниц: \(summary.count(issue))**"
-                        + (isUnfinished && issue.needsFullCrawl ? "\n\n*Предварительно: обход не закончен, и после него число может измениться.*" : ""))
+                        + (unfinished != nil && issue.needsFullCrawl ? "\n\n*Предварительно: обход не закончен, и после него число может измениться.*" : ""))
                     out.append("**Что не так.** " + BriefText.prose(issue.problem))
                     out.append("**Как исправить.** " + BriefText.prose(issue.fix))
                     if issue.hasThreshold { out.append("Порог – рабочий ориентир, а не норма Яндекса или Google.") }
@@ -196,28 +194,32 @@ extension CrawlExport {
 
     /// `queued` – сколько адресов ждут обхода; nil – обход закончен.
     private func header(_ parts: [BriefAudience], date: Date, queued: Int?) -> [String] {
-        let config = reader.config, start = URLNormalizer.display(reader.startURL)
-        let site = CrawlScope.host(of: reader.startURL).map { Punycode.decodeHost($0) }
+        // Не начат – стартового адреса в файле ещё нет, он есть только в настройках.
+        let config = reader.config, first = reader.startURL.isEmpty ? Crawler.startURLs(config).first ?? "" : reader.startURL
+        let start = URLNormalizer.display(first), site = CrawlScope.host(of: first).map { Punycode.decodeHost($0) }
         let day = DateFormatter()
         day.locale = Locale(identifier: "en_US_POSIX")
         day.dateFormat = "dd.MM.yyyy"
         func rules(_ patterns: [String]) -> String { patterns.map(BriefText.code).joined(separator: ", ") }
 
         var lines: [String] = []
-        if config.mode == .list { lines.append("Проверен список адресов: \(config.listURLs.count)") } else { lines.append("Сайт: \(BriefText.link(start))") }
+        if config.mode == .list { lines.append("\(queued == 0 ? "Список" : "Проверен список") адресов: \(config.listURLs.count)") } else { lines.append("Сайт: \(BriefText.link(start))") }
         lines.append("Дата обхода: \(day.string(from: date))")
         lines.append("Обойдено страниц: \(reader.summary.pages)")
         if config.maxDepth > 0 { lines.append("Предел глубины: \(config.maxDepth)") }
         if !config.includePatterns.isEmpty { lines.append("Только адреса по правилам: \(rules(config.includePatterns))") }
         if !config.excludePatterns.isEmpty { lines.append("Без адресов по правилам: \(rules(config.excludePatterns))") }
-        lines.append("Запреты robots.txt: \(config.respectRobots ? "соблюдались" : "не соблюдались")")
+        lines.append("Запреты robots.txt: " + BriefText.escape(config.robotsMode.report(reader.context.robotsFailures, start: reader.context.startOrigin)))
         lines.append("User-Agent: \(BriefText.code(config.userAgent))")
         lines.append("Чем проверяли: SEOpars \(UserAgentPreset.version), программа для проверки сайтов")
         if parts.count > 1 { lines += parts.map { "\($0 == .developer ? "Исполнитель, программист" : "Исполнитель, контент-менеджер"):" } } else { lines.append("Исполнитель:") }
         lines.append("Срок:")
 
         var out = ["# ТЗ" + (site.map { " для сайта \(BriefText.escape($0))" } ?? "")]
-        if let queued { out.append("**Обход не закончен: обойдено \(reader.summary.pages), в очереди \(queued).** Проверены не все страницы, проблем может оказаться больше.") }
+        if let queued {
+            out.append(queued == 0 ? "**Обход не начат: страниц нет.** Продолжите обход и подготовьте ТЗ заново."
+                : "**Обход не закончен: обойдено \(reader.summary.pages), в очереди \(queued).** Проверены не все страницы, проблем может оказаться больше.")
+        }
         out.append(lines.map { "- " + $0 }.joined(separator: "\n"))
         if !parts.isEmpty { out.append("Сначала идут ошибки, потом предупреждения и замечания. Адреса в каждой задаче – от страниц, на которые больше всего ссылок внутри сайта.") }
         return out

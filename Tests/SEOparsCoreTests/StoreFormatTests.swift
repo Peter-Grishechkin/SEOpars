@@ -103,6 +103,7 @@ enum V1File {
         p.headers = ["x-robots-tag": "noindex", "link": "</a>; rel=\"canonical\"", "x-nul": "a\u{0}b"]
         p.sniffedHTML = true
         p.html = h
+        p.robotsRule = "Disallow: /чай (User-agent: *)"
         p.discoveryDepth = -1
         p.crawledAt = Date(timeIntervalSinceReferenceDate: 787_654_321.123_456_7)
         return p
@@ -143,16 +144,18 @@ enum V1File {
         return all
     }
 
+    /// Каждое поле отличается от значения по умолчанию.
+    static func expectFilled(_ full: Any, _ empty: Any, sourceLocation: SourceLocation = #_sourceLocation) {
+        for (f, e) in zip(Mirror(reflecting: full).children, Mirror(reflecting: empty).children) {
+            #expect(String(describing: f.value) != String(describing: e.value), "Поле \(f.label ?? "?") не заполнено", sourceLocation: sourceLocation)
+        }
+    }
+
     /// Новое поле записи без колонки в файле обхода тоже должно ронять этот тест: поэтому проверяется, что заполнено каждое.
     @Test func everyFieldIsFilled() throws {
-        func check(_ full: Any, _ empty: Any) {
-            for (f, e) in zip(Mirror(reflecting: full).children, Mirror(reflecting: empty).children) {
-                #expect(String(describing: f.value) != String(describing: e.value), "Поле \(f.label ?? "?") не заполнено")
-            }
-        }
         let full = Self.fullPage()
-        check(full, PageRecord(id: 1, url: "", state: .failed))
-        check(try #require(full.html), HTMLInfo())
+        Self.expectFilled(full, PageRecord(id: 1, url: "", state: .failed))
+        Self.expectFilled(try #require(full.html), HTMLInfo())
     }
 
     /// Запись до и после файла равны.

@@ -9,7 +9,7 @@ public struct PageRow: Identifiable, Sendable, Hashable {
     public var statusText: String
     /// Загружена, закрыта в robots.txt или нет ответа: по нему, а не по `statusText`, отличать такие строки.
     public var state: PageState
-    /// HTML разобран и код 200 – как `PageRecord.isContentPage` (плитка «HTML с кодом 200»).
+    /// HTML разобран и код 200 – как `PageRecord.isContentPage`: только у такой страницы проверяются title, description, H1, canonical.
     public var hasHTML: Bool
     public var indexable: Bool
     public var indexability: String
@@ -51,10 +51,6 @@ public struct PageRow: Identifiable, Sendable, Hashable {
     public var metaRobots: String
     public var inSitemap: String
     public var redirectTarget: String
-    public var imagesWithoutAlt: Int
-    public var imagesEmptyAlt: Int
-    /// Картинок с alt длиннее порога `altMax`.
-    public var imagesLongAlt: Int
     public var issuesCount: Int
     public var charset: String
     /// «Product, Offer (JSON-LD)», «нет», «не прочитана» или пусто: не страница с контентом либо обход старше разметки (P-1065).
@@ -67,114 +63,12 @@ public struct PageRow: Identifiable, Sendable, Hashable {
 
     /// Три знака после точки, как размер в КБ.
     public static func formatWeight(_ w: Double) -> String { String(format: "%.3f", w) }
-    /// HTML-страница с кодом 200: только у неё проверяются title, description, H1, canonical.
-    public var isContent: Bool { status == 200 && contentType.contains("html") }
     public var responseClass: ResponseClass { .of(state: state, status: status) }
-
-    public static func build(_ data: CrawlData, _ a: CrawlAnalysis) -> [PageRow] {
-        let robots = data.robotsText.map(RobotsTxt.init(text:))
-        return data.pages.map { p in
-            let m = a.metrics[p.id] ?? PageMetrics()
-            let h = p.html
-            let levels = h?.headings.map(\.level) ?? []
-            func count(_ l: Int) -> Int { levels.filter { $0 == l }.count }
-            var headingIssues: [String] = []
-            if m.issues.contains(.h1TooLong) { headingIssues.append("длинный H1") }
-            if m.issues.contains(.h2Missing) { headingIssues.append("нет H2") }
-            if m.issues.contains(.h2TooLong) { headingIssues.append("длинный H2") }
-            if m.issues.contains(.h2Duplicate) { headingIssues.append("H2 повторяется") }
-            if m.issues.contains(.headingSkippedLevel) { headingIssues.append("пропуск уровня") }
-            if m.issues.contains(.headingEmpty) { headingIssues.append("пустые") }
-            if m.issues.contains(.headingBeforeH1) { headingIssues.append("до H1") }
-            let canonicalURL = m.canonicalTarget.map { data.url($0) } ?? ""
-            let canonicalState: String
-            if let ct = m.canonicalTarget { canonicalState = ct == p.id ? "на себя" : "на другой" }
-            else { canonicalState = p.isContentPage ? "нет" : "" }
-            let statusText: String
-            switch p.state {
-            case .blockedByRobots: statusText = "robots.txt"
-            case .failed: statusText = p.error ?? "ошибка"
-            case .fetched: statusText = String(p.statusCode)
-            }
-            let title = h?.title ?? ""
-            let desc = h?.description ?? ""
-            return PageRow(
-                id: p.id,
-                url: URLNormalizer.display(p.url),
-                rawURL: p.url,
-                status: p.statusCode,
-                statusText: statusText,
-                state: p.state,
-                hasHTML: p.isContentPage,
-                indexable: m.indexability.isIndexable,
-                indexability: m.indexability.title,
-                indexabilityShort: m.indexability.shortTitle,
-                robotsRule: data.robotsRule(for: p, parsed: robots),
-                contentType: p.contentType.split(separator: ";").first.map(String.init) ?? "",
-                responseMs: p.responseTimeMs,
-                sizeKB: (Double(p.sizeBytes) / 1024 * 10).rounded() / 10,
-                depth: m.depth ?? -1,
-                inlinks: m.inlinks,
-                uniqueInlinks: m.uniqueInlinks,
-                weight: m.weight ?? -1,
-                weightRank: m.weightRank ?? .max,
-                outInternal: m.outInternal,
-                outExternal: m.outExternal,
-                words: h?.wordCount ?? 0,
-                title: title,
-                titleLength: title.count,
-                titleCount: h?.titles.count ?? 0,
-                description: desc,
-                descriptionLength: desc.count,
-                h1: h?.h1s.first ?? "",
-                h1Count: count(1),
-                h2: h?.firstH2 ?? "",
-                h2Count: count(2),
-                h3Count: count(3),
-                h4Count: count(4),
-                h5Count: count(5),
-                h6Count: count(6),
-                headingIssues: headingIssues.joined(separator: ", "),
-                canonical: URLNormalizer.display(canonicalURL),
-                canonicalState: canonicalState,
-                metaRobots: (h?.metaRobots ?? []).joined(separator: "; "),
-                inSitemap: data.sitemapIds.contains(p.id) ? "да" : "",
-                redirectTarget: p.redirectURL.map(URLNormalizer.display) ?? "",
-                imagesWithoutAlt: h?.imagesWithoutAlt ?? 0,
-                imagesEmptyAlt: h?.imagesEmptyAlt ?? 0,
-                imagesLongAlt: h?.longAltCount(max: data.config.thresholds.altMax) ?? 0,
-                issuesCount: m.issues.count,
-                charset: p.charset,
-                schemaTypes: p.isContentPage ? h?.schemaTypesSummary ?? "" : "",
-                customFields: p.isContentPage ? h?.customFields : nil
-            )
-        }
-    }
-}
-
-extension RobotsTxt {
-    /// Правило, запретившее адрес, с группой: «Disallow: /blocked/ (User-agent: *)». Пусто – адрес не запрещён.
-    /// shortcut: в обходе хранится robots.txt только стартового хоста – для других хостов (режим «С поддоменами»)
-    /// правило не показывается. Переделать, если понадобится: запоминать правило в записи страницы при обходе.
-    func blockingRule(for url: String, start: String, preset: UserAgentPreset) -> String {
-        guard CrawlScope.origin(of: url) == CrawlScope.origin(of: start),
-              let decided = decisiveRule(RobotsTxt.pathAndQuery(of: url), token: preset.robotsToken), !decided.rule.allow
-        else { return "" }
-        return "\(decided.rule.line) (User-agent: \(decided.agent))"
-    }
-}
-
-extension CrawlData {
-    /// `RobotsTxt.blockingRule` страницы, закрытой в robots.txt. Считается по сохранённому тексту robots.txt, поэтому работает и на старых обходах.
-    public func robotsRule(for p: PageRecord, parsed: RobotsTxt? = nil) -> String {
-        guard p.state == .blockedByRobots, let robots = parsed ?? robotsText.map(RobotsTxt.init(text:)), let start = startId else { return "" }
-        return robots.blockingRule(for: p.url, start: url(start), preset: config.userAgentPreset)
-    }
 }
 
 /// Строка таблицы ссылок.
 public struct LinkRow: Identifiable, Sendable, Hashable {
-    /// Индекс в `CrawlData.links`; у строк из файла обхода (`CrawlReader`) – `rowid` ссылки.
+    /// `rowid` ссылки в файле обхода.
     public var id: Int
     public var sourceId: Int32
     public var targetId: Int32
@@ -190,36 +84,8 @@ public struct LinkRow: Identifiable, Sendable, Hashable {
     public var targetStatus: Int
     public var targetStatusText: String
 
-    public static func make(_ i: Int, _ l: LinkRecord, _ data: CrawlData, display: [String]? = nil) -> LinkRow {
-        func show(_ id: Int32) -> String {
-            if let display, Int(id) < display.count { return display[Int(id)] }
-            return URLNormalizer.display(data.url(id))
-        }
-        let target = data.page(l.target)
-        let statusText: String
-        if let t = target {
-            switch t.state {
-            case .blockedByRobots: statusText = "robots.txt"
-            case .failed: statusText = "ошибка"
-            case .fetched: statusText = String(t.statusCode)
-            }
-        } else {
-            statusText = ""
-        }
-        return LinkRow(
-            id: i, sourceId: l.source, targetId: l.target,
-            source: show(l.source),
-            target: show(l.target),
-            anchor: l.anchor, kind: l.kind.title, rel: l.rel.title, zone: l.zone.title,
-            external: l.external,
-            targetStatus: target?.statusCode ?? 0,
-            targetStatusText: statusText
-        )
-    }
-
-    /// 429 – цель не проверена (сайт ограничил частоту), а не битая (P-4).
-    public var isBroken: Bool { (targetStatus >= 400 && targetStatus != 429) || targetStatusText == "ошибка" }
-    public var isToRedirect: Bool { (300..<400).contains(targetStatus) }
+    /// `TargetResponse.isBroken`: 429 – цель не проверена (сайт ограничил частоту), а не битая (P-4).
+    public var isBroken: Bool
 }
 
 /// Строка таблицы редиректов.
@@ -233,20 +99,6 @@ public struct RedirectRow: Identifiable, Sendable, Hashable {
     public var hops: Int
     public var loop: String
     public var inlinks: Int
-
-    public static func build(_ data: CrawlData, _ a: CrawlAnalysis) -> [RedirectRow] {
-        data.pages.filter(\.isRedirect).map { p in
-            let r = a.redirects[p.id]
-            return RedirectRow(
-                id: p.id, url: URLNormalizer.display(p.url), status: p.statusCode,
-                target: p.redirectURL.map(URLNormalizer.display) ?? "",
-                finalURL: r.map { URLNormalizer.display($0.finalURL) } ?? "",
-                finalStatus: r?.finalStatus ?? 0, hops: r?.hops ?? 1,
-                loop: r?.loop == true ? "петля" : "",
-                inlinks: a.metrics[p.id]?.inlinks ?? 0
-            )
-        }
-    }
 }
 
 /// Строка таблицы цепочек (P-747-8): весь путь от адреса до конечной страницы, шаги – редиректы и canonical.
@@ -263,13 +115,6 @@ public struct ChainRow: Identifiable, Sendable, Hashable {
     public var finalStatus: Int
     public var loop: String
     public var inlinks: Int
-
-    public static func build(_ data: CrawlData, _ a: CrawlAnalysis) -> [ChainRow] {
-        let origin = data.startId.flatMap { CrawlScope.origin(of: data.url($0)) }.map(URLNormalizer.display) ?? ""
-        return data.pages.compactMap {
-            make(from: $0, inlinks: a.metrics[$0.id]?.inlinks ?? 0, origin: origin, page: data.page, canonical: { a.metrics[$0]?.canonicalTarget }, url: data.url)
-        }
-    }
 
     /// Цепочка от страницы, nil – с неё никуда не ведёт. `canonical` – первый canonical страницы, `url` – адрес по id.
     static func make(from start: PageRecord, inlinks: Int, origin: String, page: (Int32) throws -> PageRecord?, canonical: (Int32) throws -> Int32?,
@@ -384,9 +229,9 @@ final class CSVFile {
     }
 }
 
-public enum CSVWriter {
+enum CSVWriter {
     /// Строки берутся из последовательности по одной.
-    public static func write<S: Sequence>(_ rows: S, columns: [CSVColumn<S.Element>], delimiter: CSVDelimiter = .semicolon, to url: URL) throws {
+    static func write<S: Sequence>(_ rows: S, columns: [CSVColumn<S.Element>], delimiter: CSVDelimiter = .semicolon, to url: URL) throws {
         try write(columns: columns, delimiter: delimiter, to: url) { write in for r in rows { try write(r) } }
     }
 
@@ -424,7 +269,7 @@ public enum CSVWriter {
 public enum CSVColumns {
     public static let pages = pages(scale: .average, graphPages: 0)
 
-    /// `graphPages` – страниц в графе ссылок (`LinkGraph.nodeCount`): нужно шкале с суммой 1. Свои поля обхода (P-1066) – последними.
+    /// `graphPages` – страниц в графе ссылок (`AnalysisSummary.Graph.pages`): нужно шкале с суммой 1. Свои поля обхода (P-1066) – последними.
     public static func pages(scale: WeightScale, graphPages: Int, fields: [CustomField] = []) -> [CSVColumn<PageRow>] {
         let columns = pages(scale, graphPages)
         return columns + CustomField.columnTitles(fields, taken: columns.map(\.title)).enumerated().map { i, title in
@@ -516,11 +361,6 @@ public enum CSVColumns {
     ]
 
     /// Все заголовки страниц по порядку – по строке на заголовок.
-    public static func writeHeadingOutline(_ data: CrawlData, delimiter: CSVDelimiter = .semicolon, to url: URL) throws {
-        let rows = data.pages.lazy.filter(\.isContentPage).flatMap { OutlineRow.rows($0.html?.headings ?? [], url: URLNormalizer.display($0.url)) }
-        try CSVWriter.write(rows, columns: headingOutline, delimiter: delimiter, to: url)
-    }
-
     struct OutlineRow {
         var url: String, order: Int, heading: Heading
         static func rows(_ headings: [Heading], url: String) -> [OutlineRow] {

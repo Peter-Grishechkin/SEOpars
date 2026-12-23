@@ -1,42 +1,7 @@
-import AppKit
 import SEOparsCore
 import SwiftUI
-import Synchronization
 
 // «Подготовить ТЗ» (P-1063). Сам текст собирает ядро, `Brief.swift`.
-
-extension Export {
-    /// Спрашивает, куда положить ТЗ, и показывает его в Finder, когда готово. `false` – передумали.
-    @discardableResult
-    static func brief(_ session: CrawlSession, _ issues: [IssueID]) -> Bool {
-        guard session.summary != nil, let dir = chooseFolder("Сохранить сюда") else { return false }
-        writeBrief(session, issues, in: dir) { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
-        return true
-    }
-
-    /// Пишет docx и полные списки страниц в папку «ТЗ-example.ru-2026-12-22». Папка у ТЗ этого сайта за день одна: следующее ложится рядом,
-    /// под своим именем, – готовое правят руками, и второе не должно его стереть.
-    static func writeBrief(_ session: CrawlSession, _ issues: [IssueID], in dir: URL, done: @escaping (URL) -> Void) {
-        let folderName = datedName("ТЗ-\(host(session))"), name = datedName((["ТЗ", host(session)] + (issues.count == 1 ? [issues[0].rawValue] : [])).joined(separator: "-"))
-        // Выбрали саму папку с ТЗ – ещё одна внутри неё не нужна.
-        let folder = dir.lastPathComponent == folderName ? dir : dir.appendingPathComponent(folderName, isDirectory: true)
-        let written = Mutex("")
-        start(session, to: URL(fileURLWithPath: folder.path, isDirectory: true)) {
-            let file = CrawlExport.freeName(name, "docx", in: [folder])
-            try $0.writeBrief(issues, to: $1.appendingPathComponent(file), joining: folder)
-            written.withLock { $0 = file }
-        } done: {
-            done(folder.appendingPathComponent(written.withLock { $0 }))
-        }
-    }
-
-    /// Свободное имя папки: «sitemap-example.ru-2026-12-22», потом «… 2», «… 3». Занято и то, что ещё пишется (`ExportJobs`).
-    static func newFolder(_ name: String, in dir: URL) -> URL {
-        let names = (1...).lazy.map { $0 == 1 ? name : "\(name) \($0)" }
-        let free = names.first { n in ![n, n + ".part"].contains { FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path) } }!
-        return dir.appendingPathComponent(free, isDirectory: true)
-    }
-}
 
 /// Копирует ТЗ в буфер обмена: собирается в фоне, на большом обходе это секунды.
 @MainActor @Observable
@@ -58,7 +23,7 @@ final class BriefCopy {
                 try? await Task.sleep(for: .seconds(2))
                 isDone = false
             } catch is CancellationError {
-            } catch { problem = (error as? StoreError)?.description ?? error.localizedDescription }
+            } catch { problem = error.localizedDescription }
         }
     }
 }
@@ -95,15 +60,16 @@ struct BriefSheet: View {
 
     var body: some View {
         let summary = session.summary
-        let t = summary?.thresholds ?? session.config.thresholds
-        let shown = IssueID.allCases.filter { summary?.count($0) ?? 0 > 0 && audience.includes($0) }
+        let t = session.thresholds
+        let shown = (summary?.found ?? []).filter(audience.includes)
         let issues = shown.filter(chosen.contains)
         VStack(alignment: .leading, spacing: 12) {
             Text("Подготовить ТЗ").font(.headline)
             Text("Задание в Word (docx): что не так, как исправить, адреса и критерий приёмки. В тексте – до 50 адресов на проблему, полные списки – в CSV рядом.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if let queued = summary.map({ _ in session.stats.queued }), queued > 0 || session.isRunning {
-                Label("Обход не закончен, в очереди \(queued): в ТЗ будет предупреждение", systemImage: "hourglass").font(.callout).foregroundStyle(.secondary)
+            if summary != nil, let queued = session.unfinishedQueue {
+                Label(queued == 0 && !session.isRunning ? "Обход не начат: страниц нет" : "Обход не закончен, в очереди \(queued): в ТЗ будет предупреждение", systemImage: "hourglass")
+                    .font(.callout).foregroundStyle(.secondary)
             }
             Picker("Кому", selection: $audience) { ForEach(BriefAudience.allCases) { Text($0.title).tag($0) } }
                 .pickerStyle(.segmented)

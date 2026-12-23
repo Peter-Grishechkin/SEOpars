@@ -1,8 +1,10 @@
 import Foundation
 import SQLite3
 
-public struct StoreError: Error, CustomStringConvertible {
+/// Ошибка, готовый текст которой видит пользователь. Любую ошибку показывать через `localizedDescription`: у чужих `"\(error)"` – это «Error Domain=… UserInfo=…».
+public struct StoreError: LocalizedError, CustomStringConvertible {
     public var description: String
+    public var errorDescription: String? { description }
 }
 
 private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -174,36 +176,12 @@ final class Statement {
 }
 
 /// Запись очереди обхода.
-public struct QueueItem: Sendable, Equatable {
-    public var id: Int32
-    public var depth: Int
+struct QueueItem: Sendable, Equatable {
+    var id: Int32
+    var depth: Int
     /// 0 — найдено по ссылкам, 1 — из sitemap/списка.
-    public var priority: Int
-    public var seq: Int
-}
-
-/// Всё, что лежит в файле обхода.
-public struct StoredCrawl: Sendable {
-    public var config: CrawlConfig
-    public var state: CrawlState
-    public var createdAt: Date
-    public var startId: Int32?
-    public var robotsText: String?
-    public var urls: [String]
-    public var pages: [PageRecord]
-    public var links: [LinkRecord]
-    public var queue: [QueueItem]
-    public var sitemapIds: [Int32]
-    /// Файлы sitemap по URL (№ 104). В файлах старше 2026-11-12 таблицы нет — пусто.
-    public var sitemapFiles: [SitemapEntry] = []
-}
-
-/// Что пишется один раз, при подготовке обхода.
-struct StoredStart: Sendable {
-    var startId: Int32?
-    var robotsText: String?
-    var sitemapIds: [Int32]
-    var sitemapFiles: [SitemapEntry]
+    var priority: Int
+    var seq: Int
 }
 
 /// Что нужно обходчику, чтобы продолжить обход: без содержимого страниц и ссылок.
@@ -228,11 +206,13 @@ struct StoreWrite {
     var queueRemove: [Int32] = []
     var sitemapIds: [Int32] = []
     var sitemapFiles: [SitemapEntry] = []
+    /// Правила страниц, закрытых в обходе 0.15 и старше: там они не записаны.
+    var closingRules: [(id: Int32, rule: String)] = []
     var meta: [String: Data] = [:]
 
     var isEmpty: Bool {
         newURLs.isEmpty && pages.isEmpty && links.isEmpty && queueAdd.isEmpty && queueRemove.isEmpty && sitemapIds.isEmpty
-            && sitemapFiles.isEmpty && meta.isEmpty
+            && sitemapFiles.isEmpty && closingRules.isEmpty && meta.isEmpty
     }
 }
 
@@ -242,6 +222,9 @@ public final class CrawlStore: @unchecked Sendable {
     let db: SQLiteDB
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+    /// Робот обхода для записи страниц. Запоминается: после начала обхода он не меняется, а разбирать на каждую пачку страниц все настройки вместе со списком
+    /// URL долго – 500 тысяч адресов занимают 119 мс (P-747-47).
+    private var preset: UserAgentPreset?
 
     public static let fileExtension = "seocrawl"
 
@@ -316,10 +299,7 @@ public final class CrawlStore: @unchecked Sendable {
 
     public func saveConfig(_ config: CrawlConfig) throws {
         try setMeta("config", try encoder.encode(config))
-    }
-
-    public func saveState(_ state: CrawlState) throws {
-        try setMeta("state", Data(state.rawValue.utf8))
+        preset = nil
     }
 
     func write(_ w: StoreWrite) throws {
@@ -360,6 +340,10 @@ public final class CrawlStore: @unchecked Sendable {
                 let st = try db.prepare("INSERT OR IGNORE INTO sitemap_files(id, file) VALUES(?, ?)")
                 for e in w.sitemapFiles { try st.bind(e.id, e.file).run() }
             }
+            if !w.closingRules.isEmpty {
+                let st = try db.prepare("UPDATE pages SET robots_rule = ? WHERE id = ? AND robots_rule IS NULL")
+                for r in w.closingRules { try st.bind(r.rule, r.id).run() }
+            }
             for (k, v) in w.meta { try setMeta(k, v) }
         }
         // Обход встал (пауза, завершение): переносим всё из -wal в сам файл. Приложение держит соединение
@@ -371,7 +355,8 @@ public final class CrawlStore: @unchecked Sendable {
     }
 
     private func insert(_ pages: [PageRecord]) throws {
-        let preset = try config().userAgentPreset
+        let preset = try preset ?? config().userAgentPreset
+        self.preset = preset
         var st: Statement?
         for p in pages {
             let row = try SchemaV2.row(p, preset: preset, encoder: encoder)
@@ -389,10 +374,13 @@ public final class CrawlStore: @unchecked Sendable {
         do { data = try meta("config") } catch {
             // Так выглядит копия обхода до P-7, у которого данные остались в -wal.
             throw StoreError(description: "В файле нет данных обхода. Возможно, это копия без файла «.seocrawl-wal», который лежит рядом "
-                + "с исходным обходом: скопируйте их вместе или откройте исходный обход в SEOpars и закройте приложение (\(error))")
+                + "с исходным обходом: скопируйте их вместе или откройте исходный обход в SEOpars и закройте приложение (\(error.localizedDescription))")
         }
         guard let data else { throw StoreError(description: "В файле нет настроек обхода") }
-        return try decoder.decode(CrawlConfig.self, from: data)
+        // С подробностями: по общему «данные в неверном формате» не понять, какие и чьи.
+        do { return try decoder.decode(CrawlConfig.self, from: data) } catch {
+            throw StoreError(description: "Настройки обхода в файле \(fileURL.path) не читаются: \(error)")
+        }
     }
 
     func state() throws -> CrawlState {
@@ -404,7 +392,7 @@ public final class CrawlStore: @unchecked Sendable {
     }
 
     /// Адреса по порядку id. id выдаются подряд с нуля; на случай дыр – пустые строки.
-    public func urls() throws -> [String] {
+    func urls() throws -> [String] {
         var urls: [String] = []
         let st = try db.prepare("SELECT id, url FROM urls ORDER BY id")
         while try st.step() {
@@ -414,36 +402,6 @@ public final class CrawlStore: @unchecked Sendable {
         return urls
     }
 
-    /// Все страницы по порядку id или только указанные, в их порядке.
-    public func pages(_ ids: [Int32]? = nil) throws -> [PageRecord] {
-        let st = try db.prepare("SELECT pages.*, urls.url FROM pages LEFT JOIN urls USING(id)" + (ids == nil ? " ORDER BY id" : " WHERE id = ?"))
-        let row = NamedRow(st)
-        var pages: [PageRecord] = []
-        if let ids {
-            for id in ids {
-                guard try st.bind(id).step() else { throw StoreError(description: "В файле обхода нет страницы \(id)") }
-                pages.append(try SchemaV2.page(row, decoder: decoder))
-            }
-        } else {
-            while try st.step() { pages.append(try SchemaV2.page(row, decoder: decoder)) }
-        }
-        return pages
-    }
-
-    /// Ссылки в порядке записи: rowid только растёт, ссылки не удаляются.
-    public func links() throws -> [LinkRecord] {
-        var links: [LinkRecord] = []
-        let st = try db.prepare("SELECT source, target, anchor, rel, kind, zone, external FROM links ORDER BY rowid")
-        while try st.step() {
-            links.append(LinkRecord(
-                source: Int32(st.int(0)), target: Int32(st.int(1)), anchor: st.string(2) ?? "",
-                rel: RelFlags(rawValue: UInt8(st.int(3))), kind: LinkKind(rawValue: UInt8(st.int(4))) ?? .anchor,
-                zone: LinkZone(rawValue: UInt8(st.int(5))) ?? .other, external: st.int(6) != 0
-            ))
-        }
-        return links
-    }
-
     private func number(_ sql: String) throws -> Int {
         let st = try db.prepare(sql)
         return try st.step() ? st.int(0) : 0
@@ -451,7 +409,7 @@ public final class CrawlStore: @unchecked Sendable {
 
     func lastLinkRow() throws -> Int { try number("SELECT MAX(rowid) FROM links") }
 
-    private func ids(_ table: String) throws -> [Int32] {
+    func ids(_ table: String) throws -> [Int32] {
         var ids: [Int32] = []
         let st = try db.prepare("SELECT id FROM \(table)")
         while try st.step() { ids.append(Int32(st.int(0))) }
@@ -464,48 +422,64 @@ public final class CrawlStore: @unchecked Sendable {
         let st = try db.prepare("SELECT url FROM urls WHERE id = ?").bind(try startId())
         return try st.step() ? st.string(0) ?? "" : ""
     }
-    func robotsText() throws -> String? { try meta("robots").map { String(decoding: $0, as: UTF8.self) } }
-
-    private func start() throws -> StoredStart {
-        var start = StoredStart(startId: try startId(), robotsText: try robotsText(), sitemapIds: try ids("sitemap"), sitemapFiles: [])
-        let fs = try db.prepare("SELECT id, file FROM sitemap_files ORDER BY rowid")
-        while try fs.step() { start.sitemapFiles.append(SitemapEntry(id: Int32(fs.int(0)), file: fs.string(1) ?? "")) }
-        return start
+    /// Пусто – robots.txt на сайте нет, nil – до него обход не дошёл. Пустое значение SQLite хранит как NULL, поэтому смотрим и на саму строку `meta`.
+    func robotsText() throws -> String? {
+        let st = try db.prepare("SELECT value FROM meta WHERE key = 'robots'")
+        return try st.step() ? st.data(0).map { String(decoding: $0, as: UTF8.self) } ?? "" : nil
+    }
+    /// nil – обход сделан в 0.15 или старше: был ли сбой, там не записано.
+    func robotsFailures() throws -> [String: RobotsFailure]? { try meta("robotsFailures").map { try decoder.decode([String: RobotsFailure].self, from: $0) } }
+    /// Закрытые страницы без записанного правила.
+    func closedWithoutRule() throws -> [URLEntry] {
+        var found: [URLEntry] = []
+        let st = try db.prepare("SELECT id, url FROM pages JOIN urls USING(id) WHERE state = '\(PageState.blockedByRobots.rawValue)' AND robots_rule IS NULL")
+        while try st.step() { found.append(URLEntry(id: Int32(st.int(0)), url: st.string(1) ?? "")) }
+        return found
     }
 
-    private func queue() throws -> [QueueItem] {
+    func queue() throws -> [QueueItem] {
         var queue: [QueueItem] = []
         let qs = try db.prepare("SELECT id, depth, priority, seq FROM queue ORDER BY priority, seq")
         while try qs.step() { queue.append(QueueItem(id: Int32(qs.int(0)), depth: qs.int(1), priority: qs.int(2), seq: qs.int(3))) }
         return queue
     }
 
-    /// Весь обход в память. Окну и CLI не нужен: только вкладке «Граф», тестам и стенду.
-    public func load() throws -> StoredCrawl {
-        // Одним снимком: обходчик может в это время писать.
-        try db.exec("BEGIN")
-        defer { try? db.exec("COMMIT") }
-        let start = try start()
-        return StoredCrawl(config: try config(), state: try state(), createdAt: try createdAt(), startId: start.startId, robotsText: start.robotsText,
-                           urls: try urls(), pages: try pages(), links: try links(), queue: try queue(), sitemapIds: start.sitemapIds, sitemapFiles: start.sitemapFiles)
-    }
-
     /// Адресов, которые ещё предстоит обойти.
     public func queueCount() throws -> Int { try number("SELECT COUNT(*) FROM queue WHERE id NOT IN (SELECT id FROM pages)") }
+
+    /// Сколько адресов осталось обойти. nil – обход закончен, 0 – не начат: robots.txt и sitemap не дочитаны, страниц нет. Решает очередь, а не отметка
+    /// о завершении: её нет и у обхода, который оборвался, когда обойдено было уже всё. Очереди верить можно: страница, её ссылки и новые адреса
+    /// пишутся одной транзакцией, а начатый адрес стоит в очереди, пока страница не записана (P-747-49).
+    public func unfinishedQueue() throws -> Int? {
+        let queued = try queueCount()
+        if queued > 0 { return queued }
+        return try startId() == nil && state() != .finished ? 0 : nil
+    }
+
+    /// Состояние обхода, который сейчас не идёт, – для окна и списка обходов. Обходить больше нечего – «Завершён», даже если он оборвался или встал на паузу
+    /// на последней странице: «Прерван» и «Пауза» без «Продолжить» сбивали бы с толку (P-747-49).
+    func restingState() throws -> CrawlState {
+        let state = try state()
+        if try state == .finished || unfinishedQueue() == nil { return .finished }
+        return state.isActive || state == .idle ? .interrupted : state
+    }
 
     /// Счётчики обхода по записанным страницам. Адрес и заголовки берутся только у отказов и редиректов – на них смотрит подсказка про закрытый
     /// сайт (P-765, P-1069), а разбирать заголовки каждой страницы дольше всего остального.
     public func stats() throws -> CrawlStats {
         var stats = CrawlStats()
+        // Файл старше колонки, открытый только для чтения: `report` в CLI.
+        let rule = try SchemaV2.missingColumns(db).contains { $0.0 == "robots_rule" } ? "NULL" : "robots_rule"
         let st = try db.prepare("""
             SELECT state, status, CASE WHEN special THEN (SELECT url FROM urls WHERE urls.id = p.id) END, CASE WHEN special THEN redirect_url END,
-            CASE WHEN special THEN headers END FROM (SELECT *, status IN (401, 403, 429, 503) OR status BETWEEN 300 AND 399 AS special FROM pages) AS p
+            CASE WHEN special THEN headers END, \(rule) FROM (SELECT *, status IN (401, 403, 429, 503) OR status BETWEEN 300 AND 399 AS special FROM pages) AS p
             """)
         while try st.step() {
             var p = PageRecord(id: 0, url: st.string(2) ?? "", state: st.string(0).flatMap(PageState.init(rawValue:)) ?? .failed)
             p.statusCode = st.int(1)
             p.redirectURL = st.string(3)
             p.headers = try st.data(4).map { try decoder.decode([String: String].self, from: $0) } ?? [:]
+            p.robotsRule = st.string(5)
             stats.add(p)
         }
         stats.queued = try queueCount()
@@ -524,6 +498,7 @@ public final class CrawlStore: @unchecked Sendable {
         public var startURL: String
         public var createdAt: Date
         public var pages: Int
+        /// `restingState()`: идёт ли обход сейчас, по файлу не узнать.
         public var state: CrawlState
         /// Файл 0.9.0 или старше: в списке он есть, но не открывается.
         public var isOutdated = false
@@ -539,7 +514,7 @@ public final class CrawlStore: @unchecked Sendable {
         let store = CrawlStore(fileURL: url, db: try SQLiteDB(path: url.path, readOnly: true))
         let cfg = try store.config(), state = try store.state()
         return Summary(fileURL: url, startURL: cfg.mode == .list ? (cfg.listURLs.first ?? "Список URL") : cfg.startURL, createdAt: try store.createdAt(),
-                       pages: try store.pageCount(state), state: state, isOutdated: try store.version() == nil)
+                       pages: try store.pageCount(state), state: (try? store.restingState()) ?? .interrupted, isOutdated: try store.version() == nil)
     }
 
     /// Число страниц для списка. Счёт по таблице читает её всю, на 500 тысячах страниц – до полутора секунд (P-747-23), поэтому у стоящего обхода,

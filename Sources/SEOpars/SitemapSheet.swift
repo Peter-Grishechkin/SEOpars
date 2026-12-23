@@ -49,7 +49,7 @@ struct SitemapSheet: View {
         .task(id: session.revision) {
             guard let reader = session.reader else { return }
             do { (plan, problem) = (try await reader.background { try CrawlExport($0).sitemapPlan() }, nil) } catch {
-                if !Task.isCancelled { problem = (error as? StoreError)?.description ?? error.localizedDescription }
+                if !Task.isCancelled { problem = error.localizedDescription }
             }
         }
     }

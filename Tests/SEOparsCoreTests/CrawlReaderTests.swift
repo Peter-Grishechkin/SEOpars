@@ -87,7 +87,6 @@ import Testing
 
     /// `PageFilter.matches` из PageTables.swift.
     static func matches(_ f: PageFilter, _ r: PageRow, _ t: Thresholds) -> Bool {
-        let isContent = r.isContent
         switch f {
         case .all: return true
         case .ok: return r.status == 200
@@ -99,20 +98,20 @@ import Testing
         case .clientError: return r.responseClass == .clientError
         case .serverError: return r.responseClass == .serverError
         case .noResponse: return r.responseClass == .noResponse
-        case .blocked: return r.responseClass == .blockedByRobots
+        case .blocked: return r.indexability == Indexability.blockedByRobots.title
         case .notChecked: return r.responseClass == .notChecked
         case .inSitemap: return !r.inSitemap.isEmpty
         case .html: return r.contentType.contains("html")
         case .deep: return r.depth > t.maxClickDepth
-        case .orphans: return isContent && r.uniqueInlinks == 0
-        case .noTitle: return isContent && r.title.isEmpty
-        case .titleLength: return isContent && !r.title.isEmpty && (r.titleLength < t.titleMin || r.titleLength > t.titleMax)
-        case .noDescription: return isContent && r.description.isEmpty
-        case .descriptionLength: return isContent && !r.description.isEmpty && (r.descriptionLength < t.descriptionMin || r.descriptionLength > t.descriptionMax)
-        case .noCanonical: return isContent && r.canonicalState == "нет"
-        case .canonicalOther: return r.canonicalState == "на другой"
-        case .noH1: return isContent && r.h1Count == 0
-        case .multipleH1: return r.h1Count > 1
+        case .orphans: return r.hasHTML && r.uniqueInlinks == 0
+        case .noTitle: return r.hasHTML && r.title.isEmpty
+        case .titleLength: return r.hasHTML && !r.title.isEmpty && (r.titleLength < t.titleMin || r.titleLength > t.titleMax)
+        case .noDescription: return r.hasHTML && r.description.isEmpty
+        case .descriptionLength: return r.hasHTML && !r.description.isEmpty && (r.descriptionLength < t.descriptionMin || r.descriptionLength > t.descriptionMax)
+        case .noCanonical: return r.canonicalState == "нет"
+        case .canonicalOther: return r.hasHTML && r.canonicalState == "на другой"
+        case .noH1: return r.hasHTML && r.h1Count == 0
+        case .multipleH1: return r.hasHTML && r.h1Count > 1
         case .headingIssues: return !r.headingIssues.isEmpty
         case .withSchema: return !["", "нет", "не прочитана"].contains(r.schemaTypes)
         case .noSchema: return r.schemaTypes == "нет"
@@ -139,7 +138,7 @@ import Testing
             case .internalLinks: !l.external
             case .external: l.external
             case .broken: !l.external && l.isBroken
-            case .toRedirect: !l.external && l.isToRedirect
+            case .toRedirect: !l.external && (300..<400).contains(l.targetStatus)
             case .nofollow: l.rel.contains("nofollow")
             case .nav: l.zone == LinkZone.nav.title || l.zone == LinkZone.header.title
             case .footer: l.zone == LinkZone.footer.title
@@ -315,7 +314,7 @@ import Testing
         try Self.each(110..<125) { p, seed in
             for page in p.data.pages {
                 let d = try #require(try p.reader.page(page.id)), m = try #require(p.analysis.metrics[page.id])
-                #expect(d.page == page && d.metrics.canonicalTargets == m.canonicalTargets && Set(d.metrics.issues) == Set(m.issues), "\(page.id), seed \(seed)")
+                #expect(d.page == page && Set(d.metrics.issues) == Set(m.issues), "\(page.id), seed \(seed)")
                 #expect(d.incoming == p.analysis.inlinks[page.id]?.count ?? 0 && d.outgoing == p.analysis.outlinks[page.id]?.count ?? 0)
                 #expect(d.robotsRule == p.data.robotsRule(for: page) && d.redirects == CrawlAnalyzer.redirectChain(from: page.id, in: p.data))
                 #expect(d.inSitemap == p.data.sitemapIds.contains(page.id) && Set(d.sitemapFiles) == Set(p.data.sitemapFiles[page.id] ?? []))
@@ -394,7 +393,7 @@ import Testing
             switch i {
             case .inMultipleSitemaps: return (p.data.sitemapFiles[r.id] ?? []).map(URLNormalizer.display).joined(separator: " | ")
             case .canonicalMultipleSame, .canonicalMultipleDifferent:
-                return (m?.canonicalTargets ?? []).map { URLNormalizer.display(p.data.url($0)) }.joined(separator: " | ")
+                return (p.analysis.canonicalTargets[r.id] ?? []).map { URLNormalizer.display(p.data.url($0)) }.joined(separator: " | ")
             case .canonicalRelative: return (page?.html?.canonicals ?? []).joined(separator: " | ")
             case .blockedByRobots: return r.robotsRule.isEmpty ? r.indexability : r.robotsRule
             default: return r.canonicalState == "на другой" ? "\(r.indexability) → \(r.canonical)" : r.indexability
@@ -421,11 +420,11 @@ import Testing
         case .urls: return r.indexability
         case .content:
             switch i {
-            case .imagesWithoutAlt: return images(r.imagesWithoutAlt, page?.html?.imagesWithoutAltSamples ?? [])
-            case .imagesEmptyAlt: return images(r.imagesEmptyAlt, page?.html?.imagesEmptyAltSamples ?? [])
+            case .imagesWithoutAlt: return images(page?.html?.imagesWithoutAlt ?? 0, page?.html?.imagesWithoutAltSamples ?? [])
+            case .imagesEmptyAlt: return images(page?.html?.imagesEmptyAlt ?? 0, page?.html?.imagesEmptyAltSamples ?? [])
             case .imagesLongAlt:
                 let max = p.data.config.thresholds.altMax
-                return images(r.imagesLongAlt, (page?.html?.longestAlts ?? []).filter { $0.length > max }.map { "\($0.src) (\($0.length))" })
+                return images(page?.html?.longAltCount(max: max) ?? 0, (page?.html?.longestAlts ?? []).filter { $0.length > max }.map { "\($0.src) (\($0.length))" })
             case .jsRenderedContent: return page?.html?.jsRenderingSummary ?? ""
             default: return r.title
             }
@@ -457,8 +456,10 @@ import Testing
             let o = try p.reader.overview()
             #expect(o.stats == stats && o.stats.accessNotice(userAgent: "Googlebot", final: true) == stats.accessNotice(userAgent: "Googlebot", final: true), "seed \(seed)")
             #expect(o.content == p.data.pages.count(where: \.isContentPage) && o.sitemapURLs == p.data.sitemapIds.count && o.robotsText == p.data.robotsText)
+            // Закрытые в robots.txt не запрашивались, времени ответа у них нет.
+            let requested = p.data.pages.filter { $0.state != .blockedByRobots }
             #expect(o.internalLinks == p.data.links.count { !$0.external && ($0.kind == .anchor || $0.kind == .image) })
-            #expect(o.responseMs == p.data.pages.map(\.responseTimeMs).reduce(0, +) / p.data.pages.count)
+            #expect(o.responseMs == requested.map(\.responseTimeMs).reduce(0, +) / max(requested.count, 1))
             #expect(o.countsWholeText == ExportTests.countsWholeText(p.data) && o.contentAreaEmpty == p.data.pages.count { $0.html?.contentAreaIsEmpty == true })
         }
     }

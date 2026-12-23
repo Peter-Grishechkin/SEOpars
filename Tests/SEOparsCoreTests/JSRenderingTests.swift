@@ -36,7 +36,7 @@ import Testing
         #expect(h?.scriptOnlyLinkSamples.count == 5)
     }
 
-    @Test func checkFiresOnlyOnStrongSignals() {
+    @Test func checkFiresOnlyOnStrongSignals() throws {
         let normal = SFChecksTests.page(0, "https://e.com/") { $0.scriptCount = 3; $0.scriptOnlyLinks = 2; $0.anchorTargets = 40 }
         let menuInScripts = SFChecksTests.page(1, "https://e.com/a") { $0.scriptCount = 50; $0.scriptOnlyLinks = 435; $0.anchorTargets = 20 }
         let manyAnchors = SFChecksTests.page(2, "https://e.com/b") { $0.scriptCount = 3; $0.scriptOnlyLinks = 32; $0.anchorTargets = 61 }
@@ -45,16 +45,10 @@ import Testing
         let emptyNoScripts = SFChecksTests.page(5, "https://e.com/e") { $0.scriptCount = 0; $0.scriptOnlyLinks = 0; $0.anchorTargets = 0; $0.wordCount = 3 }
         // Обход до 2026-12-02: признаков нет, проверка молчит даже на пустой странице.
         let old = SFChecksTests.page(6, "https://e.com/f") { $0.wordCount = 0 }
-        let a = CrawlAnalyzer.analyze(SFChecksTests.crawl([normal, menuInScripts, manyAnchors, fewInScripts, emptyShell, emptyNoScripts, old]))
+        let a = try StoreAnalyzerTests.check(SFChecksTests.crawl([normal, menuInScripts, manyAnchors, fewInScripts, emptyShell, emptyNoScripts, old]))
         #expect(SFChecksTests.ids(a, .jsRenderedContent) == [1, 4])
         #expect(IssueID.jsRenderedContent.severity == .warning && IssueID.jsRenderedContent.group == .content)
         #expect(menuInScripts.html?.jsRenderingSummary == "адресов только в скриптах: 435, ссылок <a>: 20; слов в HTML: 300, скриптов: 50")
         #expect(old.html?.jsRenderingSummary == nil)
-    }
-
-    @Test func oldRecordsDecodeWithoutNewFields() throws {
-        let json = #"{"titles":["T"],"wordCount":5}"#
-        let info = try JSONDecoder().decode(HTMLInfo.self, from: Data(json.utf8))
-        #expect(info.scriptCount == nil && info.scriptOnlyLinks == nil && info.anchorTargets == nil && info.scriptOnlyLinkSamples.isEmpty)
     }
 }

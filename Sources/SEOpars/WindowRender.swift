@@ -102,7 +102,7 @@ enum WindowRender {
                 try FileManager.default.copyItem(atPath: file + suffix, toPath: crawls.path + "/" + URL(fileURLWithPath: file).lastPathComponent + suffix)
             }
         } catch {
-            return fail("Не скопировать обход: \(error)\n")
+            return fail("Не скопировать обход: \(error.localizedDescription)\n")
         }
         for name in ["HOME", "CFFIXED_USER_HOME", "SEOPARS_RENDER_HOME"] { setenv(name, home.path, 1) }
         var arguments = CommandLine.arguments.map { strdup($0) } + [nil]

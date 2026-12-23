@@ -6,7 +6,6 @@ struct ContentView: View {
     @Environment(AppModel.self) private var app
 
     var body: some View {
-        @Bindable var app = app
         NavigationSplitView {
             SidebarView()
                 .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 360)
@@ -33,7 +32,6 @@ struct SidebarView: View {
     @State private var pendingTrash: URL?
 
     var body: some View {
-        @Bindable var app = app
         List(selection: Binding(get: { app.selectedFile }, set: { url in
             if let url { app.open(url) }
         })) {
@@ -45,11 +43,13 @@ struct SidebarView: View {
                             .truncationMode(.middle)
                         let live = app.session?.fileURL == item.fileURL ? app.session : nil
                         let pages = live?.stats.crawled ?? item.pages
-                        let state = live?.state ?? (item.state.isActive ? .interrupted : item.state)
+                        let state = live?.state ?? item.state
                         HStack(spacing: 6) {
                             Text(item.createdAt.formatted(date: .abbreviated, time: .shortened))
                             Text("· \(pages) стр.")
-                            if item.isOutdated {
+                            if app.trashing[item.fileURL] != nil {
+                                Text("· удаляется…")
+                            } else if item.isOutdated {
                                 Text("· старый формат").foregroundStyle(StatusColor.warning)
                             } else if state != .finished {
                                 Text("· \(state.title)")
@@ -141,21 +141,22 @@ struct NewCrawlView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .sheet(isPresented: $showSettings) {
-            SettingsView(config: $app.draft, headerValues: $app.headerValues, editable: true)
+            SettingsView(config: $app.draft, headerValues: $app.headerValues)
         }
         .sheet(isPresented: $showList) {
             URLListSheet(urls: $app.draft.listURLs)
         }
     }
 
+    /// Только главное и о том, что будет, а не что было: поэтому не `settingLines`, но названия те же.
     func settingsLines(_ c: CrawlConfig) -> [(String, String)] {
         [
             ("Границы", c.scope.title),
-            ("Глубина", c.maxDepth > 0 ? "до \(c.maxDepth)" : "без ограничения"),
+            ("Предел глубины", c.depthSummary),
             ("Потоков / пауза", "\(c.concurrency) / \(c.delayMs) мс"),
-            ("Робот", c.userAgentPreset.title),
-            ("robots.txt", c.respectRobots ? "учитывается" : "игнорируется"),
-        ] + (c.accessSummary.map { [("Доступ", $0)] } ?? []) + (c.rewriteSummary.map { [("Переписывание", $0)] } ?? [])
+            ("User-Agent", c.agentSummary),
+            ("Запреты robots.txt", c.robotsMode.title),
+        ] + (c.accessSummary.map { [("Доступ", $0)] } ?? []) + (c.rewriteSummary.map { [("Переписывание адресов", $0)] } ?? [])
             + (c.customFields.isEmpty ? [] : [("Свои поля", c.customFields.map(\.title).joined(separator: ", "))])
     }
 }
@@ -168,7 +169,7 @@ struct URLListSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Список URL").font(.headline)
-            Text("По одному адресу в строке. Ссылки со страниц не обходятся, редиректы — да.")
+            Text("По одному адресу в строке, строки с «#» пропускаются. Ссылки со страниц не обходятся, редиректы – да.")
                 .font(.callout).foregroundStyle(.secondary)
             TextEditor(text: $text)
                 .font(.system(.body, design: .monospaced))
@@ -176,11 +177,7 @@ struct URLListSheet: View {
                 .border(Color.secondary.opacity(0.3))
             HStack {
                 Button("Загрузить из .txt…") {
-                    let panel = NSOpenPanel()
-                    panel.allowedContentTypes = [.plainText]
-                    if panel.runModal() == .OK, let url = panel.url, let s = try? String(contentsOf: url, encoding: .utf8) {
-                        text = s
-                    }
+                    if let list = Export.chooseAddressList() { text = list.joined(separator: "\n") }
                 }
                 Spacer()
                 Text("\(parsed.count) URL").foregroundStyle(.secondary)
@@ -196,9 +193,7 @@ struct URLListSheet: View {
         .onAppear { text = urls.joined(separator: "\n") }
     }
 
-    var parsed: [String] {
-        text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-    }
+    var parsed: [String] { WeightReport.readList(text) }
 }
 
 // MARK: - Экран обхода
@@ -437,8 +432,8 @@ struct CrawlToolbar: ToolbarContent {
                     .help("Поставить обход на паузу")
                     .disabled(session.state == .pausing)
                 Button { session.stop() } label: { Label("Остановить", systemImage: "stop.fill") }
+                    // И после «Паузы»: она ждёт, пока прочитаются все файлы sitemap, а «Остановить» – нет (P-747-39).
                     .help("Остановить обход (⌘.)")
-                    .disabled(session.state == .pausing)
             } else if session.canResume {
                 Button { session.resume() } label: { Label("Продолжить", systemImage: "play.fill") }
                     .help("Продолжить обход")

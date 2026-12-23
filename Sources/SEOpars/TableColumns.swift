@@ -14,8 +14,10 @@ extension CellText {
             : CellText(r.statusText, color: .of(r.status, failed: r.state == .failed), help: r.statusText, digits: true)
     }
 
-    /// Короткий статус, полный – в подсказке (P-730-7).
-    static func indexability(_ r: PageRow) -> CellText { CellText(r.indexabilityShort, color: r.indexable ? .plain : .warning, help: r.indexability) }
+    /// Короткий статус, полный – в подсказке (P-730-7), у закрытой в robots.txt – с правилом: его колонка по умолчанию скрыта.
+    static func indexability(_ r: PageRow) -> CellText {
+        CellText(r.indexabilityShort, color: r.indexable ? .plain : .warning, help: r.indexability + (r.robotsRule.isEmpty ? "" : ": \(r.robotsRule)"))
+    }
 
     /// Длина title или description: отклонение видно стрелкой, а не только цветом.
     static func length(_ n: Int, _ min: Int, _ max: Int, present: Bool, isContent: Bool) -> CellText {
@@ -98,11 +100,11 @@ extension PageTableKind {
                 url(min: 200, ideal: 300), status,
                 Column("title", "Title", .title, min: 160, ideal: 300) { .help($0.title) },
                 Column("titleLen", "Длина", .titleLength, min: 48, ideal: 58) {
-                    .length($0.titleLength, t.titleMin, t.titleMax, present: !$0.title.isEmpty, isContent: $0.isContent)
+                    .length($0.titleLength, t.titleMin, t.titleMax, present: !$0.title.isEmpty, isContent: $0.hasHTML)
                 },
                 Column("desc", "Description", .description, min: 160, ideal: 320) { .help($0.description) },
                 Column("descLen", "Длина", .descriptionLength, min: 48, ideal: 58) {
-                    .length($0.descriptionLength, t.descriptionMin, t.descriptionMax, present: !$0.description.isEmpty, isContent: $0.isContent)
+                    .length($0.descriptionLength, t.descriptionMin, t.descriptionMax, present: !$0.description.isEmpty, isContent: $0.hasHTML)
                 },
                 Column("canonicalState", "Canonical", .canonicalState, min: 60, ideal: 80) { CellText($0.canonicalState) },
                 Column("canonical", "Canonical URL", .canonical, min: 120, ideal: 220) { .url($0.canonical, origin: origin) },
@@ -116,7 +118,7 @@ extension PageTableKind {
             return [
                 url(min: 200, ideal: 320),
                 Column("h1", "H1", .h1, min: 160, ideal: 300) { CellText($0.h1.isEmpty && $0.h1Count > 0 ? "(пусто)" : $0.h1, help: $0.h1) },
-                Column("h1count", "Число H1", .h1Count, min: 50, ideal: 64) { .number($0.h1Count, color: $0.h1Count == 1 ? .plain : .error) },
+                Column("h1count", "Число H1", .h1Count, min: 50, ideal: 64) { .number($0.h1Count, color: $0.h1Count == 1 || !$0.hasHTML ? .plain : .error) },
                 count(2, .h2Count) { $0.h2Count }, count(3, .h3Count) { $0.h3Count }, count(4, .h4Count) { $0.h4Count },
                 count(5, .h5Count) { $0.h5Count }, count(6, .h6Count) { $0.h6Count },
                 Column("hissues", "Проблемы", .headingIssues, min: 100, ideal: 160) { CellText($0.headingIssues, color: .warning) },

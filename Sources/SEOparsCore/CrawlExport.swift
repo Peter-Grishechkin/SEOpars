@@ -18,6 +18,7 @@ public struct CrawlExport: Sendable {
 
     /// Все таблицы в папку.
     public func writeAll(to directory: URL) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         for t in Table.allCases { try write(t, to: directory.appendingPathComponent(t.fileName)) }
     }
 

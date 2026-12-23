@@ -94,7 +94,7 @@ struct InspectorView: View {
             guard let found, let notes = try? await reader.background({ try $0.duplicateNotes(found) }), !Task.isCancelled else { return }
             duplicates = notes
         } catch {
-            if !Task.isCancelled { (details, problem) = (nil, "Не удалось прочитать страницу: \(error)") }
+            if !Task.isCancelled { (details, problem) = (nil, "Не удалось прочитать страницу: \(error.localizedDescription)") }
         }
     }
 
@@ -138,7 +138,7 @@ struct SummaryPane: View {
 
     var body: some View {
         let m = details.metrics
-        let t = session.summary?.thresholds ?? session.config.thresholds
+        let t = session.thresholds
         ScrollView {
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
                 ForEach(Array(lines(t).enumerated()), id: \.offset) { _, line in
@@ -265,7 +265,7 @@ struct SummaryPane: View {
     var canonicalStatus: String {
         switch details.canonicalState {
         case nil: "не загружалась"
-        case .fetched: "\(details.canonicalStatus)"
+        case .fetched: "\(details.canonicalStatus)" + (details.canonicalIsClosed ? ", закрыто в robots.txt" : "")
         case .blockedByRobots: "закрыто в robots.txt"
         case .failed: "нет ответа"
         }
@@ -329,15 +329,13 @@ struct HeadingsPane: View {
 }
 
 /// Входящие или исходящие ссылки страницы. У страницы из меню большого сайта входящих сотни тысяч, поэтому в таблице – первые
-/// `LinksView.displayLimit` по сортировке, а сколько их всего – на вкладке.
+/// `LinkRow.displayLimit` по сортировке, а сколько их всего – на вкладке.
 struct LinksPane: View {
     let session: CrawlSession
     let page: Int32
     let incoming: Bool
     @Binding var pageId: Int32?
     @State private var list = RowList<LinkRow>()
-    @State private var matched = 0
-    @State private var error: (any Error)?
     @State private var anchors: (distinct: Int, top: [(anchor: String, count: Int)])?
     @State private var sort: [ColumnSort<LinkColumn>] = []
     @State private var selected: LinkRow.ID?
@@ -346,16 +344,8 @@ struct LinksPane: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if incoming, matched > 0, let anchors { anchorSummary(anchors) }
-            if matched > list.ids.count {
-                Text("В таблице первые \(list.ids.count) из \(matched). Все – в выгрузке «Ссылки».")
-                    .font(.caption)
-                    .foregroundStyle(StatusColor.warning)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 6)
-            }
-            ReadError(error)
+            if incoming, list.matched > 0, let anchors { anchorSummary(anchors) }
+            FirstRowsNote(list: list, rest: "Все – в выгрузке «Ссылки».")
             LazyTable(list: list, columns: LinkRow.inspectorColumns(incoming: incoming, origin: session.displayOrigin), selection: $selected, sort: $sort,
                       open: go) { l in
                 Button(incoming ? "Перейти к источнику" : "Перейти к цели") { go(l) }
@@ -364,23 +354,11 @@ struct LinksPane: View {
                 Button("Скопировать URL") { Export.copy(incoming ? l.source : l.target) }
             }
         }
-        .task(id: Reload(query: query, revision: session.revision)) { await load() }
+        .task(id: Reload(query: query, revision: session.revision)) { await list.show(query, of: session) }
         .task(id: Reload(query: page, revision: session.revision)) {
             guard incoming, let reader = session.reader else { return }
             let page = page
             if let found = try? await reader.background({ try $0.anchors(to: page, top: 30) }), !Task.isCancelled { anchors = found }
-        }
-    }
-
-    private func load() async {
-        guard let reader = session.reader else { return }
-        let q = query
-        do {
-            let links = try await reader.background { try $0.links(q, limit: LinksView.displayLimit) }
-            await list.show(links.rows, for: q)
-            if !Task.isCancelled { (matched, error) = (links.matched, nil) }
-        } catch {
-            if !Task.isCancelled { self.error = error }
         }
     }
 

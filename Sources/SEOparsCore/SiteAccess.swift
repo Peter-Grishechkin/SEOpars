@@ -115,11 +115,16 @@ public final class MemoryVault: HeaderVault {
 }
 
 extension CrawlConfig {
-    /// Сайт, к которому относятся значения заголовков: хост первого стартового адреса без `www.`.
-    public var headerSite: String? {
-        Crawler.startAddresses(self).lazy.compactMap { URLNormalizer().resolve($0) }.first
-            .flatMap(CrawlScope.host).map(CrawlScope.baseHost)
+    /// Первый верный стартовый адрес. Список дальше него не читается: окно спрашивает на каждую букву, а адресов бывает 50 000 (P-747-47).
+    private var firstAddress: String? {
+        for address in mode == .list ? listURLs : [startURL] {
+            if let url = URLNormalizer().resolve(Crawler.withScheme(address)) { return url }
+        }
+        return nil
     }
+
+    /// Сайт, к которому относятся значения заголовков: хост первого стартового адреса без `www.`.
+    public var headerSite: String? { firstAddress.flatMap(CrawlScope.host).map(CrawlScope.baseHost) }
 
     /// Сохраняет введённые в окне значения: id заголовка → значение, `passwordField` → пароль. Пустое не трогает сохранённое раньше.
     public func saveHeaderValues(_ values: [UUID: String], to vault: any HeaderVault) throws {
@@ -191,7 +196,7 @@ extension CrawlConfig {
 
     /// Стенды часто открыты только по http, поэтому обход не запрещается. nil – предупреждать не о чем.
     public var passwordWarning: String? {
-        guard !login.isEmpty, Crawler.startAddresses(self).lazy.compactMap({ URLNormalizer().resolve($0) }).first?.hasPrefix("http://") == true else { return nil }
+        guard !login.isEmpty, firstAddress?.hasPrefix("http://") == true else { return nil }
         return "Адрес начинается с http://, поэтому пароль уйдёт открытым текстом: его увидит любой, кто перехватит трафик. Если стенд открывается по https, начните с https://"
     }
 

@@ -46,28 +46,6 @@ struct DuplicateGroups: Sendable {
     }
 }
 
-extension DuplicateGroups {
-    /// По обходу в памяти – образец для тестов: группы ищутся по самим значениям, а не по ключам.
-    init(_ data: CrawlData, _ analysis: CrawlAnalysis, _ issue: IssueID) {
-        var numbers: [String: Int64] = [:], rows: [Row] = []
-        for id in (analysis.issues[issue] ?? []).sorted() {
-            guard let p = data.page(id), let h = p.html else { continue }
-            let value = switch issue {
-            case .titleDuplicate: CrawlAnalyzer.key(h.title)
-            case .descriptionDuplicate: CrawlAnalyzer.key(h.description)
-            case .h1Duplicate: CrawlAnalyzer.key(h.h1s.first)
-            case .h2Duplicate: CrawlAnalyzer.key(h.firstH2)
-            case .duplicateContent: h.contentHash
-            default: CrawlAnalyzer.variantKey(p.url)
-            }
-            let key = numbers[value ?? ""] ?? Int64(numbers.count)
-            numbers[value ?? ""] = key
-            rows.append(.init(key: key, inlinks: Int32(analysis.metrics[id]?.uniqueInlinks ?? 0), id: id))
-        }
-        self.init(rows)
-    }
-}
-
 extension IssueID {
     /// У проверок на повторы: ключ в `pages`, отметка анализа и как назвать то, что совпало.
     var duplicate: (key: String, flag: PageFlags, name: String)? {

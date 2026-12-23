@@ -171,21 +171,26 @@ extension CrawlExport {
             plan.notes.append("lastmod нет: Last-Modified у большинства страниц – "
                 + (fresh * 2 > dated ? "время обхода или последние сутки" : "один и тот же час") + ", на дату правки это не похоже. Google неверным датам перестаёт доверять.")
         }
-        plan.warnings = try warnings(c)
+        plan.warnings = try warnings(c, plan.origin)
         return plan
     }
 
-    private static func warnings(_ c: CrawlConnection) throws -> [String] {
-        let config = c.context.config, store = try CrawlStore.open(at: c.results.file, readOnly: true), queued = try store.queueCount()
+    private static func warnings(_ c: CrawlConnection, _ origin: String) throws -> [String] {
+        let config = c.context.config, store = try CrawlStore.open(at: c.results.file, readOnly: true)
         var out: [String] = []
-        if try queued > 0 || store.state().isActive { out.append("Обход не закончен, в очереди \(queued): в файле будут не все страницы сайта.") }
+        if let queued = try store.unfinishedQueue() {
+            out.append(queued == 0 ? "Обход не начат: страниц нет." : "Обход не закончен, в очереди \(queued): в файле будут не все страницы сайта.")
+        }
         let limits = (config.mode == .list ? ["обходился список URL"] : []) + (config.maxDepth > 0 ? ["предел глубины \(config.maxDepth)"] : [])
             + (config.mode == .spider && config.scope == .subfolder ? ["только подпапка"] : [])
             + (config.includePatterns.isEmpty ? [] : ["только адреса по правилам"]) + (config.excludePatterns.isEmpty ? [] : ["часть адресов исключена правилами"])
         if !limits.isEmpty { out.append("Обход был ограничен (\(limits.joined(separator: ", "))): страниц за этими пределами в файле не будет.") }
         let unanswered = try c.count("SELECT COUNT(*) FROM metrics JOIN pages USING(id) WHERE state = ? OR status = 429 OR status >= 500", [PageState.failed.rawValue])
         if unanswered > 0 { out.append("Не загрузились (нет ответа, 429 или 5xx): \(unanswered). Если это временно, повторите обход: сейчас этих страниц в файле нет.") }
-        if !config.respectRobots { out.append("Обход шёл без учёта robots.txt: в файл могли попасть закрытые в нём адреса.") }
+        // В режиме «Игнорировать, но предупреждать» закрытые страницы помечены и в файл не попадают.
+        if config.robotsMode == .ignore { out.append("Обход шёл без учёта robots.txt: в файл могли попасть закрытые в нём адреса.") }
+        // В файле – адреса одного хоста, сбой другого его не касается.
+        else if let note = c.context.robotsNote(of: origin) { out.append("\(note): в файл могли попасть закрытые в нём адреса.") }
         return out
     }
 

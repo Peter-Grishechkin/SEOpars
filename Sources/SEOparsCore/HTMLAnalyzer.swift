@@ -431,7 +431,8 @@ public enum HTMLAnalyzer {
         // Время — целые секунды; дробная часть по стандарту отбрасывается. «.5» — тоже 0.
         let digits = s.prefix(while: { $0.isASCII && $0.isNumber })
         guard !digits.isEmpty || s.first == "." else { return nil }
-        let delay = Double(digits) ?? 0
+        // Цифр бывает сколько угодно, а дальше число станет `Int` (P-747-31).
+        let delay = min(Double(digits) ?? 0, Double(Int32.max))
         s = s.drop(while: { ($0.isASCII && $0.isNumber) || $0 == "." })
         if s.isEmpty { return (delay, nil) }
         guard let sep = s.first, sep.isWhitespace || sep == ";" || sep == "," else { return nil }

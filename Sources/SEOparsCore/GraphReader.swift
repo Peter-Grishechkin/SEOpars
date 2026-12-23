@@ -56,25 +56,6 @@ extension SiteGraph.Version {
     public init(_ results: CrawlResults) { self.init(file: results.file, source: results.summary.source) }
 }
 
-extension Parallel {
-    static var cores: Int { ProcessInfo.processInfo.activeProcessorCount }
-
-    /// Куски 0..<`count` на всех ядрах; то, что дописал каждый, – подряд по порядку кусков. У потока своё соединение.
-    static func collect<T>(_ count: Int, _ source: GraphSource, _ body: @Sendable (GraphConnection, Int, inout [T]) throws -> Void) throws -> [T] {
-        try run(count, threads: Parallel.cores, { Collector<T>(try source.open()) }) { w, i in
-            var items: [T] = []
-            try body(w.c, i, &items)
-            w.chunks.append((i, items))
-        }.flatMap(\.chunks).sorted { $0.0 < $1.0 }.flatMap(\.1)
-    }
-}
-
-private final class Collector<T> {
-    let c: GraphConnection
-    var chunks: [(Int, [T])] = []
-    init(_ c: GraphConnection) { self.c = c }
-}
-
 /// Страницы с весом и всё, из чего собираются снимок графа (`GraphLayout.snapshot`), тип структуры и подсказки (`LinkInsight`). Ссылки лежат в файле:
 /// снимок читает только ссылки своих страниц, подсказки – один раз все, и в памяти остаются итоги по страницам (`LinkFacts`).
 /// Вызывать не из главного потока. Живёт, пока открыта вкладка.
@@ -146,14 +127,11 @@ public struct SiteGraph: Sendable {
             let st = try c.db.prepare("SELECT MAX(id) FROM \(table)")
             return try st.step() ? st.int(0) : 0
         }
-        let end = try last("metrics") + 1, size = max(500, end / 256 + 1)
-        let chunks = try Parallel.run((end + size - 1) / size, threads: Parallel.cores, { try NodeReader(results.reopen()) }) {
-            try $0.read($1, size)
-        }
-        var nodes = chunks.flatMap(\.chunks).sorted { $0.0 < $1.0 }.flatMap(\.1)
+        let lastPage = try last("metrics")
+        var nodes: [Node] = try Parallel.collect(ids: lastPage, { try NodeReader(results.reopen()) }) { try $0.read($1, into: &$2) }
         // Места посчитаны по прежним результатам: между их чтением и этим файл мог переписать новый анализ.
         guard nodes.count == graph.pages else { throw StoreError(description: "Результаты анализа в файле обхода сменились, откройте обход заново") }
-        var nodeOfURL = [Int32](repeating: -1, count: max(end, try last("urls") + 1)), hops = [UInt8](repeating: 0, count: nodeOfURL.count)
+        var nodeOfURL = [Int32](repeating: -1, count: max(lastPage, try last("urls")) + 1), hops = [UInt8](repeating: 0, count: nodeOfURL.count)
         for (n, node) in nodes.enumerated() { nodeOfURL[Int(node.id)] = Int32(n) }
         let redirects = try c.db.prepare("SELECT id, final_id, hops FROM redirects WHERE final_id IS NOT NULL")
         while try redirects.step() {
@@ -215,7 +193,6 @@ public struct SiteGraph: Sendable {
     /// Поток, читающий страницы.
     private final class NodeReader {
         private let rows: Statement
-        private(set) var chunks: [(Int, [Node])] = []
 
         init(_ results: CrawlResults) throws {
             rows = try results.db.prepare("""
@@ -224,9 +201,8 @@ public struct SiteGraph: Sendable {
                 """)
         }
 
-        func read(_ chunk: Int, _ size: Int) throws {
-            var nodes: [Node] = []
-            rows.bind(chunk * size, (chunk + 1) * size)
+        func read(_ ids: Range<Int>, into nodes: inout [Node]) throws {
+            rows.bind(ids.lowerBound, ids.upperBound)
             defer { rows.reset() }
             while try rows.step() {
                 let status = rows.int(5)
@@ -235,7 +211,6 @@ public struct SiteGraph: Sendable {
                                   indexability: Indexability(code: rows.string(7) ?? "", status: status),
                                   state: rows.string(8).flatMap(PageState.init(rawValue:)) ?? .failed, isContent: status == 200 && rows.int(9) != 0, nofollow: rows.int(10) != 0))
             }
-            chunks.append((chunk, nodes))
         }
     }
 
@@ -250,7 +225,7 @@ public struct SiteGraph: Sendable {
             var heads: [(node: Int, name: String, slash: Bool)] = []
         }
         let size = 2000
-        let chunks: [Chunk] = try Parallel.collect((nodes.count + size - 1) / size, source) { c, i, out in
+        let chunks: [Chunk] = try Parallel.collect((nodes.count + size - 1) / size, source.open) { c, i, out in
             var chunk = Chunk(), known: [String: Int32] = [:]
             for n in (i * size)..<min(nodes.count, (i + 1) * size) {
                 let url = URLComponents(string: try c.url(nodes[n].id)), name = GraphLayout.section(of: url, in: root)

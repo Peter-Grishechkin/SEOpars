@@ -237,3 +237,19 @@ extension CustomField {
         HTMLAnalyzer.parse(html, fields: FieldExtractor(fields)).info.customFields ?? []
     }
 }
+
+extension ZoneRule {
+    /// Ссылка вставленного HTML: зона по правилам и по одной эвристике.
+    public struct Preview: Sendable, Equatable {
+        public var link: String
+        public var zone: LinkZone
+        public var heuristic: LinkZone
+    }
+
+    /// Первые 50 ссылок вставленного HTML – для проверки правил в настройках.
+    public static func preview(_ rules: [ZoneRule], html: String) -> [Preview] {
+        zip(HTMLAnalyzer.parse(html, zoneRules: rules).links, HTMLAnalyzer.parse(html).links).prefix(50).map { r, h in
+            Preview(link: r.anchor.isEmpty ? r.href : "\(r.anchor) – \(r.href)", zone: r.zone, heuristic: h.zone)
+        }
+    }
+}

@@ -211,11 +211,66 @@ import Testing
         try await wait("повтор") { list.row(at: 301) != nil }
     }
 
-    @Test func readyRows() async throws {
-        let list = RowList<Row>()
-        await list.show((0..<5000).map { Row(id: $0, text: "готова \($0)") }, for: "ссылки")
+    // MARK: Только первые строки: «Ссылки» и вкладки инспектора (P-747-48)
+
+    /// Строки `range` из `matched`. Ждёт, пока читателя держат, как чтение из файла; `failsLate` – ошибка в самом конце.
+    func first(_ text: String, _ range: Range<Int32>, of matched: Int, _ reader: Reader, failsLate: Bool = false) -> @Sendable () async throws -> (rows: [Row], matched: Int) {
+        let load = reader.load(text)
+        return {
+            let rows = try await load(Array(range))
+            if failsLate { throw StoreError(description: "\(text): не прочиталось") }
+            return (rows, matched)
+        }
+    }
+
+    @Test func firstRowsOfMany() async throws {
+        let reader = Reader(), list = RowList<Row>()
+        await list.show(for: "ссылки", first: first("готова", 0..<5000, of: 70_000, reader))
         list.visible = 4980..<5000
         try await wait("конец") { list.row(at: 4999) != nil }
-        #expect(list.ids.count == 5000 && list.row(at: 4999)?.text == "готова 4999")
+        #expect(list.ids.count == 5000 && list.matched == 70_000 && list.row(at: 4999)?.text == "готова 4999")
+        // Дальше строки уже в памяти, файл больше не читается.
+        #expect(reader.requests.count == 1 && !reader.onMain)
+        // У обычного списка под запросом столько же, сколько в нём.
+        await list.show(for: "все", order: { [1, 2] }, load: reader.load("а"))
+        #expect(list.matched == 2)
+    }
+
+    /// Фильтр быстро переключили: ни строки, ни число, ни ошибка прошлого запроса на экран не попадают, даже если он ответил последним.
+    @Test(arguments: [false, true]) func lateFirstRowsAreDropped(_ fails: Bool) async throws {
+        let list = RowList<Row>(), slow = Reader(), quick = Reader()
+        slow.hold()
+        let late = first("прошлый", 0..<10, of: 10_000, slow, failsLate: fails)
+        let old = Task { await list.show(for: "прошлый", first: late) }
+        try await wait("прошлый запрос") { slow.requests.count == 1 }
+        #expect(list.isUpdating)
+        await list.show(for: "новый", first: first("новый", 5..<8, of: 300, quick))
+        var replaced = 0
+        let table = Table()
+        table.replaced = { _, _ in replaced += 1 }
+        list.table = table
+        slow.release()
+        await old.value
+        #expect(list.ids == [5, 6, 7] && list.matched == 300 && list.row(at: 0)?.text == "новый 5" && list.error == nil && !list.isUpdating && replaced == 0)
+    }
+
+    /// Ушли с вкладки, пока ссылки читались: на месте прежние строки и их число, а ошибки нет. Ошибка без отмены видна, но прежние строки не убирает.
+    @Test func cancelledAndFailedFirstRowsKeepOld() async throws {
+        let list = RowList<Row>(), reader = Reader()
+        await list.show(for: "а", first: first("а", 0..<3, of: 9, reader))
+        for fails in [false, true] {
+            reader.hold()
+            let (next, count) = (first("б", 5..<6, of: 1, reader, failsLate: fails), reader.requests.count)
+            let left = Task { await list.show(for: "б", first: next) }
+            try await wait("чтение") { reader.requests.count == count + 1 }
+            left.cancel()
+            reader.release()
+            await left.value
+            #expect(list.ids == [0, 1, 2] && list.matched == 9 && list.error == nil && !list.isUpdating)
+        }
+        await list.show(for: "б", first: first("б", 5..<6, of: 1, reader, failsLate: true))
+        #expect(list.ids == [0, 1, 2] && list.matched == 9 && list.error != nil && !list.isUpdating)
+        await list.show(for: "б", first: first("б", 5..<6, of: 1, reader))
+        #expect(list.ids == [5] && list.matched == 1 && list.error == nil)
     }
 }

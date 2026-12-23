@@ -28,7 +28,9 @@ let usage = """
   --ua seopars|googlebot|yandexbot      User-Agent (\(defaults.userAgentPreset.rawValue))
   --user-agent TEXT  свой User-Agent вместо --ua; robots.txt – по группе seopars, затем *
   --scope host|subdomains|subfolder     границы обхода (\(defaults.scope.rawValue))
-  --no-robots        не соблюдать robots.txt
+  --robots respect|ignore|warn          закрытые в robots.txt адреса: не загружать, загружать как остальные или загружать
+                                        с пометкой, каким правилом закрыты (\(defaults.robotsMode.rawValue))
+  --no-robots        то же, что --robots ignore
   --no-sitemap       не читать sitemap.xml
   --sitemap URL      адрес sitemap вместо указанного в robots.txt
   --exclude REGEX    пропускать адреса по регулярному выражению, можно несколько раз
@@ -211,8 +213,8 @@ func shown(_ address: String) -> String { CrawlConfig.hasCredentials(address) ? 
 }
 
 func readAddressList(_ path: String) -> [String] {
-    guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { fail("Не читается список адресов: \(path)") }
-    let list = WeightReport.readList(text)
+    let list: [String]
+    do { list = try WeightReport.readList(contentsOf: URL(fileURLWithPath: path)) } catch { fail("Не читается список адресов: \(path). \(error.localizedDescription)") }
     if list.isEmpty { fail("В файле \(path) нет адресов.") }
     return list
 }
@@ -252,6 +254,7 @@ func report(_ file: URL, csvDir: String?, weightsList: String? = nil, brief: (pa
     print("Страниц: \(summary.pages), индексируются: \(summary.indexable), ссылок: \(reader.linkCount), URL в sitemap: \(overview.sitemapURLs), в очереди: \(overview.stats.queued)")
     if !afterCrawl, let notice = overview.stats.accessNotice(config, robotsText: overview.robotsText, final: true) { print(notice) }
     if let notice = overview.noindexNotice { print(notice) }
+    if let note = overview.robotsNote { print(note) }
     // Обход до 2026-12-21 считал слова по всему тексту, хотя настройка у него читается как обычная.
     if let whole = overview.countsWholeText {
         let kept = overview.contentAreaEmpty
@@ -272,7 +275,7 @@ func report(_ file: URL, csvDir: String?, weightsList: String? = nil, brief: (pa
         print("Отчёт по весам: \(r.rows) адресов, не найдено в обходе: \(r.notFound) – \(dest.path)")
     }
     print("Проблемы:")
-    for id in IssueID.allCases where summary.count(id) > 0 {
+    for id in summary.found {
         print(String(format: "  %-14@ %4d  %@", id.severity.title as NSString, summary.count(id), id.title(summary.thresholds) as NSString))
     }
     if let brief {
@@ -289,7 +292,6 @@ func report(_ file: URL, csvDir: String?, weightsList: String? = nil, brief: (pa
     }
     guard let dir = csvDir else { return }
     let out = URL(fileURLWithPath: dir, isDirectory: true)
-    try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
     try export.writeAll(to: out)
     print("CSV: \(out.path)")
 }
@@ -316,7 +318,6 @@ func compare(_ before: String, _ after: String, _ options: CrawlComparison.Optio
     }
     guard let dir = csvDir else { return }
     let out = URL(fileURLWithPath: dir, isDirectory: true)
-    try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
     try c.writeAll(to: out)
     print("CSV: \(out.path)")
 }
@@ -334,16 +335,18 @@ do {
         if let preset { cfg.userAgentPreset = preset }
         if let v = option("--user-agent") {
             if preset != nil { fail("Нужен один ключ: --ua или --user-agent.\(helpHint)") }
-            if let problem = CustomHeader.valueProblem(v, name: "User-Agent") { fail("Неверное значение --user-agent: \(problem).\(helpHint)") }
             (cfg.userAgentPreset, cfg.customUserAgent) = (.custom, v)
         }
         if let v = choiceOption("--scope", CrawlScopeKind.allCases) { cfg.scope = v }
-        if flag("--no-robots") { cfg.respectRobots = false }
+        if let v = choiceOption("--robots", RobotsMode.allCases) {
+            if flag("--no-robots") { fail("Нужен один ключ: --robots или --no-robots.\(helpHint)") }
+            cfg.robotsMode = v
+        } else if flag("--no-robots") { cfg.robotsMode = .ignore }
         if flag("--no-sitemap") { cfg.useSitemap = false }
         if let v = option("--sitemap") { cfg.sitemapURL = v }
         while let ex = option("--exclude") {
-            // Crawler молча отбрасывает выражение с ошибкой.
-            if (try? NSRegularExpression(pattern: ex)) == nil { fail("Ошибка в регулярном выражении --exclude: \(ex)\(helpHint)") }
+            // Пустая строка – не ошибка настройки (`startProblem`), но ключ с ней ничего не исключил бы.
+            if ex.isEmpty { fail("Неверное значение --exclude: выражение пустое.\(helpHint)") }
             cfg.excludePatterns.append(ex)
         }
         cfg.rewriteRules = rewriteOptions()
@@ -352,12 +355,7 @@ do {
         let headers = headerOptions()
         cfg.customHeaders = headers.keys.sorted().map { CustomHeader(name: $0) }
         if let v = userOption() { cfg.login = v }
-        if let list = option("--content-exclude") {
-            cfg.contentExclusion = ContentExclusion(list: list)
-            if let bad = cfg.contentExclusion.invalidName {
-                fail("Неверное значение --content-exclude: \(bad). Нужны имена тегов, .классы и #id через запятую, а не селекторы.\(helpHint)")
-            }
-        }
+        if let list = option("--content-exclude") { cfg.contentExclusion = ContentExclusion(list: list) }
         cfg.customFields = fieldOptions()
         if let listFile = option("--list") {
             cfg.mode = .list
@@ -425,5 +423,5 @@ do {
         fail("Неизвестная команда: \(command).\(helpHint)")
     }
 } catch {
-    fail("Ошибка: \(error)")
+    fail("Ошибка: \(error.localizedDescription)")
 }

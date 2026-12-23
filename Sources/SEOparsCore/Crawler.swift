@@ -17,6 +17,10 @@ struct FIFO<T> {
         }
         return x
     }
+    /// Возвращает взятый элемент перед теми, кто стоял за ним.
+    mutating func putBack(_ x: T, before isLater: (T) -> Bool) {
+        items.insert(x, at: items[head...].firstIndex(where: isLater) ?? items.endIndex)
+    }
 }
 
 /// Границы обхода.
@@ -24,6 +28,7 @@ public struct CrawlScope: Sendable, Equatable {
     public var kind: CrawlScopeKind
     /// Хосты без `www.`.
     public var hosts: Set<String>
+    /// Папка стартового адреса со слэшем на конце; «/» – весь сайт.
     public var pathPrefix: String
 
     public init(kind: CrawlScopeKind, startURLs: [String]) {
@@ -78,8 +83,10 @@ public struct CrawlScope: Sendable, Equatable {
     /// Попадает ли адрес в границы обхода (с учётом подпапки).
     public func inCrawlScope(_ url: String) -> Bool {
         guard isInternal(url) else { return false }
-        if kind == .subfolder { return Self.path(of: url).hasPrefix(pathPrefix) }
-        return true
+        guard kind == .subfolder else { return true }
+        // «/blog» – та же папка, что «/blog/»: с него начинают обход и на него ссылаются (P-747-53). «/blog-old» – другая.
+        let path = Self.path(of: url)
+        return path.hasPrefix(pathPrefix) || path + "/" == pathPrefix
     }
 }
 
@@ -142,10 +149,14 @@ public actor Crawler {
 
     private(set) var delay: Duration
     private var nextSlot = ContinuousClock.now
+    /// До этого времени сайт просил не приходить (429). Отдельно от `nextSlot`: тот на «Паузе» сдаётся назад.
+    private var rateLimitedUntil = ContinuousClock.now
     private var robotsCache: [String: RobotsTxt] = [:]
     private var robotsTasks: [String: Task<RobotsTxt, Never>] = [:]
-    /// robots.txt стартового сайта из файла обхода – на случай, если при продолжении он не загрузится (P-747-13).
+    /// robots.txt стартового сайта, который уже действовал, – на случай, если при продолжении он не загрузится (P-747-13). Пустой – тоже ответ:
+    /// файла не было, и запретов нет. nil – не загружался ни разу.
     private var savedRobots: (origin: String, robots: RobotsTxt)?
+    private var robotsFailures: [String: RobotsFailure] = [:] { didSet { saveRobotsFailures() } }
 
     private var pendingBatch = CrawlBatch()
     /// То, чего ещё нет в файле. После ошибки записи остаётся здесь до следующей попытки.
@@ -154,17 +165,21 @@ public actor Crawler {
     private var runTask: Task<Void, Never>?
     private var pauseRequested = false
     private var stopRequested = false
+    /// Прервать и чтение sitemap. Обычная «Пауза» его не прерывает: пришлось бы читать заново.
+    private var preparationCancelled = false
 
     // Ответы 429 (P-4, решение Петра 2026-12-16): адрес возвращается в очередь до `maxRateLimitRetries` раз,
     // все потоки ждут `Retry-After` (без заголовка – `defaultRateLimitPause`); «массово» – больше 10 % из
     // последних 100 ответов, тогда в журнал один раз (и ещё раз после смены скорости) пишется совет снизить скорость.
     static let maxRateLimitRetries = 3
     static let defaultRateLimitPause: Duration = .seconds(5)
-    /// Больше не ждём, даже если сайт просит: иначе «Пауза» и «Стоп» ждали бы вместе с потоком.
+    /// Больше не ждём, даже если сайт просит: обход стоял бы часами.
     static let maxRateLimitPause: Duration = .seconds(60)
     private var rateLimitRetries: [Int32: Int] = [:]
     private var recentRateLimited: [Bool] = []
     private var rateLimitAdvised = false
+    /// Обход встал из-за медленного выражения фильтра.
+    private var pausedByFilter = false
     /// Подсказка про закрытый сайт – одна запись в журнале за прогон (P-23-4); после «Продолжить» – ещё раз, если отказов всё так же много.
     private var accessAdvised = false
 
@@ -188,11 +203,16 @@ public actor Crawler {
         fields = FieldExtractor(config.customFields)
         needsRestore = resuming
 
-        scope = CrawlScope(kind: config.scope, startURLs: Self.startURLs(config))
-        if resuming, let text = try? store?.robotsText(), !text.isEmpty {
+        // Адреса списка заданы явно, подпапка первого из них отбросила бы остальные (P-747-34).
+        scope = CrawlScope(kind: config.mode == .list && config.scope == .subfolder ? .host : config.scope, startURLs: Self.startURLs(config))
+        let failures = resuming ? try? store?.robotsFailures() : nil
+        robotsFailures = failures ?? [:]
+        // Пустой текст без отметки о сбоях – обход 0.15 или старше, а там и сбой при старте выглядел так же, как «robots.txt на сайте нет».
+        if resuming, let text = try? store?.robotsText(), !text.isEmpty || failures != nil {
             let robots = RobotsTxt(text: text)
             if config.userAgentPreset == .yandexbot { normalizer.cleanParams = robots.cleanParams }
-            if let origin = (try? store?.startURL()).flatMap(CrawlScope.origin) { savedRobots = (origin, robots) }
+            // Обход оборвался на sitemap – стартового адреса в файле ещё нет, а robots.txt уже есть (P-747-54).
+            if let origin = (try? store?.startURL()).flatMap(CrawlScope.origin) ?? Self.startURLs(config).first.flatMap(CrawlScope.origin), robotsFailures[origin]?.isResolved != false { savedRobots = (origin, robots) }
         }
     }
 
@@ -233,7 +253,8 @@ public actor Crawler {
         return startAddresses(config).compactMap { normalizer.normalize($0) }
     }
 
-    /// Почему обход нельзя начать: стартового адреса нет, в нём нет домена или в правилах ошибка. Проверять до создания файла
+    /// Почему обход нельзя начать: стартового адреса нет, в нём нет домена или настройка с ошибкой – обходчик молча пропустил бы её, а исправить
+    /// можно только новым обходом (P-747-35). Одна проверка для окна и CLI; продолжение обхода её не спрашивает. Проверять до создания файла
     /// обхода, иначе от `http://` остаётся пустой .seocrawl (P-747-1). nil – начать можно.
     public static func startProblem(_ config: CrawlConfig) -> String? {
         if let bad = config.rewriteRules.first(where: \.isInvalid) {
@@ -242,6 +263,12 @@ public actor Crawler {
         // Обходчик такое выражение пропускает, и с ошибкой в «Обходить только» обошёл бы весь сайт.
         if let bad = (config.includePatterns + config.excludePatterns).first(where: BoundedRegex.isInvalid) {
             return "Ошибка в регулярном выражении фильтра URL: \(bad)"
+        }
+        if let bad = config.contentExclusion.invalidName { return "Область контента: нужно имя тега, .класс или #id, а не селектор: \(bad)" }
+        // Пустую строку обходчик заменил бы на свою.
+        if config.userAgentPreset == .custom, let problem = CustomHeader.valueProblem(config.customUserAgent, name: "User-Agent") { return problem }
+        for rule in config.zoneRules where !rule.selector.allSatisfy(\.isWhitespace) {
+            if let error = HTMLAnalyzer.selectorError(rule.selector) { return "Зона ссылок «\(rule.zone.title)»: \(error.prefix(1).lowercased() + error.dropFirst())" }
         }
         if let problem = config.addressProblem ?? config.loginProblem ?? CustomField.problem(in: config.customFields) { return problem }
         for (i, h) in config.customHeaders.enumerated() {
@@ -256,7 +283,7 @@ public actor Crawler {
     /// Почему нельзя отправить свои заголовки, логин и пароль: нет значения или Связка ключей не отвечает (P-23). nil – можно.
     /// Проверять до начала и до продолжения: молча обходить без заголовка нельзя, сайт ответил бы как чужому роботу.
     public static func accessProblem(_ config: CrawlConfig, vault: any HeaderVault) -> String? {
-        do { _ = try config.headerValues(from: vault) } catch { return "\(error)" }
+        do { _ = try config.headerValues(from: vault) } catch { return error.localizedDescription }
         return nil
     }
 
@@ -276,7 +303,7 @@ public actor Crawler {
 
     func useHeaders(_ values: [String: HeaderValue]) { preparedHeaders = values }
 
-    public var hasPendingWork: Bool { !queueMain.isEmpty || !queueSecondary.isEmpty }
+    private var hasPendingWork: Bool { !queueMain.isEmpty || !queueSecondary.isEmpty }
 
     // MARK: - Управление
 
@@ -292,18 +319,19 @@ public actor Crawler {
             return nil
         }
         // Раньше заголовков: отказ в них сообщает окну счётчики.
-        do { try restore() } catch { return "Не удалось продолжить обход: \(error)" }
+        do { try restore() } catch { return "Не удалось продолжить обход: \(error.localizedDescription)" }
         do { try loadHeaders() } catch {
-            pendingBatch.messages.append("Обход не запущен. \(error)")
+            pendingBatch.messages.append("Обход не запущен. \(error.localizedDescription)")
             setState(.paused)
-            return "\(error)"
+            return error.localizedDescription
         }
         if let warning = config.passwordWarning { pendingBatch.messages.append(warning) }
         setSpeed(concurrency: concurrency ?? config.concurrency, delayMs: delayMs ?? config.delayMs)
-        pauseRequested = false
-        stopRequested = false
+        (pauseRequested, stopRequested, preparationCancelled, pausedByFilter) = (false, false, false, false)
         writeFailed = false
         accessAdvised = false
+        // Не загрузился в прошлый раз – попробовать снова, остальные в этом сеансе уже известны.
+        for (origin, failure) in robotsFailures where !failure.isResolved { (robotsCache[origin], robotsTasks[origin]) = (nil, nil) }
         runTask = Task { await self.run() }
         return nil
     }
@@ -313,7 +341,7 @@ public actor Crawler {
         if concurrency != config.concurrency { fetcher = Fetcher(fetcher, maxConnections: concurrency, access: fetcher.access) }
         config.concurrency = concurrency
         config.delayMs = delayMs
-        // Crawl-delay больше новой паузы вернёт `refreshRobotsOnResume`.
+        // Crawl-delay больше новой паузы вернёт `applyRobots`.
         delay = .milliseconds(max(0, delayMs))
         // Доля 429 считается заново: если сайт ограничивает и на новой скорости, совет появится ещё раз с новыми числами.
         recentRateLimited = []
@@ -328,8 +356,14 @@ public actor Crawler {
 
     public func stop() {
         guard runTask != nil else { return }
-        pauseRequested = true
-        stopRequested = true
+        (pauseRequested, stopRequested, preparationCancelled) = (true, true, true)
+        setState(.pausing)
+    }
+
+    /// «Пауза», которая не ждёт и sitemap: приложение закрывают или обход удаляют.
+    func suspend() {
+        guard runTask != nil else { return }
+        (pauseRequested, preparationCancelled) = (true, true)
         setState(.pausing)
     }
 
@@ -339,9 +373,10 @@ public actor Crawler {
     }
 
     private func run() async {
+        var isPrepared = true
         if startId == nil {
             setState(.preparing)
-            await prepare()
+            isPrepared = await prepare()
         } else {
             await refreshRobotsOnResume()
         }
@@ -363,38 +398,35 @@ public actor Crawler {
         save()
         adviseAccess(final: true)
 
-        // С незаписанными страницами обход не завершён: после «Продолжить» они допишутся.
-        if writeFailed || (pauseRequested && !stopRequested) {
-            setState(.paused)
-        } else {
-            if stopRequested { pendingBatch.messages.append("Обход остановлен вручную") }
-            setState(.finished)
+        if stopRequested { pendingBatch.messages.append("Обход остановлен вручную") }
+        // Не завершён: страницы не записаны – после «Продолжить» допишутся; подготовка прервана – повторится; на паузе есть что обходить. Пауза на последней
+        // странице – уже конец.
+        let end: CrawlState = writeFailed || !isPrepared || pauseRequested && !stopRequested && hasPendingWork ? .paused : .finished
+        // Останется ли что обходить, раньше неизвестно: медленный адрес мог быть последним.
+        if pausedByFilter, end == .paused {
+            pendingBatch.messages.append("Обход поставлен на паузу из-за медленного выражения фильтра, чтобы не выйти за заданные границы. Упростите выражение и начните новый "
+                + "обход или продолжите этот: такие адреса будут пропускаться.")
         }
+        setState(end)
         runTask = nil
     }
 
     // MARK: - Подготовка
 
-    private func prepare() async {
+    /// false – чтение sitemap прервано. Стартовый адрес и очередь тогда не записаны, и «Продолжить» начинает подготовку заново: иначе страницы
+    /// из непрочитанных файлов не обошлись бы, а остальные числились бы «не в sitemap».
+    private func prepare() async -> Bool {
         let normalized = Self.startURLs(config, normalizer: normalizer)
         guard let first = normalized.first else {
             pendingBatch.messages.append("Некорректный стартовый адрес")
             pauseRequested = true
             stopRequested = true
-            return
+            return true
         }
 
         if let origin = CrawlScope.origin(of: first) {
             let robots = await robots(for: origin)
-            pendingWrite.meta["robots"] = Data(robots.raw.utf8)
-            if config.userAgentPreset == .yandexbot { normalizer.cleanParams = robots.cleanParams }
-            if config.respectRobots, let cd = robots.crawlDelay(token: token), cd > 0 {
-                let ms = Int(cd * 1000)
-                if ms > config.delayMs {
-                    delay = .milliseconds(ms)
-                    pendingBatch.messages.append("Crawl-delay из robots.txt: \(cd) с")
-                }
-            }
+            applyRobots(robots, of: origin)
             if config.useSitemap {
                 var list = robots.sitemaps
                 if !config.sitemapURL.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -402,7 +434,9 @@ public actor Crawler {
                 } else if list.isEmpty {
                     list = [origin + "/sitemap.xml"]
                 }
-                await loadSitemaps(list)
+                // Файлы читаются с той же паузой, что и страницы: о Crawl-delay сказать до этого, а не после.
+                flush()
+                guard await loadSitemaps(list) else { return false }
             }
         }
 
@@ -422,15 +456,39 @@ public actor Crawler {
             }
         }
         flush()
+        return true
     }
 
     private func refreshRobotsOnResume() async {
         guard let sid = startId, let origin = CrawlScope.origin(of: urlList[Int(sid)]) else { return }
         let robots = await robots(for: origin)
-        if config.userAgentPreset == .yandexbot { normalizer.cleanParams = robots.cleanParams }
-        if config.respectRobots, let cd = robots.crawlDelay(token: token), Int(cd * 1000) > config.delayMs {
-            delay = .milliseconds(Int(cd * 1000))
+        // Правило страниц, закрытых в 0.15 и старше, ищется в сохранённом тексте (`CrawlContext.robotsRule`). Сайт его сменил – оно записывается по прежнему, иначе
+        // пропало бы или нашлось чужое. Не нашлось и в прежнем – пусто.
+        if stats.blocked > 0, let store, let text = try? store.robotsText(), text != robots.raw {
+            let old = RobotsTxt(text: text)
+            pendingWrite.closingRules = ((try? store.closedWithoutRule()) ?? []).filter { CrawlScope.origin(of: $0.url) == origin }
+                .map { ($0.id, old.blockingRule(for: $0.url, token: token) ?? "") }
         }
+        applyRobots(robots, of: origin)
+    }
+
+    private func saveRobotsFailures() { pendingWrite.meta["robotsFailures"] = try? JSONEncoder().encode(robotsFailures) }
+
+    /// Применяет robots.txt стартового сайта: Clean-param, Crawl-delay и текст в файле обхода. И при старте, и при продолжении: сайт мог его сменить.
+    /// Clean-param – не запрет, а сведения о параметрах адреса, поэтому действует в любом режиме. Паузу просят у робота, который правила соблюдает.
+    private func applyRobots(_ robots: RobotsTxt, of origin: String) {
+        if config.userAgentPreset == .yandexbot { normalizer.cleanParams = robots.cleanParams }
+        pendingWrite.meta["robots"] = Data(robots.raw.utf8)
+        saveRobotsFailures()
+        savedRobots = robotsFailures[origin]?.isResolved == false ? nil : (origin, robots)
+        let asked = config.robotsMode == .respect ? robots.crawlDelay(token: token) ?? 0 : 0
+        let new = Duration.milliseconds(max(0, config.delayMs, Int(asked * 1000)))
+        if new != delay, Int(asked * 1000) > config.delayMs {
+            pendingBatch.messages.append("Crawl-delay из robots.txt: \(asked) с" + (asked < RobotsTxt.maxCrawlDelay ? "" : ": дольше SEOpars не ждёт, даже если сайт просит"))
+        }
+        delay = new
+        // Паузу могли уменьшить: ждать остаток прежней незачем.
+        nextSlot = min(nextSlot, .now + delay)
     }
 
     /// Пределы чтения sitemap (P-427). По протоколу в индексе до 50 000 файлов по 50 000 адресов; тысячи файлов
@@ -439,18 +497,29 @@ public actor Crawler {
     static let maxSitemapURLs = 1_000_000
     /// Предел распакованного .gz: по протоколу файл sitemap – до 50 МБ без сжатия, берём с запасом.
     static let maxSitemapBytes = 200 * 1024 * 1024
+    /// Предел скачанного файла: столько же, сколько по протоколу.
+    static let maxSitemapDownload = 50 * 1024 * 1024
 
-    private func loadSitemaps(_ initial: [String]) async {
+    /// false – чтение прервано, и прочитано не всё.
+    private func loadSitemaps(_ initial: [String]) async -> Bool {
         var queue = initial
         var visited = Set<String>()
         var files = 0
-        var found = 0
-        while !queue.isEmpty, files < Self.maxSitemapFiles, found < Self.maxSitemapURLs {
-            let sm = queue.removeFirst()
-            guard !visited.contains(sm), let url = URL(string: sm) else { continue }
+        var isCancelled = false
+        // Число адресов – по всему обходу: часть могла прочитаться до прерванной подготовки.
+        while let sm = queue.first, files < Self.maxSitemapFiles, sitemapSet.count < Self.maxSitemapURLs {
+            guard !visited.contains(sm), let url = URL(string: sm) else {
+                queue.removeFirst()
+                continue
+            }
+            guard await waitForSlot(unless: { $0.preparationCancelled }) else {
+                isCancelled = true
+                break
+            }
+            queue.removeFirst()
             visited.insert(sm)
             files += 1
-            let res = await fetchFollowingRedirects(url, maxHops: 5)
+            let res = await fetchFollowingRedirects(url, maxHops: 5, maxBytes: Self.maxSitemapDownload)
             guard res.statusCode == 200, !res.body.isEmpty else {
                 pendingBatch.messages.append("sitemap \(URLNormalizer.display(sm)): \(res.error ?? "код \(res.statusCode)")")
                 continue
@@ -464,6 +533,7 @@ public actor Crawler {
                 body = plain
             }
             let parsed = SitemapParser.parse(body)
+            if let problem = Self.sitemapProblem(sm, parsed, truncated: res.truncated) { pendingBatch.messages.append(problem) }
             queue += parsed.sitemaps
             var inThisFile = Set<Int32>()
             for u in parsed.urls {
@@ -475,21 +545,34 @@ public actor Crawler {
                 }
                 if sitemapSet.insert(id).inserted {
                     pendingWrite.sitemapIds.append(id)
-                    found += 1
                 }
             }
         }
-        pendingBatch.messages.append("sitemap: \(found) URL из \(files) файл(ов)")
-        if queue.contains(where: { !visited.contains($0) }) {
-            pendingBatch.messages.append("sitemap прочитан не весь: предел – \(Self.maxSitemapFiles) файлов или \(Self.maxSitemapURLs) URL")
+        pendingBatch.messages.append("sitemap: \(sitemapSet.count) URL из \(files) файл(ов)")
+        let unread = Set(queue).subtracting(visited).count
+        if unread > 0 {
+            pendingBatch.messages.append("sitemap прочитан не весь: " + (isCancelled ? "обход остановлен, не прочитано файлов: \(unread). «Продолжить» прочитает его заново"
+                : "предел – \(Self.maxSitemapFiles) файлов или \(Self.maxSitemapURLs) URL"))
         }
+        return !isCancelled
     }
 
-    private func fetchFollowingRedirects(_ url: URL, maxHops: Int) async -> FetchResult {
+    /// Файл прочитан не до конца (P-747-33): где и почему. nil – разобран целиком. У обрезанного по размеру ошибка XML – следствие, о ней не говорим.
+    static func sitemapProblem(_ file: String, _ parsed: SitemapParser.Result, truncated: Bool) -> String? {
+        // На угаданном /sitemap.xml сайт часто отвечает своей страницей с кодом 200.
+        if !parsed.isSitemap { return "sitemap \(URLNormalizer.display(file)): это не XML-файл sitemap, адреса из него не прочитаны" }
+        guard let line = parsed.errorLine else { return nil }
+        return "sitemap \(URLNormalizer.display(file)) прочитан не до конца: "
+            + (truncated ? "файл больше \(maxSitemapDownload / 1_048_576) МБ, прочитан до строки \(line)" : "ошибка XML в строке \(line)")
+            + ". Прочитано адресов: \(parsed.urls.count + parsed.sitemaps.count), остальные SEOpars не видит: "
+            + "проверка «\(IssueID.notInSitemap.title(Thresholds()))» может сработать на них зря."
+    }
+
+    private func fetchFollowingRedirects(_ url: URL, maxHops: Int, maxBytes: Int) async -> FetchResult {
         var current = url
         var res = FetchResult()
         for _ in 0...maxHops {
-            res = await fetcher.fetch(current, userAgent: config.userAgent, maxBytes: 50 * 1024 * 1024) { _ in true }
+            res = await fetcher.fetch(current, userAgent: config.userAgent, maxBytes: maxBytes) { _ in true }
             guard (300..<400).contains(res.statusCode), let loc = res.location,
                   let next = URL(string: loc, relativeTo: current)?.absoluteURL else { return res }
             current = next
@@ -502,34 +585,57 @@ public actor Crawler {
     func robots(for origin: String) async -> RobotsTxt {
         if let r = robotsCache[origin] { return r }
         if let t = robotsTasks[origin] { return await t.value }
-        let fetcher = self.fetcher
-        let ua = config.userAgent
-        let saved = savedRobots?.origin == origin ? savedRobots?.robots : nil
-        let task = Task<RobotsTxt, Never> {
-            guard let url = URL(string: origin + "/robots.txt") else { return RobotsTxt() }
-            var current = url
-            for _ in 0..<5 {
-                let res = await fetcher.fetch(current, userAgent: ua, maxBytes: 512 * 1024) { _ in true }
-                if (300..<400).contains(res.statusCode), let loc = res.location, let next = URL(string: loc, relativeTo: current)?.absoluteURL {
-                    current = next
-                    continue
-                }
-                if res.statusCode == 200 {
-                    return RobotsTxt(text: HTMLTextDecoder.decode(res.body, contentType: res.contentType, truncated: res.truncated).text)
-                }
-                // 429, 5xx и обрыв не значат, что правил нет: действуют сохранённые. 404 и другие 4xx – значат.
-                if let saved, res.error != nil || res.statusCode == 429 || res.statusCode >= 500 {
-                    pendingBatch.messages.append("robots.txt сейчас не загружается (\(res.error ?? "код \(res.statusCode)")): действуют правила, сохранённые в файле обхода")
-                    return saved
-                }
-                return RobotsTxt()
-            }
-            return RobotsTxt()
-        }
+        let task = Task { await loadRobots(origin) }
         robotsTasks[origin] = task
         let r = await task.value
         robotsCache[origin] = r
         return r
+    }
+
+    /// 404 и другие 4xx значат, что правил нет. 429, 5xx и обрыв – что правила неизвестны: действуют те, что уже были у обхода, а если их не было, обход
+    /// идёт дальше без них, и об этом сказано в журнале и в файле обхода (решение Петра 2026-12-22).
+    private func loadRobots(_ origin: String) async -> RobotsTxt {
+        guard let url = URL(string: origin + "/robots.txt") else { return RobotsTxt() }
+        // RFC 9309, 2.3.1.2 и 2.5: не меньше пяти редиректов и 500 КБ.
+        let res = await fetchFollowingRedirects(url, maxHops: 5, maxBytes: 512 * 1024)
+        let start = startId.map { urlList[Int($0)] } ?? Self.startURLs(config, normalizer: normalizer).first
+        let isStart = start.flatMap(CrawlScope.origin) == origin
+        let name = "robots.txt" + (isStart ? "" : " на \(URLNormalizer.display(origin))")
+        /// В режиме «Игнорировать» из всего файла важен только Clean-param.
+        func report(_ what: String, respect: String, warn: String, cleanParam: String) {
+            let result: String? = switch config.robotsMode {
+            case .respect: respect
+            case .warn: warn
+            case .ignore: config.userAgentPreset == .yandexbot ? cleanParam : nil
+            }
+            if let result { pendingBatch.messages.append("\(name) \(what): \(result)") }
+        }
+        guard let reason = res.error ?? (res.statusCode == 429 || res.statusCode >= 500 ? "код \(res.statusCode)" : nil) else {
+            let robots = res.statusCode == 200 ? RobotsTxt(text: HTMLTextDecoder.decode(res.body, contentType: res.contentType, truncated: res.truncated).text) : RobotsTxt()
+            if robotsFailures[origin]?.isResolved == false {
+                // Правил не оказалось или обойти ещё ничего не успели: сбой ни на что не повлиял.
+                if robots.raw.isEmpty || stats.crawled == 0 { robotsFailures[origin] = nil } else {
+                    robotsFailures[origin]?.isResolved = true
+                    // Сколько из обойдённых страниц – другого хоста, здесь неизвестно.
+                    let count = isStart ? " (\(stats.crawled))" : ""
+                    report("загрузился", respect: "дальше действуют его правила, уже обойдённые страницы\(count) по ним не проверены",
+                           warn: "закрытые в нём страницы дальше помечаются, уже обойдённые\(count) остались без пометок",
+                           cleanParam: "дальше действует его Clean-param, у уже найденных адресов параметры остались")
+                }
+            }
+            return robots
+        }
+        if let saved = savedRobots, saved.origin == origin {
+            if config.robotsMode != .ignore {
+                pendingBatch.messages.append("\(name) сейчас не загружается (\(reason)): "
+                    + (saved.robots.raw.isEmpty ? "раньше запретов в нём не было, обход идёт дальше" : "действуют правила, сохранённые в файле обхода"))
+            }
+            return saved.robots
+        }
+        robotsFailures[origin] = RobotsFailure(reason: reason)
+        report("не загрузился (\(reason))", respect: "обход идёт без его правил", warn: "обход идёт без его правил, пометок у закрытых в нём страниц не будет",
+               cleanParam: "его Clean-param не действует, и адреса, которые отличаются только параметрами, не склеиваются")
+        return RobotsTxt()
     }
 
     // MARK: - Очередь
@@ -577,9 +683,8 @@ public actor Crawler {
     private func pauseOnSlowFilter(_ pattern: String, _ url: String) {
         guard slowFilters.insert(pattern).inserted else { return }
         pendingBatch.messages.append("Выражение фильтра «\(pattern)» перебирает слишком много вариантов на адресе \(URLNormalizer.display(url)). "
-            + "Адрес не обойдён, обход поставлен на паузу, чтобы не выйти за заданные границы. Упростите выражение и начните новый обход "
-            + "или продолжите этот: такие адреса будут пропускаться.")
-        pauseRequested = true
+            + "Адрес не обойдён.")
+        (pauseRequested, pausedByFilter) = (true, true)
         if state == .running { state = .pausing }
     }
 
@@ -609,12 +714,36 @@ public actor Crawler {
         return inFlight.isEmpty ? .done : .wait
     }
 
-    /// Общая пауза между запросами для всех потоков.
-    private func reserveSlot() -> Duration {
-        let now = ContinuousClock.now
-        let slot = max(now, nextSlot)
+    /// Ждёт своей очереди на запрос: пауза между запросами общая для всех потоков. Спит кусками, чтобы «Пауза» и «Стоп» не ждали Crawl-delay
+    /// (P-747-39). false – ожидание прервано, запрос не делать; занятое время сдано, иначе после «Продолжить» обход ждал бы и за тех, кто не дошёл.
+    private func waitForSlot(unless interrupted: @Sendable (isolated Crawler) -> Bool) async -> Bool {
+        var slot = max(.now, nextSlot, rateLimitedUntil)
         nextSlot = slot + delay
-        return slot - now
+        while !interrupted(self) {
+            // 429 пришёл, пока поток спал: он встаёт в очередь заново, за этой паузой.
+            if slot < rateLimitedUntil {
+                slot = max(nextSlot, rateLimitedUntil)
+                nextSlot = slot + delay
+            }
+            let wait = slot - .now
+            // В отменённой задаче сон кончается сразу: запрос в ней сам ответит «Отменено».
+            if wait <= .zero || Task.isCancelled { return true }
+            try? await Task.sleep(for: min(wait, .milliseconds(500)))
+        }
+        nextSlot = min(nextSlot, slot)
+        return false
+    }
+
+    /// Возвращает адрес, до запроса которого не дошло, на его место в очереди. В файле обхода он из неё и не уходил.
+    private func putBack(_ job: Job) {
+        let item = job.item
+        inFlight.remove(item.id)
+        // Повторы после 429 стоят во второй очереди с любым приоритетом.
+        if item.priority == 0, rateLimitRetries[item.id] == nil {
+            queueMain.putBack(item) { $0.seq > item.seq }
+        } else {
+            queueSecondary.putBack(item) { $0.seq > item.seq }
+        }
     }
 
     // MARK: - Работа потока
@@ -637,24 +766,28 @@ public actor Crawler {
             await complete(job, rec, [])
             return
         }
-        if config.respectRobots, let origin = CrawlScope.origin(of: job.url) {
-            let robots = await robots(for: origin)
-            if !robots.isAllowed(RobotsTxt.pathAndQuery(of: job.url), token: token) {
-                await complete(job, PageRecord(id: job.item.id, url: job.url, state: .blockedByRobots), [])
+        var robotsRule: String?
+        if config.robotsMode != .ignore, let origin = CrawlScope.origin(of: job.url) {
+            robotsRule = await robots(for: origin).blockingRule(for: job.url, token: token)
+            if config.robotsMode == .respect, robotsRule != nil {
+                var rec = PageRecord(id: job.item.id, url: job.url, state: .blockedByRobots)
+                rec.robotsRule = robotsRule
+                await complete(job, rec, [])
                 return
             }
         }
-        let wait = await reserveSlot()
-        if wait > .zero { try? await Task.sleep(for: wait) }
-
-        let res = await fetchPage(url)
+        guard await waitForSlot(unless: { $0.pauseRequested }), let res = await fetchPage(url, unless: { $0.pauseRequested }) else {
+            await putBack(job)
+            return
+        }
         if await retryRateLimited(job, res) { return }
-        let (record, links) = Self.buildRecord(job: job, url: url, res: res, zoneRules: config.zoneRules, exclusion: await contentExclusion, fields: await fields)
+        var (record, links) = Self.buildRecord(job: job, url: url, res: res, zoneRules: config.zoneRules, exclusion: await contentExclusion, fields: await fields)
+        record.robotsRule = robotsRule
         await complete(job, record, links)
     }
 
-    /// Один запрос страницы – общий для обхода и для загрузки исходного кода в инспекторе.
-    private nonisolated func fetchPage(_ url: URL) async -> FetchResult {
+    /// Один запрос страницы – общий для обхода и для загрузки исходного кода в инспекторе. nil – ожидание второго запроса прервано.
+    private nonisolated func fetchPage(_ url: URL, unless interrupted: @Sendable (isolated Crawler) -> Bool) async -> FetchResult? {
         let (fetcher, config) = await (self.fetcher, self.config)
         func fetch() async -> FetchResult {
             await fetcher.fetch(url, userAgent: config.userAgent, maxBytes: config.maxBodyBytes, wantBody: Self.wantsBody)
@@ -663,8 +796,7 @@ public actor Crawler {
         // Сайт поставил cookie и ведёт на этот же адрес проверить её: с cookie он отвечает уже самой страницей. Повторов два,
         // дальше ответ пишется как есть.
         for _ in 0..<2 where config.acceptCookies && res.isCookieCheck(url) {
-            let wait = await reserveSlot()
-            if wait > .zero { try? await Task.sleep(for: wait) }
+            guard await waitForSlot(unless: interrupted) else { return nil }
             res = await fetch()
         }
         return res
@@ -680,8 +812,9 @@ public actor Crawler {
     /// что и при обходе (User-Agent, предел размера, без перехода по редиректу), и никуда не сохраняется.
     nonisolated func loadSource(_ address: String) async -> SourceLoad {
         guard let url = URL(string: address) else { return .failed("Некорректный URL") }
-        do { try await loadHeaders() } catch { return .failed("\(error)") }
-        let res = await fetchPage(url)
+        do { try await loadHeaders() } catch { return .failed(error.localizedDescription) }
+        // Код смотрят и на паузе: её здесь не слушаем.
+        guard let res = await fetchPage(url, unless: { _ in false }) else { return .failed("Отменено") }
         if let error = res.error { return .failed(error) }
         if (300..<400).contains(res.statusCode), let loc = res.location {
             let target = URL(string: loc, relativeTo: url)?.absoluteString ?? loc
@@ -712,7 +845,7 @@ public actor Crawler {
         guard limited else { return false }
 
         let pause = min(Self.retryAfter(res.headers["retry-after"]) ?? Self.defaultRateLimitPause, Self.maxRateLimitPause)
-        nextSlot = max(nextSlot, ContinuousClock.now + pause)
+        rateLimitedUntil = max(rateLimitedUntil, ContinuousClock.now + pause)
         let hits = recentRateLimited.filter { $0 }.count
         if !rateLimitAdvised, recentRateLimited.count >= 20, hits * 10 > recentRateLimited.count {
             rateLimitAdvised = true
@@ -874,12 +1007,17 @@ public actor Crawler {
         return false
     }
 
+    /// Адрес с rel=canonical из заголовка Link (RFC 8288): `<адрес>; параметр=значение, <адрес>; …`. Запятые и слово «canonical» бывают
+    /// и в самом адресе, поэтому делится заголовок по «<», а смотрится только параметр rel – в нём может быть несколько слов.
+    /// shortcut: «<» или «;» внутри title="…" собьёт разбор, переделать, если встретится на сайте.
     static func canonicalFromLinkHeader(_ header: String) -> String? {
-        for part in header.split(separator: ",") {
-            let s = String(part)
-            guard s.lowercased().contains("canonical"),
-                  let open = s.firstIndex(of: "<"), let close = s.firstIndex(of: ">"), open < close else { continue }
-            return String(s[s.index(after: open)..<close])
+        for link in header.split(separator: "<") {
+            guard let close = link.firstIndex(of: ">") else { continue }
+            let isCanonical = link[close...].dropFirst().split(separator: ";").contains { param in
+                let pair = param.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "\"', \t")).lowercased() }
+                return pair.count == 2 && pair[0] == "rel" && pair[1].split(separator: " ").contains("canonical")
+            }
+            if isCanonical { return String(link[..<close]) }
         }
         return nil
     }
@@ -962,7 +1100,7 @@ public actor Crawler {
             // Место на диске кончилось или файл недоступен: незаписанное остаётся в памяти и пробуется снова,
             // а обход встаёт, чтобы оно не копилось и сайт не обходился впустую.
             if !writeFailed {
-                pendingBatch.messages.append("Не удалось записать файл обхода: \(error). Обход встаёт на паузу. Устраните причину "
+                pendingBatch.messages.append("Не удалось записать файл обхода: \(error.localizedDescription). Обход встаёт на паузу. Устраните причину "
                     + "и продолжите: загруженное, но не записанное допишется. Если закрыть обход раньше, эти страницы загрузятся заново.")
             }
             writeFailed = true
@@ -999,15 +1137,15 @@ extension CrawlStats {
     public mutating func add(_ p: PageRecord) {
         crawled += 1
         if p.state == .fetched { refusals.add(p) }
+        if p.isClosedByRobots { blocked += 1 }
         switch ResponseClass.of(state: p.state, status: p.statusCode) {
-        case .blockedByRobots: blocked += 1
         case .noResponse: errors += 1
         case .ok: status2xx += 1
         case .redirect: status3xx += 1
         case .notChecked: rateLimited += 1
         case .clientError: status4xx += 1
         case .serverError: status5xx += 1
-        case .other: break
+        case .blockedByRobots, .other: break
         }
     }
 }

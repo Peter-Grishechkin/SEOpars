@@ -2,13 +2,46 @@ import Foundation
 
 /// Независимые куски работы на нескольких потоках.
 enum Parallel {
+    static var cores: Int { ProcessInfo.processInfo.activeProcessorCount }
+
     static func map<T>(_ count: Int, threads: Int, _ body: @Sendable (Int) -> T) -> [T] {
-        // Без ошибок и без отмены `run` не бросает.
-        try! run(count, threads: threads, cancellable: false, { Results<T>() }) { r, i in r.items.append((i, body(i))) }
-            .flatMap(\.items).sorted { $0.0 < $1.0 }.map(\.1)
+        // Без ошибок и без отмены `collect` не бросает.
+        try! collect(count, threads: threads, cancellable: false, {}) { _, i, out in out.append(body(i)) }
     }
 
-    private final class Results<T> { var items: [(Int, T)] = [] }
+    /// То, что дописал каждый кусок, – подряд по порядку кусков, какой бы поток их ни взял. Работник и отмена – как у `run`.
+    static func collect<W, T>(_ count: Int, threads: Int = cores, cancellable: Bool = true, _ make: @Sendable () throws -> W,
+                              _ body: @Sendable (W, Int, inout [T]) throws -> Void) throws -> [T] {
+        try run(count, threads: threads, cancellable: cancellable, { Collector<W, T>(try make()) }) { c, i in
+            var items: [T] = []
+            try body(c.worker, i, &items)
+            c.chunks.append((i, items))
+        }.flatMap(\.chunks).sorted { $0.0 < $1.0 }.flatMap(\.1)
+    }
+
+    private final class Collector<W, T> {
+        let worker: W
+        var chunks: [(Int, [T])] = []
+        init(_ worker: W) { self.worker = worker }
+    }
+
+    /// Проход по таблице со всеми id от 0 до `last`: кусок – диапазон id, запрос – с условием `id >= ? AND id < ?`.
+    static func run<W>(ids last: Int, atLeast: Int = 500, threads: Int = cores, _ make: @Sendable () throws -> W,
+                       _ body: @Sendable (W, Range<Int>) throws -> Void) throws -> [W] {
+        let size = idChunk(last, atLeast: atLeast)
+        return try run(last / size + 1, threads: threads, make) { try body($0, $1 * size..<($1 + 1) * size) }
+    }
+
+    /// То же со сборкой по порядку id.
+    static func collect<W, T>(ids last: Int, atLeast: Int = 500, threads: Int = cores, _ make: @Sendable () throws -> W,
+                              _ body: @Sendable (W, Range<Int>, inout [T]) throws -> Void) throws -> [T] {
+        let size = idChunk(last, atLeast: atLeast)
+        return try collect(last / size + 1, threads: threads, make) { try body($0, $1 * size..<($1 + 1) * size, &$2) }
+    }
+
+    /// Сколько id в куске: до 256 кусков на обход, но не мельче `atLeast`. Подобрано замерами, одно для анализа, таблиц, графа и сравнения:
+    /// после правки – `seopars-bench analyze`, `read`, `graph` и `compare`.
+    private static func idChunk(_ last: Int, atLeast: Int = 500) -> Int { max(atLeast, last / 256 + 1) }
 
     /// Каждый поток получает своего работника от `make` (соединение с файлом, счётчики) и берёт следующий свободный кусок.
     /// Первая ошибка останавливает всех, отмена задачи – тоже, на границе куска.
@@ -44,11 +77,12 @@ enum Parallel {
     }
 }
 
-/// Анализ обхода по файлу формата v2 (P-430, P-431): то же, что `CrawlAnalyzer`, но страницы и ссылки в памяти не лежат.
+/// Анализ обхода по файлу формата v2 (P-430, P-431): страницы и ссылки в памяти не лежат. Образец, с которым его сверяют
+/// тесты, – `CrawlAnalyzer.analyze` в Tests/SEOparsCoreTests/MemoryAnalyzer.swift.
 /// Правила страницы общие – `PageRules`, результаты – `CrawlResults`, устройство – SCALE-PLAN-2026-12-09.md, «Анализ по файлу».
 public enum StoreAnalyzer {
     /// Поднять, если меняется смысл проверок, `PageFlags` или колонок результатов: сохранённые в файлах обхода результаты устареют.
-    static let rulesVersion = 2
+    static let rulesVersion = 3
     /// Новая или переименованная проверка меняет отметку сама.
     static let rules = "\(rulesVersion).\(SchemaV2.key(IssueID.allCases.map(\.rawValue).joined(separator: ",")) ?? 0)"
 
@@ -92,7 +126,7 @@ public enum StoreAnalyzer {
                 try run.stage("запись в файл обхода") { try run.write(to: CrawlStore.open(at: file).db, inCrawlFile: true, afterPortion) }
                 return try CrawlResults(file: file, summary: run.summary)
             } catch {
-                problem = "\(error)"
+                problem = error.localizedDescription
             }
         }
         let temporary = TemporaryFile()
@@ -140,11 +174,11 @@ final class Slots<T>: @unchecked Sendable {
 private struct LightPage {
     var id: Int32
     var redirectTo: Int32
-    var status: Int32
+    var status: Int16
     var state: PageState
-    var isContent, noindex, nofollow: Bool
+    var isContent, noindex, nofollow, isClosed: Bool
 
-    var response: TargetResponse { TargetResponse(state: state, status: Int(status)) }
+    var response: TargetResponse { TargetResponse(state: state, status: Int(status), isClosed: isClosed) }
 }
 
 /// `PageMetrics` без массивов; -1 – значения нет.
@@ -231,10 +265,9 @@ private final class AnalysisRun: @unchecked Sendable {
     // MARK: - Чтение кусками
 
     /// Соединение потока и запрос к нему.
-    private final class Reader<Output> {
+    private final class Reader {
         let db: SQLiteDB
         let rows: Statement
-        var out: [(chunk: Int, items: [Output])] = []
         init(_ path: String, _ sql: String) throws {
             db = try SQLiteDB(path: path, readOnly: true)
             rows = try db.prepare(sql)
@@ -243,19 +276,14 @@ private final class AnalysisRun: @unchecked Sendable {
 
     /// Читает строки таблицы по порядку id на всех потоках. `sql` – с условием `id >= ? AND id < ?`.
     private func read<Output>(_ sql: String, upTo last: Int, make: @Sendable (Statement) throws -> Output?) throws -> [Output] {
-        let size = idChunk(last)
-        let readers = try Parallel.run(last / size + 1, threads: threads, { try Reader<Output>(path, sql) }) { r, i in
-            var items: [Output] = []
-            r.rows.bind(i * size, (i + 1) * size)
-            while try r.rows.step() { if let x = try make(r.rows) { items.append(x) } }
+        try Parallel.collect(ids: last, atLeast: sizes.ids, threads: threads, { try Reader(path, sql) }) { r, ids, out in
+            r.rows.bind(ids.lowerBound, ids.upperBound)
+            while try r.rows.step() { if let x = try make(r.rows) { out.append(x) } }
             // Без открытого запроса читатель не держит снимок файла, и -wal не растёт.
             r.rows.reset()
-            if !items.isEmpty { r.out.append((i, items)) }
         }
-        return readers.flatMap(\.out).sorted { $0.chunk < $1.chunk }.flatMap(\.items)
     }
 
-    private func idChunk(_ last: Int) -> Int { max(sizes.ids, last / 256 + 1) }
     private func column(_ name: String) -> String { missing.contains(name) ? "NULL AS \(name)" : name }
     private func lastId(_ table: String) throws -> Int {
         let st = try store.db.prepare("SELECT MAX(id) FROM \(table)")
@@ -264,14 +292,14 @@ private final class AnalysisRun: @unchecked Sendable {
     private func page(_ url: Int32) -> Int32 { url >= 0 && Int(url) < pageOfURL.count ? pageOfURL[Int(url)] : -1 }
 
     private func loadPages() throws {
-        pages = try read("SELECT id, redirect_to, status, state, word_count IS NOT NULL, noindex, nofollow FROM pages WHERE id >= ? AND id < ? ORDER BY id",
-                         upTo: try lastId("pages")) { r in
+        pages = try read("SELECT id, redirect_to, status, state, word_count IS NOT NULL, noindex, nofollow, \(SchemaV2.isClosedByRobots(missing: missing)) "
+                         + "FROM pages WHERE id >= ? AND id < ? ORDER BY id", upTo: try lastId("pages")) { r in
             guard let state = r.string(3).flatMap(PageState.init(rawValue:)) else {
                 throw StoreError(description: "В файле обхода повреждена запись страницы \(r.int(0))")
             }
-            let status = Int32(truncatingIfNeeded: r.int(2))
+            let status = Int16(truncatingIfNeeded: r.int(2))
             return LightPage(id: Int32(r.int(0)), redirectTo: r.isNull(1) ? -1 : Int32(r.int(1)), status: status, state: state,
-                             isContent: status == 200 && r.int(4) != 0, noindex: r.int(5) != 0, nofollow: r.int(6) != 0)
+                             isContent: status == 200 && r.int(4) != 0, noindex: r.int(5) != 0, nofollow: r.int(6) != 0, isClosed: r.int(7) != 0)
         }
         pageOfURL = [Int32](repeating: -1, count: max(try lastId("urls"), Int(pages.last?.id ?? -1)) + 1)
         for (i, p) in pages.enumerated() { pageOfURL[Int(p.id)] = Int32(i) }
@@ -736,12 +764,11 @@ private final class AnalysisRun: @unchecked Sendable {
             }
         }
         let search = NearDuplicateSearch(ids: candidates)
-        let last = Int(pages.last?.id ?? -1), size = idChunk(last)
         let slotOf = slots
-        _ = try Parallel.run(last / size + 1, threads: threads, {
+        _ = try Parallel.run(ids: Int(pages.last?.id ?? -1), atLeast: sizes.ids, threads: threads, {
             try TextReader(path, fragments: !missing.contains("fragment_links"), sketch: column("text_sketch"), links: column("fragment_links"))
-        }) { r, chunk in
-            r.rows.bind(chunk * size, (chunk + 1) * size)
+        }) { r, ids in
+            r.rows.bind(ids.lowerBound, ids.upperBound)
             while try r.rows.step() {
                 let i = Int(page(Int32(r.rows.int(0))))
                 guard i >= 0 else { continue }
@@ -752,7 +779,7 @@ private final class AnalysisRun: @unchecked Sendable {
                 }
                 let sketch = r.rows.bytes(8)
                 if slotOf[i] >= 0, sketch.count == TextSketch.size { search.set(Int(slotOf[i]), hash: hash, sketch: UnsafeRawBufferPointer(sketch)) }
-                if let links = r.rows.data(9), try r.hasBrokenAnchor(links) { metrics[i].flags.insert(.brokenAnchors) }
+                if let links = r.rows.data(9), try r.anchors?.hasBroken(links) == true { metrics[i].flags.insert(.brokenAnchors) }
             }
             r.rows.reset()
         }
@@ -772,10 +799,7 @@ private final class AnalysisRun: @unchecked Sendable {
 
     private final class TextReader {
         let rows: Statement
-        private let target: Statement?
-        private let decoder = JSONDecoder()
-        /// Ответы на последние вопросы «есть ли на странице якорь»: пункты меню с якорями повторяются на каждой странице.
-        private var known = [(link: FragmentLink, broken: Bool)?](repeating: nil, count: 1024)
+        let anchors: AnchorReader?
 
         init(_ path: String, fragments: Bool, sketch: String, links: String) throws {
             let db = try SQLiteDB(path: path, readOnly: true)
@@ -783,29 +807,7 @@ private final class AnalysisRun: @unchecked Sendable {
                 SELECT id, title_key, description_key, h1_key, h2_key, url_key, content_hash, word_count, \(sketch), \(links)
                 FROM pages WHERE id >= ? AND id < ? AND status = 200 AND word_count IS NOT NULL ORDER BY id
                 """)
-            target = try fragments ? db.prepare("""
-                SELECT anchor_ids, script_only_links, anchor_targets, script_count, COALESCE(total_words, word_count) FROM pages
-                WHERE id = ? AND status = 200 AND word_count IS NOT NULL AND NOT truncated
-                """) : nil
-        }
-
-        func hasBrokenAnchor(_ json: Data) throws -> Bool {
-            try decoder.decode([FragmentLink].self, from: json).contains { link in
-                let slot = Int(truncatingIfNeeded: UInt(bitPattern: link.hashValue) % 1024)
-                if let k = known[slot], k.link == link { return k.broken }
-                let broken = try isBroken(link)
-                known[slot] = (link, broken)
-                return broken
-            }
-        }
-
-        /// То же, что `PageAnchors.isBroken`, по колонкам.
-        private func isBroken(_ link: FragmentLink) throws -> Bool {
-            guard let st = target?.bind(link.target), try st.step() else { return false }
-            defer { st.reset() }
-            func int(_ c: Int32) -> Int? { st.isNull(c) ? nil : st.int(c) }
-            guard !IssueID.looksClientRendered(scriptOnlyLinks: int(1), anchorTargets: int(2), scriptCount: int(3), words: st.int(4)) else { return false }
-            return !PageAnchors.contains(st.data(0), link.fragment)
+            anchors = try fragments ? AnchorReader(db) : nil
         }
     }
 
@@ -817,9 +819,8 @@ private final class AnalysisRun: @unchecked Sendable {
         let columns = ["id", "state", "status", "response_ms", "sniffed_html", "word_count", "meta_refresh_valid", "head_breaker", "head_count", "body_count",
                        "title_length", "title_count", "description_length", "description_count", "h1_count", "h1_max_length", "h1_equals_title", "h2", "h2_max_length",
                        "headings", "canonicals", "hreflang", "hreflang_invalid", "images_without_alt", "images_empty_alt", "alt_lengths",
-                       "script_only_links", "anchor_targets", "script_count", "total_words", "insecure_resources", "truncated", "schema_faults", "jsonld_errors"].filter { !missing.contains($0) }
-        let last = Int(pages.last?.id ?? -1)
-        let size = idChunk(last)
+                       "script_only_links", "anchor_targets", "script_count", "total_words", "insecure_resources", "truncated", "schema_faults", "jsonld_errors",
+                       "robots_rule"].filter { !missing.contains($0) }
         let index = Dictionary(uniqueKeysWithValues: IssueID.allCases.enumerated().map { ($1, $0) })
         final class Worker {
             let row: NamedRow
@@ -828,11 +829,11 @@ private final class AnalysisRun: @unchecked Sendable {
             var counts = [Int](repeating: 0, count: IssueID.allCases.count)
             init(_ st: Statement) { row = NamedRow(st) }
         }
-        let workers = try Parallel.run(last / size + 1, threads: threads, {
+        let workers = try Parallel.run(ids: Int(pages.last?.id ?? -1), atLeast: sizes.ids, threads: threads, {
             Worker(try SQLiteDB(path: path, readOnly: true).prepare("SELECT \(columns.joined(separator: ", ")), url FROM pages LEFT JOIN urls USING(id) "
                 + "WHERE id >= ? AND id < ? ORDER BY id"))
-        }) { w, chunk in
-            w.row.st.bind(chunk * size, (chunk + 1) * size)
+        }) { w, ids in
+            w.row.st.bind(ids.lowerBound, ids.upperBound)
             while try w.row.st.step() {
                 let id = Int32(w.row.int("id") ?? -1), i = Int(page(id))
                 guard i >= 0 else { continue }
@@ -948,13 +949,14 @@ private final class AnalysisRun: @unchecked Sendable {
 }
 
 extension PageFacts {
-    /// Из строки `pages`: то же, что `init(PageRecord)`. Чего SQLite не посчитал при записи – порядок заголовков, относительный canonical,
+    /// Из строки `pages`. Чего SQLite не посчитал при записи – порядок заголовков, относительный canonical,
     /// x-default, длины alt, – берётся из JSON-списков, и только если они есть.
     init(_ r: NamedRow, decoder: JSONDecoder) throws {
         func list<T: Decodable>(_ name: String, _: T.Type) throws -> [T] { try r.data(name).map { try decoder.decode([T].self, from: $0) } ?? [] }
         func int(_ name: String) -> Int { r.int(name) ?? 0 }
         state = r.string("state").flatMap(PageState.init(rawValue:)) ?? .failed
         status = int("status")
+        isClosedByRobots = PageRecord.isClosedByRobots(state, rule: r.string("robots_rule"))
         responseMs = int("response_ms")
         sniffedHTML = int("sniffed_html") != 0
         guard status == 200, let words = r.int("word_count") else { return }
@@ -985,5 +987,42 @@ extension PageFacts {
             c.schemaFieldMissing = r.string("schema_faults") != nil
         }
         content = c
+    }
+}
+
+/// Битые якоря страницы по `pages.fragment_links`. Для одного потока.
+final class AnchorReader {
+    private let target: Statement
+    private let decoder = JSONDecoder()
+    /// Ответы на последние вопросы «есть ли на странице якорь»: пункты меню с якорями повторяются на каждой странице.
+    private var known = [(link: FragmentLink, broken: Bool)?](repeating: nil, count: 1024)
+
+    init(_ db: SQLiteDB) throws {
+        target = try db.prepare("""
+            SELECT anchor_ids, script_only_links, anchor_targets, script_count, COALESCE(total_words, word_count) FROM pages
+            WHERE id = ? AND status = 200 AND word_count IS NOT NULL AND NOT truncated
+            """)
+    }
+
+    /// `isChecked` – на какие страницы смотреть.
+    func hasBroken(_ json: Data, where isChecked: (Int32) -> Bool = { _ in true }) throws -> Bool {
+        try decoder.decode([FragmentLink].self, from: json).contains { link in
+            guard isChecked(link.target) else { return false }
+            let slot = Int(truncatingIfNeeded: UInt(bitPattern: link.hashValue) % 1024)
+            if let k = known[slot], k.link == link { return k.broken }
+            let broken = try isBroken(link)
+            known[slot] = (link, broken)
+            return broken
+        }
+    }
+
+    /// То же, что `PageAnchors.isBroken`, по колонкам.
+    private func isBroken(_ link: FragmentLink) throws -> Bool {
+        let st = target.bind(link.target)
+        defer { st.reset() }
+        guard try st.step() else { return false }
+        func int(_ c: Int32) -> Int? { st.isNull(c) ? nil : st.int(c) }
+        guard !IssueID.looksClientRendered(scriptOnlyLinks: int(1), anchorTargets: int(2), scriptCount: int(3), words: st.int(4)) else { return false }
+        return !PageAnchors.contains(st.data(0), link.fragment)
     }
 }

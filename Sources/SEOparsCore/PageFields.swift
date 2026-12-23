@@ -10,7 +10,14 @@ struct CrawlContext: Sendable {
     /// Схема, хост и порт стартового адреса в читаемом виде («https://сайт.рф»): по нему таблицы сокращают адреса своего сайта.
     let origin: String
     let robotsText: String?
-    let robots: RobotsTxt?
+    private let robots: RobotsTxt?
+    /// robots.txt, которые не загрузились, по хостам, и то же одной фразой: «robots.txt не загрузился (код 503)»; nil – сбоев не было.
+    let robotsFailures: [String: RobotsFailure]
+    var robotsNote: String? { RobotsFailure.note(robotsFailures, start: startOrigin) }
+    /// Обход оборвался на sitemap – стартового адреса в файле ещё нет, а robots.txt уже мог не загрузиться.
+    var startOrigin: String? { CrawlScope.origin(of: startURL) ?? Crawler.startURLs(config).first.flatMap(CrawlScope.origin) }
+    /// То же только о хосте `origin`.
+    func robotsNote(of origin: String?) -> String? { RobotsFailure.note(robotsFailures.filter { $0.key == origin }, start: startOrigin) }
     /// Колонки `pages`, которых нет в файле, сделанном версией старше.
     let missing: Set<String>
     /// Последний id в `urls` и `rowid` последней ссылки, попавшей в анализ.
@@ -26,10 +33,19 @@ struct CrawlContext: Sendable {
         origin = CrawlScope.origin(of: startURL).map(URLNormalizer.display) ?? ""
         robotsText = try store.robotsText()
         robots = robotsText.map(RobotsTxt.init(text:))
+        robotsFailures = try store.robotsFailures() ?? [:]
         missing = Set(try SchemaV2.missingColumns(store.db).map(\.0))
         let last = try store.db.prepare("SELECT MAX(id) FROM urls")
         lastURL = try last.step() ? last.int(0) : 0
         lastLink = results.summary.source.lastLink
+    }
+
+    /// Правило, закрывшее страницу: `stored` – записанное при обходе. Обходы 0.15 и старше его не записывали, у них оно ищется в сохранённом robots.txt,
+    /// а он там только стартового хоста: у закрытого адреса поддомена правила нет.
+    func robotsRule(_ stored: String?, _ state: PageState, _ url: String) -> String {
+        if let stored { return stored }
+        guard state == .blockedByRobots, CrawlScope.origin(of: url) == startOrigin else { return "" }
+        return robots?.blockingRule(for: url, token: config.userAgentPreset.robotsToken) ?? ""
     }
 }
 
@@ -79,14 +95,11 @@ struct PageFields {
         case .fetched: String(status)
         }
     }
-    /// Как `PageRecord.isContentPage`.
+    /// Как `PageRecord.isContentPage`. Content-Type не смотрим: у ответа без тела он тоже text/html, а проверять там нечего (P-747-36).
     var hasHTML: Bool { status == 200 && r.int("word_count") != nil }
-    /// Как `PageRow.isContent`.
-    var isContent: Bool { status == 200 && contentType.contains("html") }
     var indexability: Indexability { Indexability(code: text("indexability"), status: status) }
-    var robotsRule: String {
-        state == .blockedByRobots ? context.robots?.blockingRule(for: rawURL, start: context.startURL, preset: context.config.userAgentPreset) ?? "" : ""
-    }
+    var isClosedByRobots: Bool { PageRecord.isClosedByRobots(state, rule: r.string("robots_rule")) }
+    var robotsRule: String { context.robotsRule(r.string("robots_rule"), state, rawURL) }
     var contentType: String { text("content_type").split(separator: ";").first.map(String.init) ?? "" }
     var sizeKB: Double { (Double(int("size_bytes")) / 1024 * 10).rounded() / 10 }
     var depth: Int { r.int("depth") ?? -1 }
@@ -94,7 +107,8 @@ struct PageFields {
     var weightRank: Int { r.int("weight_rank") ?? .max }
     var inSitemap: Bool { PageFlags(rawValue: UInt32(int("flags"))).contains(.inSitemap) }
     var canonicalState: String {
-        guard let target = r.int("canonical_target") else { return hasHTML ? "нет" : "" }
+        // Тег есть, а адрес в нём пустой или не разбирается: это не «нет», как и у проверки «Нет canonical» (P-747-36).
+        guard let target = r.int("canonical_target") else { return !hasHTML ? "" : r.string("canonicals") == nil ? "нет" : "не разобран" }
         return target == Int(id) ? "на себя" : "на другой"
     }
     var headingIssues: String {
@@ -121,14 +135,13 @@ struct PageFields {
             h2: text("h2"), h2Count: int("h2_count"), h3Count: int("h3_count"), h4Count: int("h4_count"), h5Count: int("h5_count"), h6Count: int("h6_count"),
             headingIssues: headingIssues, canonical: URLNormalizer.display(text("canonical_url")), canonicalState: canonicalState,
             metaRobots: try metaRobots(), inSitemap: inSitemap ? "да" : "", redirectTarget: r.string("redirect_url").map(URLNormalizer.display) ?? "",
-            imagesWithoutAlt: int("images_without_alt"), imagesEmptyAlt: int("images_empty_alt"),
-            imagesLongAlt: try (list("alt_lengths") as [Int]).count { $0 > context.thresholds.altMax }, issuesCount: int("issues_count"), charset: text("charset"),
+            issuesCount: int("issues_count"), charset: text("charset"),
             schemaTypes: schemaText, customFields: try customFields())
     }
 
     /// Всё, что нужно `pageRow()`.
     static let rowSources = PageColumn.allCases.reduce(into: Set<String>()) { $0.formUnion($1.sources) }
-        .union(["error", "title_count", "h2", "redirect_url", "images_without_alt", "images_empty_alt", "alt_lengths", "charset", "custom_fields"])
+        .union(["error", "title_count", "h2", "redirect_url", "charset", "custom_fields"])
 
     func key(_ column: PageColumn) throws -> SortKey {
         switch column {
@@ -181,24 +194,24 @@ struct PageFields {
         case .clientError: return responseClass == .clientError
         case .serverError: return responseClass == .serverError
         case .noResponse: return responseClass == .noResponse
-        case .blocked: return responseClass == .blockedByRobots
+        case .blocked: return isClosedByRobots
         case .notChecked: return responseClass == .notChecked
         case .inSitemap: return inSitemap
-        case .html: return contentType.contains("html")
+        case .html: return contentType.lowercased().contains("html")
         case .deep: return depth > t.maxClickDepth
-        case .orphans: return isContent && int("unique_inlinks") == 0
-        case .noTitle: return isContent && int("title_length") == 0
+        case .orphans: return hasHTML && int("unique_inlinks") == 0
+        case .noTitle: return hasHTML && int("title_length") == 0
         case .titleLength:
             let n = int("title_length")
-            return isContent && n > 0 && (n < t.titleMin || n > t.titleMax)
-        case .noDescription: return isContent && int("description_length") == 0
+            return hasHTML && n > 0 && (n < t.titleMin || n > t.titleMax)
+        case .noDescription: return hasHTML && int("description_length") == 0
         case .descriptionLength:
             let n = int("description_length")
-            return isContent && n > 0 && (n < t.descriptionMin || n > t.descriptionMax)
-        case .noCanonical: return isContent && canonicalState == "нет"
-        case .canonicalOther: return canonicalState == "на другой"
-        case .noH1: return isContent && int("h1_count") == 0
-        case .multipleH1: return int("h1_count") > 1
+            return hasHTML && n > 0 && (n < t.descriptionMin || n > t.descriptionMax)
+        case .noCanonical: return canonicalState == "нет"
+        case .canonicalOther: return hasHTML && canonicalState == "на другой"
+        case .noH1: return hasHTML && int("h1_count") == 0
+        case .multipleH1: return hasHTML && int("h1_count") > 1
         case .headingIssues: return r.string("heading_issues") != nil
         case .withSchema: return schemaTypes?.isEmpty == false
         case .noSchema: return schemaTypes?.isEmpty == true && !hasUnreadSchema
@@ -233,12 +246,12 @@ public enum PageColumn: String, CaseIterable, Sendable {
         case .words: ["word_count"]
         case .inSitemap: ["flags"]
         case .contentType: ["content_type"]
-        case .robotsRule: ["state", "url"]
+        case .robotsRule: ["state", "url", "robots_rule"]
         case .title: ["title"]
         case .titleLength: ["title_length"]
         case .description: ["description"]
         case .descriptionLength: ["description_length"]
-        case .canonicalState: ["canonical_target", "status", "word_count"]
+        case .canonicalState: ["canonical_target", "canonicals", "status", "word_count"]
         case .canonical: ["canonical_url"]
         case .metaRobots: ["meta_robots"]
         case .h1: ["h1"]
@@ -337,16 +350,17 @@ public enum PageFilter: String, CaseIterable, Identifiable, Sendable {
         case .all: []
         case .ok: ["status"]
         case .indexable, .nonIndexable: ["indexability", "status"]
-        case .redirects, .errors, .clientError, .serverError, .noResponse, .blocked, .notChecked: ["state", "status"]
+        case .redirects, .errors, .clientError, .serverError, .noResponse, .notChecked: ["state", "status"]
+        case .blocked: ["state", "robots_rule"]
         case .content: ["status", "word_count"]
         case .inSitemap: ["flags"]
         case .html: ["content_type"]
         case .deep: ["depth"]
-        case .orphans: ["status", "content_type", "unique_inlinks"]
-        case .noTitle, .titleLength: ["status", "content_type", "title_length"]
-        case .noDescription, .descriptionLength: ["status", "content_type", "description_length"]
-        case .noCanonical, .canonicalOther: ["status", "content_type", "word_count", "canonical_target"]
-        case .noH1, .multipleH1: ["status", "content_type", "h1_count"]
+        case .orphans: ["status", "word_count", "unique_inlinks"]
+        case .noTitle, .titleLength: ["status", "word_count", "title_length"]
+        case .noDescription, .descriptionLength: ["status", "word_count", "description_length"]
+        case .noCanonical, .canonicalOther: PageColumn.canonicalState.sources
+        case .noH1, .multipleH1: ["status", "word_count", "h1_count"]
         case .headingIssues: ["heading_issues"]
         case .withSchema, .noSchema: PageColumn.schemaTypes.sources
         case .fieldEmpty, .fieldFilled: PageSortKey.field(0).sources

@@ -3,11 +3,11 @@ import Foundation
 // Сравнение двух обходов одного сайта (P-1064): SPEC-2026-11-09.md, «Сравнение двух обходов». Оба файла только читаются.
 
 /// Есть ли страница в обоих обходах. «Пропала» – обходчик её больше не нашёл, а не «удалена».
-public enum CompareStatus: String, CaseIterable, Sendable {
+enum CompareStatus: String, CaseIterable, Sendable {
     /// `merged` – после правил адрес «до» совпал с адресом другой страницы «до», которая и стала парой.
     case both, added, missing, merged
 
-    public var title: String {
+    var title: String {
         switch self {
         case .both: "Есть в обоих"
         case .added: "Новая"
@@ -18,13 +18,13 @@ public enum CompareStatus: String, CaseIterable, Sendable {
 }
 
 /// Поля, изменения которых показываются. Вес и место – только справочно: при другом числе страниц они сдвигаются сами.
-public enum CompareField: Int, CaseIterable, Sendable {
+enum CompareField: Int, CaseIterable, Sendable {
     case status, redirect, indexability, canonical, metaRobots, title, description, h1, words, text
     case depth, inlinks, uniqueInlinks, outInternal, outExternal
     /// Свои поля (P-1066), все вместе: в маске изменений на двадцать отдельных не хватило бы места.
     case customFields
 
-    public var title: String {
+    var title: String {
         switch self {
         case .status: "Код"
         case .redirect: "Конечный адрес редиректа"
@@ -47,12 +47,11 @@ public enum CompareField: Int, CaseIterable, Sendable {
 }
 
 /// Списки страниц: сначала готовые из спецификации, затем по статусу.
-public enum CompareList: String, CaseIterable, Identifiable, Sendable {
+public enum CompareList: String, CaseIterable, Sendable {
     case newErrors, newRedirects, missingIndexable, becameNonIndexable, becameIndexable, titleChanged, descriptionChanged, h1Changed
     case different, added, missing, merged, changed, all
 
     public static let ready: [CompareList] = [.newErrors, .newRedirects, .missingIndexable, .becameNonIndexable, .becameIndexable, .titleChanged, .descriptionChanged, .h1Changed]
-    public var id: String { rawValue }
     public var title: String {
         switch self {
         case .newErrors: "Новые 4xx и 5xx"
@@ -71,24 +70,8 @@ public enum CompareList: String, CaseIterable, Identifiable, Sendable {
         case .all: "Все страницы"
         }
     }
-    public var help: String {
-        switch self {
-        case .newErrors: "Страница отвечает 4xx или 5xx, а «до» не отвечала так или её не было. Код 429 сюда не входит: страница не проверена"
-        case .newRedirects: "Страница отвечает 3xx, а «до» не была редиректом или её не было"
-        case .missingIndexable: "Обходчик больше не нашёл страницу, а «до» она индексировалась"
-        case .becameNonIndexable: "«До» индексировалась, теперь нет: noindex, canonical на другой адрес, robots.txt или нет ответа. Новые ошибки и редиректы – в своих списках"
-        case .becameIndexable: "«До» не индексировалась, теперь индексируется"
-        case .titleChanged, .descriptionChanged, .h1Changed: "Страницы с кодом 200 в обоих обходах, «было → стало»"
-        case .different: "Новые, пропавшие, склеившиеся и изменившиеся страницы"
-        case .added: "Страницы, которых «до» не было"
-        case .missing: "Обходчик их больше не нашёл: удалены, без ссылок или не вошли в границы обхода. Код и входящие – «до»"
-        case .merged: "Правила дали один адрес нескольким страницам «до». Парой стала та, чей адрес правила не меняли, остальные – здесь"
-        case .changed: "Страницы из обоих обходов, у которых изменилось хотя бы одно поле"
-        case .all: "Страницы обоих обходов"
-        }
-    }
-    /// Список одного поля: в нём показывается только оно.
-    public var field: CompareField? {
+    /// Поле, которым отличаются страницы списка.
+    var field: CompareField? {
         switch self {
         case .titleChanged: .title
         case .descriptionChanged: .description
@@ -99,10 +82,9 @@ public enum CompareList: String, CaseIterable, Identifiable, Sendable {
 }
 
 /// Статус страницы в проверке.
-public enum CompareIssueStatus: String, CaseIterable, Identifiable, Sendable {
+public enum CompareIssueStatus: String, CaseIterable, Sendable {
     case appeared, added, fixed, missing
 
-    public var id: String { rawValue }
     public var title: String {
         switch self {
         case .appeared: "Появилась в проблеме"
@@ -111,56 +93,40 @@ public enum CompareIssueStatus: String, CaseIterable, Identifiable, Sendable {
         case .missing: "Пропала с проблемой"
         }
     }
-    public var shortTitle: String {
-        switch self {
-        case .appeared: "Появилась"
-        case .added: "Новая"
-        case .fixed: "Ушла"
-        case .missing: "Пропала"
-        }
-    }
-    public var help: String {
-        switch self {
-        case .appeared: "Страница есть в обоих обходах, проблемы «до» не было"
-        case .added: "Страницы «до» не было"
-        case .fixed: "Страница есть в обоих обходах, проблемы больше нет – исправлено"
-        case .missing: "Страницы больше нет: проблема не исправлена, а исчезла вместе со страницей"
-        }
-    }
 }
 
 /// Страница одного из обходов: то, что показывает сравнение.
-public struct ComparePage: Sendable {
-    public var id: Int32
+struct ComparePage: Sendable {
+    var id: Int32
     /// В читаемом виде.
-    public var url: String
-    public var state: PageState
-    public var status: Int
-    public var indexability: Indexability
-    public var redirect: String
-    public var canonical: String
-    public var metaRobots: String
+    var url: String
+    var state: PageState
+    var status: Int
+    var indexability: Indexability
+    var redirect: String
+    var canonical: String
+    var metaRobots: String
     /// nil – тега нет.
-    public var title: String?, description: String?, h1: String?
+    var title: String?, description: String?, h1: String?
     /// nil – HTML не разбирался.
-    public var words: Int?
-    public var depth: Int?
-    public var inlinks: Int, uniqueInlinks: Int, outInternal: Int, outExternal: Int
+    var words: Int?
+    var depth: Int?
+    var inlinks: Int, uniqueInlinks: Int, outInternal: Int, outExternal: Int
     /// nil – страница не в графе ссылок.
-    public var weight: Double?, weightRank: Int?
+    var weight: Double?, weightRank: Int?
     /// Свои поля; пусто – у обходов их нет, они разные или страницу обошла версия старше.
-    public var customFields: [(name: String, value: FieldValue)] = []
+    var customFields: [(name: String, value: FieldValue)] = []
 
-    public var statusText: String {
+    var statusText: String {
         switch state {
         case .blockedByRobots: "robots.txt"
         case .failed: "нет ответа"
         case .fetched: String(status)
         }
     }
-    public var depthText: String { depth.map(String.init) ?? "–" }
+    var depthText: String { depth.map(String.init) ?? "–" }
 
-    public func text(_ field: CompareField) -> String {
+    func text(_ field: CompareField) -> String {
         func tag(_ s: String?) -> String { s.map { $0.isEmpty ? "(пусто)" : $0 } ?? "нет" }
         func some(_ s: String) -> String { s.isEmpty ? "нет" : s }
         return switch field {
@@ -185,54 +151,31 @@ public struct ComparePage: Sendable {
 }
 
 /// Строка сравнения.
-public struct CompareRow: Identifiable, Sendable {
+struct CompareRow: Identifiable, Sendable {
     /// Страница «после» – её id, а та, что есть только «до», – `CrawlComparison.row(before:)`: номера у обходов свои.
-    public var id: Int32
-    public var status: CompareStatus
-    public var before: ComparePage?
-    public var after: ComparePage?
+    var id: Int32
+    var status: CompareStatus
+    var before: ComparePage?
+    var after: ComparePage?
     /// Что изменилось. Пусто у страниц, которые есть только в одном обходе.
-    public var changed: [CompareField] = []
+    var changed: [CompareField] = []
     /// С какой страницей «после» склеилась.
-    public var mergedInto = ""
+    var mergedInto = ""
 
     /// Страница «после», а если её нет – «до».
-    public var page: ComparePage { (after ?? before)! }
-    public var url: String { page.url }
+    var page: ComparePage { (after ?? before)! }
+    var url: String { page.url }
     /// Адрес «до», если правила его изменили.
-    public var urlBefore: String { status == .both && before!.url != after!.url ? before!.url : "" }
+    var urlBefore: String { status == .both && before!.url != after!.url ? before!.url : "" }
 
     /// «было → стало»; у текста – «изменился»: сам он в файле обхода не хранится.
-    public func change(_ field: CompareField) -> String {
+    func change(_ field: CompareField) -> String {
         // Только изменившиеся, каждое со своим названием.
         if field == .customFields {
             return zip(before?.customFields ?? [], after?.customFields ?? []).filter { $0.value.differs(from: $1.value) }
                 .map { was, now in "\(now.name): \(was.value.isEmpty ? "нет" : was.value.shown) → \(now.value.isEmpty ? "нет" : now.value.shown)" }.joined(separator: "; ")
         }
         return field == .text ? "изменился" : "\(before?.text(field) ?? "") → \(after?.text(field) ?? "")"
-    }
-    /// Изменения одной строкой. `only` – список одного поля.
-    public func changesText(only: CompareField? = nil) -> String {
-        if let only { return changed.contains(only) ? change(only) : "" }
-        if status == .merged { return "с \(mergedInto)" }
-        return changed.map { $0 == .customFields ? change($0) : "\($0.title): \(change($0))" }.joined(separator: "; ")
-    }
-}
-
-public enum CompareColumn: String, CaseIterable, Sendable { case url, page, status, inlinks, depth, weight }
-
-/// Какие страницы показать и в каком порядке.
-public struct CompareQuery: Hashable, Sendable {
-    public var list = CompareList.different
-    /// Только страницы с этим статусом в проверке.
-    public var issue: IssueID?
-    public var issueStatus = CompareIssueStatus.appeared
-    /// Подстрока адреса.
-    public var search = ""
-    public var sort: [ColumnSort<CompareColumn>] = []
-
-    public init(list: CompareList = .different, issue: IssueID? = nil, issueStatus: CompareIssueStatus = .appeared, search: String = "", sort: [ColumnSort<CompareColumn>] = []) {
-        (self.list, self.issue, self.issueStatus, self.search, self.sort) = (list, issue, issueStatus, search, sort)
     }
 }
 
@@ -252,14 +195,6 @@ public final class CrawlComparison: @unchecked Sendable {
             (self.rules, self.lowercase, self.percent) = (rules, lowercase, percent)
         }
         fileprivate var rewriter: URLRewriter? { URLRewriter(rules: rules, lowercase: lowercase, scope: nil) }
-
-        /// Поле проверки «адрес до / после», тем же кодом. nil – введён не адрес.
-        public func preview(_ address: String) -> (before: String, after: String, problem: String?)? {
-            guard let before = URLNormalizer().normalize(Crawler.withScheme(address)) else { return nil }
-            guard let rewriter else { return (before, before, nil) }
-            let after = rewriter.rewrite(before)
-            return (before, after, rewriter.takeProblems().first)
-        }
     }
 
     /// Проверка в двух обходах.
@@ -291,8 +226,6 @@ public final class CrawlComparison: @unchecked Sendable {
         public var settings: [Setting] = []
         /// Что ещё знать, читая сравнение: другой сайт, обход не закончен, чего в старом обходе нет.
         public var notes: [String] = []
-        /// Какой из обходов не закончен: «Пропала» и проверки по графу тогда предварительные.
-        public var isUnfinished = false
 
         public func count(_ list: CompareList) -> Int { lists[list] ?? 0 }
         public func diff(_ issue: IssueID) -> IssueDiff { issues[issue] ?? IssueDiff() }
@@ -307,16 +240,14 @@ public final class CrawlComparison: @unchecked Sendable {
     /// Свои поля обходов одни и те же (P-1066): иначе сравнивать не с чем.
     private let comparesFields: Bool
     private let old: Side, new: Side
+    /// Есть хоть одна такая пара страниц: без них проверкам закрытые страницы не мешают.
+    private let anyRulesDiffer: Bool, anyLinksDiffer: Bool
     /// По id «после»: биты `CompareField` и `h1Spaces`.
     private let changes: Slots<UInt32>
     /// H1 отличается только пробелами, а собран разными версиями SEOpars.
     private static let h1Spaces: UInt32 = 1 << 31
     /// Все строки: страницы «после» по порядку id, затем те, что есть только «до».
-    private let rows: [Int32]
-    // Под `lock`: места значений для сортировки и соединения для порций строк.
-    private let lock = NSLock()
-    private var ranks: [CompareColumn: [Int32]] = [:]
-    private var main: Connections?
+    let rows: [Int32]
 
     /// Строка страницы, которая есть только «до».
     public static func row(before id: Int32) -> Int32 { -1 - id }
@@ -349,6 +280,7 @@ public final class CrawlComparison: @unchecked Sendable {
         old = try Side(before) { url in rewriter?.rewrite(url) ?? url }
         new = try Side(after) { $0 }
         old.match(new)
+        (anyRulesDiffer, anyLinksDiffer) = (new.hasPair(in: old, where: Self.rulesDiffer), new.hasPair(in: old, where: Self.linksDiffer))
         changes = Slots(new.marks.count, 0)
         rows = new.ids + old.ids.filter { [old] in old.partner[Int($0)] < 0 }.map(Self.row(before:))
         try Task.checkCancellation()
@@ -380,7 +312,7 @@ public final class CrawlComparison: @unchecked Sendable {
     }
 
     /// Соединения потока с обоими обходами.
-    private final class Connections {
+    final class Connections {
         let before, after: CrawlConnection
         init(_ c: CrawlComparison) throws { (before, after) = (try connect(c.before), try connect(c.after)) }
     }
@@ -393,8 +325,13 @@ public final class CrawlComparison: @unchecked Sendable {
         static let error = Marks(rawValue: 8), redirect = Marks(rawValue: 16)
         /// 429: страница не проверена.
         static let unchecked = Marks(rawValue: 32)
-        /// Нет ответа или закрыта в robots.txt.
-        static let notLoaded = Marks(rawValue: 64)
+        static let failed = Marks(rawValue: 64)
+        /// Закрыта в robots.txt, загружалась она или нет.
+        static let closed = Marks(rawValue: 128)
+        /// Закрыта и не загружалась: ни кода ответа, ни ссылок не знаем.
+        static let skipped = Marks(rawValue: 4096)
+        /// Закрыта ли, неизвестно: обход игнорировал robots.txt или не получил его с хоста этой страницы.
+        static let rulesUnknown = Marks(rawValue: 8192)
         // Чего обходчик не записал: страницу обошла версия старше (`SchemaV2.addedColumns`). Только у страниц с контентом.
         /// Слова, хеш и первый H2 – по всему тексту страницы, а не по области контента (P-5).
         static let wholeText = Marks(rawValue: 256)
@@ -425,12 +362,13 @@ public final class CrawlComparison: @unchecked Sendable {
             let count = reader.context.lastURL + 1
             let (marks, hashes, unchanged) = (Slots(count, Marks()), Slots(count, UInt64(0)), Slots(count, true))
             let missing = reader.context.missing
+            let ignoresRobots = reader.config.robotsMode == .ignore, failures = reader.context.robotsFailures
             func isMissing(_ column: String) -> String { (missing.contains(column) ? "1" : "\(column) IS NULL") + " AS no_\(column)" }
             let sql = """
                 SELECT metrics.id, url, state, status, indexability, word_count IS NOT NULL, \(isMissing("total_words")), \(isMissing("insecure_resources")), \(isMissing("anchor_ids")),
                 \(isMissing("schema_types")) FROM metrics LEFT JOIN pages ON pages.id = metrics.id LEFT JOIN urls ON urls.id = metrics.id WHERE metrics.id >= ? AND metrics.id < ?
                 """
-            _ = try CrawlComparison.eachPart(of: reader) { c, range in
+            _ = try Parallel.run(ids: count - 1, threads: CrawlComparison.threads, { try CrawlComparison.connect(reader) }) { c, range in
                 try c.query(sql, [range.lowerBound, range.upperBound]) { r in
                     while try r.st.step() {
                         let id = r.st.int(0), url = r.st.string(1) ?? "", address = rewrite(url)
@@ -442,10 +380,16 @@ public final class CrawlComparison: @unchecked Sendable {
                         case .clientError, .serverError: m.insert(.error)
                         case .redirect: m.insert(.redirect)
                         case .notChecked: m.insert(.unchecked)
-                        case .noResponse, .blockedByRobots: m.insert(.notLoaded)
+                        case .noResponse: m.insert(.failed)
+                        case .blockedByRobots: m.insert(.skipped)
                         case .ok, .other: break
                         }
-                        if r.st.string(4) == Indexability.indexable.code { m.insert(.indexable) }
+                        switch r.st.string(4) {
+                        case Indexability.indexable.code: m.insert(.indexable)
+                        case Indexability.blockedByRobots.code: m.insert(.closed)
+                        default: break
+                        }
+                        if !m.contains(.closed), ignoresRobots || !failures.isEmpty && failures[CrawlScope.origin(of: url) ?? ""] != nil { m.insert(.rulesUnknown) }
                         if status == 200, r.st.int(5) != 0 {
                             m.insert(.content)
                             for (column, gap) in [(6, Marks.wholeText), (7, .noLinkMarks), (8, .noAnchors), (9, .noSchema)] where r.st.int(Int32(column)) != 0 { m.insert(gap) }
@@ -463,6 +407,9 @@ public final class CrawlComparison: @unchecked Sendable {
         }
 
         func has(_ gap: Marks) -> Bool { gaps.contains { $0.gap == gap } }
+        /// Признаки пары страницы в обходе `other`; nil – пары нет.
+        func pair(_ id: Int32, in other: Side) -> Marks? { partner[Int(id)] < 0 ? nil : other.marks[Int(partner[Int(id)])] }
+        func hasPair(in other: Side, where rule: (Marks, Marks) -> Bool) -> Bool { ids.contains { id in pair(id, in: other).map { rule(marks[Int(id)], $0) } ?? false } }
         var hasOnlyWholeText: Bool { gaps.contains { $0.gap == .wholeText && $0.pages == contentPages } }
 
         /// Находит пары по хешам адресов: 64 бита, случайное совпадение на 500 тысячах страниц – порядка 10⁻⁸.
@@ -491,13 +438,6 @@ public final class CrawlComparison: @unchecked Sendable {
         }
     }
 
-    /// Проход по страницам обхода кусками id, на всех потоках.
-    @discardableResult
-    private static func eachPart(of reader: CrawlReader, _ body: @Sendable (CrawlConnection, Range<Int>) throws -> Void) throws -> [CrawlConnection] {
-        let last = reader.context.lastURL, size = max(500, last / 256 + 1)
-        return try Parallel.run(last / size + 1, threads: threads, { try connect(reader) }) { try body($0, $1 * size..<($1 + 1) * size) }
-    }
-
     // MARK: Поля
 
     /// Что изменилось у страниц из обоих обходов. Страницы «после» – подряд, пара каждой – по id.
@@ -510,9 +450,8 @@ public final class CrawlComparison: @unchecked Sendable {
         // В списке URL глубины нет, а входящие неполные.
         let hasDepth = before.summary.graph != nil && after.summary.graph != nil, percent = options.percent
         let hasInlinks = (before.summary.graph == nil) == (after.summary.graph == nil)
-        let last = after.context.lastURL, size = max(500, last / 256 + 1)
-        _ = try Parallel.run(last / size + 1, threads: Self.threads, { try Connections(self) }) { [old, new, changes, rewriter] c, i in
-            try c.after.query(sql + "metrics.id >= ? AND metrics.id < ?", [i * size, (i + 1) * size]) { row in
+        _ = try Parallel.run(ids: after.context.lastURL, threads: Self.threads, { try Connections(self) }) { [old, new, changes, rewriter] c, ids in
+            try c.after.query(sql + "metrics.id >= ? AND metrics.id < ?", [ids.lowerBound, ids.upperBound]) { row in
                 let a = row.st
                 while try a.step() {
                     let id = a.int(0), pair = new.partner[id]
@@ -581,7 +520,7 @@ public final class CrawlComparison: @unchecked Sendable {
 
     // MARK: Списки
 
-    private func matches(_ list: CompareList, _ row: Int32) -> Bool {
+    func matches(_ list: CompareList, _ row: Int32) -> Bool {
         if let id = Self.beforeId(row) {
             let isMissing = old.partner[Int(id)] == -1
             switch list {
@@ -594,16 +533,17 @@ public final class CrawlComparison: @unchecked Sendable {
         }
         let now = new.marks[Int(row)], pair = new.partner[Int(row)], mask = changes[Int(row)] & ~Self.h1Spaces
         let was = pair < 0 ? nil : old.marks[Int(pair)]
+        let hasSameRules = was.map { !Self.rulesDiffer($0, now) } ?? true
         switch list {
         case .all: return true
         case .different: return was == nil || mask != 0
         case .changed: return mask != 0
         case .added: return was == nil
         case .missing, .merged, .missingIndexable: return false
-        case .newErrors: return now.contains(.error) && was?.contains(.error) != true
-        case .newRedirects: return now.contains(.redirect) && was?.contains(.redirect) != true
-        case .becameNonIndexable: return was?.contains(.indexable) == true && now.isDisjoint(with: [.indexable, .error, .redirect, .unchecked])
-        case .becameIndexable: return was.map { $0.isDisjoint(with: [.indexable, .unchecked]) } == true && now.contains(.indexable)
+        case .newErrors: return now.contains(.error) && was?.isDisjoint(with: [.error, .skipped]) != false
+        case .newRedirects: return now.contains(.redirect) && was?.isDisjoint(with: [.redirect, .skipped]) != false
+        case .becameNonIndexable: return hasSameRules && was?.contains(.indexable) == true && now.isDisjoint(with: [.indexable, .error, .redirect, .unchecked])
+        case .becameIndexable: return hasSameRules && was.map { $0.isDisjoint(with: [.indexable, .unchecked]) } == true && now.contains(.indexable)
         case .titleChanged, .descriptionChanged, .h1Changed: return mask & (1 << UInt32(list.field!.rawValue)) != 0
         }
     }
@@ -612,7 +552,7 @@ public final class CrawlComparison: @unchecked Sendable {
 
     /// Страницы проверки по статусам. `visit` получает строки статуса по порядку id. Склеившиеся не участвуют: они в своём списке.
     /// Списки читаются курсором и в памяти не лежат: на шаблонном сайте в одной проверке бывают все страницы.
-    private func pages(_ issue: IssueID, _ c: Connections, _ visit: (CompareIssueStatus, Int32) throws -> Void) throws -> IssueDiff {
+    func pages(_ issue: IssueID, _ c: Connections, _ visit: (CompareIssueStatus, Int32) throws -> Void) throws -> IssueDiff {
         var diff = IssueDiff()
         func found(_ status: CompareIssueStatus, _ row: Int32) throws {
             diff.counts[status, default: 0] += 1
@@ -621,6 +561,7 @@ public final class CrawlComparison: @unchecked Sendable {
         func each(_ c: CrawlConnection, _ body: (Int32) throws -> Void) throws {
             try c.query("SELECT page FROM issues WHERE issue = ? ORDER BY page", [issue.rawValue]) { r in while try r.st.step() { try body(Int32(r.st.int(0))) } }
         }
+        let isUnexplained = try unexplained(issue, c)
         // По id «после»: 1 – проблема была у пары, 2 – есть у самой страницы.
         let has = Slots(new.marks.count, UInt8(0))
         try each(c.before) { id in
@@ -632,14 +573,15 @@ public final class CrawlComparison: @unchecked Sendable {
             let pair = new.partner[Int(id)]
             if pair < 0 { return try found(.added, id) }
             guard has[Int(id)] & 1 == 0 else { return }
-            switch doubt(issue, in: old, pair, other: id) {
+            switch try isUnexplained(old, pair, id) ? .noData : doubt(issue, in: old, pair, other: id) {
             case .noData: diff.unknownBefore += 1
             case .countedDifferently: diff.countedDifferently += 1
             case nil: try found(.appeared, id)
             }
         }
         for page in new.ids where has[Int(page)] == 1 {
-            switch doubt(issue, in: new, page, other: new.partner[Int(page)]) {
+            let pair = new.partner[Int(page)]
+            switch try isUnexplained(new, page, pair) ? .noData : doubt(issue, in: new, page, other: pair) {
             case .noData: diff.unknownAfter += 1
             case .countedDifferently: diff.countedDifferently += 1
             case nil: try found(.fixed, page)
@@ -649,8 +591,9 @@ public final class CrawlComparison: @unchecked Sendable {
     }
 
     /// Проверки, которым загружать страницу не нужно.
-    private static let knownWithoutPage: Set<IssueID> = Set(IssueID.allCases.filter { $0.group == .responses }).subtracting([.metaRefresh, .nonHTMLContentType])
-        .union([.blockedByRobots, .nonIndexableInSitemap, .inMultipleSitemaps])
+    private static let knownWithoutPage: Set<IssueID> = [.blockedByRobots, .nonIndexableInSitemap, .inMultipleSitemaps]
+    /// Нет ответа – тоже ответ: кода 404 у страницы больше нет.
+    private static let knownWithoutAnswer = knownWithoutPage.union(IssueID.allCases.filter { $0.group == .responses }).subtracting([.metaRefresh, .nonHTMLContentType])
     private static let sitemapIssues: Set<IssueID> = [.notInSitemap, .nonIndexableInSitemap, .inMultipleSitemaps, .orphanPages]
     private static let textIssues: Set<IssueID> = [.lowWordCount, .h2Missing, .h2Duplicate, .duplicateContent, .nearDuplicateContent]
     /// Ответ зависит и от других страниц: хватит одной без данных, чтобы он был неполным.
@@ -668,7 +611,8 @@ public final class CrawlComparison: @unchecked Sendable {
         if issue.needsFullCrawl, side.reader.summary.graph == nil, (side === old ? new : old).reader.summary.graph != nil { return .noData }
         let m = side.marks[Int(id)]
         if m.contains(.unchecked) { return issue == .rateLimited429 ? nil : .noData }
-        if m.contains(.notLoaded) { return Self.knownWithoutPage.contains(issue) ? nil : .noData }
+        if m.contains(.failed) { return Self.knownWithoutAnswer.contains(issue) ? nil : .noData }
+        if m.contains(.skipped) { return Self.knownWithoutPage.contains(issue) ? nil : .noData }
         guard m.contains(.content) else { return nil }
         if Self.textIssues.contains(issue) {
             // У общих проверок способ должен быть один на все страницы обоих обходов.
@@ -681,6 +625,114 @@ public final class CrawlComparison: @unchecked Sendable {
         }
         // H1 собран по-разному: длина, дубли и совпадение с title – тоже.
         return Self.h1Issues.contains(issue) && changes[Int(side === old ? other : id)] & Self.h1Spaces != 0 ? .countedDifferently : nil
+    }
+
+    // MARK: Запреты robots.txt
+
+    /// Страница закрыта в одном обходе, а другой о запретах не знает: индексируемость не сравнить.
+    private static func rulesDiffer(_ a: Marks, _ b: Marks) -> Bool { a.contains(.closed) && b.contains(.rulesUnknown) || a.contains(.rulesUnknown) && b.contains(.closed) }
+
+    /// Страницу не загрузил только один обход, и дело в режиме, а не в снятом запрете: её ссылок в нём нет.
+    private static func linksDiffer(_ a: Marks, _ b: Marks) -> Bool {
+        a.contains(.skipped) != b.contains(.skipped) && !a.isDisjoint(with: [.closed, .rulesUnknown]) && !b.isDisjoint(with: [.closed, .rulesUnknown])
+    }
+
+    /// Проверки, которые смотрят на индексируемость самой страницы. Повторы – тоже (`IssueID.duplicate`).
+    private static let indexabilityIssues: Set<IssueID> = [.blockedByRobots, .noindex, .canonicalOther, .nonIndexableInSitemap, .notInSitemap,
+                                                           .orphanPages, .deepPages, .fewInlinks, .nofollowInlinksOnly, .nonIndexableInlinksOnly]
+    private static let inlinkIssues: Set<IssueID> = [.orphanPages, .fewInlinks, .nofollowInlinksOnly, .nonIndexableInlinksOnly]
+
+    /// Проверки, где дело в ответе страницы, на которую ведёт ссылка, и какой он тогда. nil – цель одна.
+    private static func targetCause(_ issue: IssueID) -> (kinds: [LinkKind], target: Marks?)? {
+        switch issue {
+        case .brokenInternalLinks: ([.anchor, .image], [.error, .failed])
+        case .linksToRedirects: ([.anchor, .image], .redirect)
+        case .hreflangTargetNon200: ([.hreflang], [.error, .redirect, .failed])
+        case .canonicalToNon200: ([.canonical], nil)
+        case .redirectChain, .redirectLoop: ([.redirect], nil)
+        default: nil
+        }
+    }
+
+    /// Проблема есть только в одном обходе, а причина – закрытая страница, о которой другой обход не знает: без неё проблемы не было бы и здесь. Тогда это не
+    /// «появилась» и не «ушла», а «нет данных». Есть и другая причина – ответу можно верить. Спрашивают об обходе `side`, где проблемы у страницы `id` нет,
+    /// `other` – её пара с проблемой.
+    private func unexplained(_ issue: IssueID, _ c: Connections) throws -> (_ side: Side, _ id: Int32, _ other: Int32) throws -> Bool {
+        let near = issue == .nearDuplicateContent && after.summary.thresholds.nearDuplicateIndexableOnly
+        let isOwn = anyRulesDiffer && (near || issue.duplicate != nil || Self.indexabilityIssues.contains(issue))
+        func other(_ side: Side) -> Side { side === old ? new : old }
+        func connection(_ side: Side) -> CrawlConnection { side === old ? c.before : c.after }
+        /// О странице `page` обхода с проблемой `source` другой обход знает меньше.
+        func isHidden(_ page: Int32, _ source: Side) -> Bool {
+            let marks = source.marks[Int(page)]
+            guard let twin = source.pair(page, in: other(source)) else { return false }
+            if issue.duplicate != nil || near || issue == .canonicalToNon200 { return Self.rulesDiffer(marks, twin) }
+            return twin.contains(.skipped) && !marks.contains(.skipped)
+        }
+        // Страницы с проблемой, у которых есть ссылка на скрытую цель, а где виноватых может быть несколько – ссылка на другую виноватую.
+        var linked: [(isHidden: Bool, pages: Set<Int32>)?] = [nil, nil]
+        if let (kinds, target) = Self.targetCause(issue) {
+            let sql = "SELECT source FROM links WHERE target = ? AND kind IN (\(kinds.map { String($0.rawValue) }.joined(separator: ", ")))"
+            linked = try [old, new].map { source in
+                let hidden = source.ids.filter { isHidden($0, source) }
+                if hidden.isEmpty { return nil }
+                var pages: Set<Int32> = []
+                for id in target.map({ t in source.ids.filter { !source.marks[Int($0)].isDisjoint(with: t) && !isHidden($0, source) } }) ?? hidden {
+                    try connection(source).query(sql, [id]) { r in while try r.st.step() { pages.insert(Int32(r.st.int(0))) } }
+                }
+                return (target == nil, pages)
+            }
+        }
+        // Виновата ли цель, по её ответу не видно: у битого якоря смотрим на её якоря, у hreflang – на её ссылки. Только у страниц, о которых спросили.
+        let asksTargets = issue == .brokenAnchors || issue == .hreflangNoReturn
+        let hasHidden = [old, new].map { source in asksTargets && source.ids.contains { isHidden($0, source) } }
+        /// Проблема есть и из-за цели, которую знают оба обхода.
+        func hasKnownCause(_ page: Int32, _ source: Side) throws -> Bool {
+            let c = connection(source)
+            if issue == .brokenAnchors {
+                guard let links = try c.first("SELECT fragment_links FROM pages WHERE id = ?", [page], { r in r.data("fragment_links") }) else { return false }
+                return try c.anchors.get().hasBroken(links) { !isHidden($0, source) }
+            }
+            // «+» – искать среди ссылок цели, а не среди всех ссылок на страницу: на главную их сотни тысяч.
+            return try c.query("""
+                SELECT target FROM links WHERE source = ?1 AND kind = \(LinkKind.hreflang.rawValue) AND target != ?1
+                AND NOT EXISTS (SELECT 1 FROM links AS back WHERE back.source = links.target AND +back.target = ?1 AND back.kind = \(LinkKind.hreflang.rawValue))
+                """, [page]) { r in
+                while try r.st.step() {
+                    let target = Int32(r.st.int(0))
+                    if source.marks[Int(target)].contains(.content), !isHidden(target, source) { return true }
+                }
+                return false
+            }
+        }
+        /// На страницу ссылается та, чьих ссылок или индексируемости не знает один из обходов.
+        func hasHiddenInlink(_ page: Int32, _ side: Side) throws -> Bool {
+            var found = false
+            try connection(side).query("SELECT source FROM links WHERE target = ? AND kind IN (\(LinkKind.anchor.rawValue), \(LinkKind.image.rawValue))", [page]) { r in
+                while try !found && r.st.step() {
+                    let from = Int32(r.st.int(0))
+                    guard let twin = side.pair(from, in: other(side)) else { continue }
+                    found = Self.linksDiffer(side.marks[Int(from)], twin) || issue == .nonIndexableInlinksOnly && Self.rulesDiffer(side.marks[Int(from)], twin)
+                }
+            }
+            return found
+        }
+        return { [self] side, id, pair in
+            let source = other(side)
+            if isOwn, Self.rulesDiffer(side.marks[Int(id)], source.marks[Int(pair)]) { return true }
+            if let (isHidden, pages) = linked[source === old ? 0 : 1] { return pages.contains(pair) == isHidden }
+            if hasHidden[source === old ? 0 : 1] { return try !hasKnownCause(pair, source) }
+            if anyRulesDiffer, issue.duplicate != nil {
+                let groups = try source.reader.duplicates(issue)
+                return groups.group(of: pair).map { !groups.pages($0).contains { $0 != pair && !isHidden($0, source) } } ?? false
+            }
+            // Почти дубли ищутся и среди закрытых – тогда мешает только то, что страница не загружена.
+            if issue == .nearDuplicateContent, near ? anyRulesDiffer : anyLinksDiffer { return isHidden(Int32(try connection(source).count("SELECT near_page FROM metrics WHERE id = ?", [pair])), source) }
+            // Глубина зависит от всего пути, а не от одной ссылки.
+            if anyLinksDiffer, issue == .deepPages { return true }
+            guard Self.inlinkIssues.contains(issue), anyLinksDiffer || anyRulesDiffer && issue == .nonIndexableInlinksOnly else { return false }
+            return try hasHiddenInlink(pair, source) || hasHiddenInlink(id, side)
+        }
     }
 
     // MARK: Предупреждения
@@ -696,10 +748,8 @@ public final class CrawlComparison: @unchecked Sendable {
         }
         notes += (rewriter?.takeProblems() ?? [])
         for (name, side) in [("до", old), ("после", new)] {
-            let store = try CrawlStore.open(at: side.reader.results.file, readOnly: true), queued = try store.queueCount()
-            guard try queued > 0 || store.state().isActive else { continue }
-            summary.isUnfinished = true
-            notes.append("Обход «\(name)» не закончен: обойдено \(side.ids.count), в очереди \(queued). "
+            guard let queued = try CrawlStore.open(at: side.reader.results.file, readOnly: true).unfinishedQueue() else { continue }
+            notes.append(queued == 0 ? "Обход «\(name)» не начат: страниц нет." : "Обход «\(name)» не закончен: обойдено \(side.ids.count), в очереди \(queued). "
                 + "\(name == "до" ? "«Новая»" : "«Пропала»") и проверки по ссылкам и дублям – предварительно.")
         }
         let (was, now) = (before.config.thresholds, after.summary.thresholds)
@@ -740,6 +790,8 @@ public final class CrawlComparison: @unchecked Sendable {
                 guard issues.contains(where: { let d = summary.diff($0); return (side === old ? d.unknownBefore : d.unknownAfter) > 0 }) else { continue }
                 notes.append("В обходе «\(name)» нет данных\(pages(n, side)): \(what). Версия SEOpars, которой он сделан, этого не записывала, поэтому проверки не сравниваются.")
             }
+            // Обход, который запреты игнорировал, виден по настройкам.
+            if side.reader.config.robotsMode != .ignore, let note = side.reader.context.robotsNote { notes.append("В обходе «\(name)» \(note): какие страницы в нём закрыты, известно не о всех.") }
             let hasSitemap = side.reader.summary.source.sitemap > 0, other = side === old ? new : old
             if !hasSitemap, other.reader.summary.source.sitemap > 0 { notes.append("В обходе «\(name)» нет sitemap: проверки по нему не сравниваются.") }
             if side.reader.summary.graph == nil, other.reader.summary.graph != nil {
@@ -762,40 +814,21 @@ public final class CrawlComparison: @unchecked Sendable {
     /// Отличия настроек, влияющие на результат. Скорости здесь нет, о порогах – отдельная строка: они для обоих из «после».
     static func differences(_ b: CrawlConfig, _ a: CrawlConfig, start: (before: String, after: String), comparesText: Bool) -> [Setting] {
         var out: [Setting] = []
-        func add(_ name: String, _ value: (CrawlConfig) -> String) {
-            let (x, y) = (value(b), value(a))
-            if x != y { out.append(Setting(name: name, before: x, after: y)) }
-        }
-        func list(_ items: [String]) -> String { items.isEmpty ? "нет" : items.joined(separator: ", ") }
-        func yes(_ v: Bool) -> String { v ? "да" : "нет" }
-        add("Режим") { $0.mode.title }
         if b.mode == .list, a.mode == .list, b.listURLs != a.listURLs {
             out.append(Setting(name: "Список URL", before: "\(b.listURLs.count) адресов", after: "\(a.listURLs.count) адресов" + (b.listURLs.count == a.listURLs.count ? ", другие" : "")))
         }
-        if b.mode == .spider, a.mode == .spider {
-            if start.before != start.after, !start.before.isEmpty, !start.after.isEmpty {
-                out.append(Setting(name: "Стартовый адрес", before: URLNormalizer.display(start.before), after: URLNormalizer.display(start.after)))
-            }
-            add("Границы") { $0.scope.title }
-            add("Предел глубины") { $0.maxDepth == 0 ? "нет" : String($0.maxDepth) }
+        if b.mode == .spider, a.mode == .spider, start.before != start.after, !start.before.isEmpty, !start.after.isEmpty {
+            out.append(Setting(name: "Стартовый адрес", before: URLNormalizer.display(start.before), after: URLNormalizer.display(start.after)))
         }
-        add("User-Agent") { $0.userAgentPreset == .custom ? $0.userAgent : $0.userAgentPreset.title }
-        add("Запреты robots.txt") { $0.respectRobots ? "соблюдались" : "не соблюдались" }
-        add("Sitemap") { !$0.useSitemap ? "не читался" : ($0.sitemapURL.isEmpty ? "из robots.txt" : $0.sitemapURL) + ($0.crawlSitemapURLs ? "" : ", адреса из него не обходились") }
-        add("Только адреса по правилам") { list($0.includePatterns) }
-        add("Без адресов по правилам") { list($0.excludePatterns) }
-        add("Игнорируемые параметры") { list($0.ignoredParams.sorted()) }
-        // У правил и заголовков свои id: одинаковые по смыслу они были бы не равны.
-        add("Переписывание адресов") { list($0.rewriteRules.map(\.summary) + ($0.lowercaseURLs ? ["нижний регистр"] : [])) }
-        add("Свои поля") { list($0.customFields.map(\.summary)) }
-        add("Не загружались файлы") { list($0.skipExtensions.sorted()) }
-        add("Предел размера страницы") { "\($0.maxBodyBytes / 1024 / 1024) МБ" }
-        add("Тайм-аут") { "\($0.timeoutSeconds) с" }
-        add("Вход по паролю") { $0.login.isEmpty ? "без входа" : "логин \($0.login)" }
-        add("Свои заголовки") { list($0.customHeaders.map(\.name).sorted()) }
-        add("Cookie") { yes($0.acceptCookies) }
-        // Старый обход считал весь текст, что бы ни стояло в настройках: о нём – отдельная строка.
-        if comparesText, names(b.contentExclusion) != names(a.contentExclusion) { add("Не считалось текстом") { list([$0.contentExclusion.summary].filter { !$0.isEmpty }) } }
+        // О сбое robots.txt – отдельная строка в предупреждениях: это не настройка.
+        let after = Dictionary(uniqueKeysWithValues: a.settingLines().map { ($0.name, $0.value) })
+        for line in b.settingLines() {
+            // Строки нет – в этом режиме настройка не действует.
+            guard let value = after[line.name], value != line.value else { continue }
+            // Старый обход считал весь текст, что бы ни стояло в настройках: о нём – тоже отдельная строка.
+            if line.name == SettingLine.content, !comparesText || names(b.contentExclusion) == names(a.contentExclusion) { continue }
+            out.append(Setting(name: line.name, before: line.value, after: value))
+        }
         return out
     }
 
@@ -816,72 +849,12 @@ public final class CrawlComparison: @unchecked Sendable {
 
     // MARK: - Чтение
 
-    /// Строки сравнения под фильтр, поиск и сортировку. Без сортировки – страницы «после» по порядку обхода, затем те, что есть только «до».
-    public func order(_ q: CompareQuery) throws -> [Int32] {
-        var masks: [(Int) -> Bool] = [{ self.matches(q.list, self.rows[$0]) }]
-        if let issue = q.issue {
-            var found: Set<Int32> = []
-            _ = try pages(issue, Connections(self)) { if $0 == q.issueStatus { found.insert($1) } }
-            masks.append { [found] in found.contains(self.rows[$0]) }
-        }
-        let text = CrawlReader.normalized(q.search)
-        if !text.isEmpty {
-            let found = try values { URLNormalizer.display($0.string("url") ?? "").lowercased().contains(text) }
-            masks.append { found[$0] }
-        }
-        let order = SortRanks.order(rows.count, by: try q.sort.map { (try ranks($0.column), $0.descending) })
-        return order.compactMap { i in masks.allSatisfy { $0(Int(i)) } ? rows[Int(i)] : nil }
-    }
-
-    /// Значение каждой строки, по порядку `rows`: у пары – страница «после».
-    private func values<T: Sendable>(_ value: @escaping @Sendable (NamedRow) throws -> T) throws -> [T] {
-        func read(_ side: Side) throws -> [T] {
-            let lock = NSLock()
-            nonisolated(unsafe) var parts: [(Int, [T])] = []
-            try Self.eachPart(of: side.reader) { c, range in
-                var part: [T] = []
-                try c.each("""
-                    SELECT url, status, depth, unique_inlinks, weight, weight_rank FROM metrics LEFT JOIN pages ON pages.id = metrics.id LEFT JOIN urls ON urls.id = metrics.id
-                    WHERE metrics.id >= ? AND metrics.id < ? ORDER BY metrics.id
-                    """, [range.lowerBound, range.upperBound]) { part.append(try value($0)) }
-                lock.withLock { parts.append((range.lowerBound, part)) }
-            }
-            return parts.sorted { $0.0 < $1.0 }.flatMap(\.1)
-        }
-        let was = rows.count > new.ids.count ? try read(old) : []
-        return try read(new) + zip(old.ids, was).filter { old.partner[Int($0.0)] < 0 }.map(\.1)
-    }
-
-    private func ranks(_ column: CompareColumn) throws -> [Int32] {
-        if let known = lock.withLock({ ranks[column] }) { return known }
-        let made: [Int32]
-        switch column {
-        case .url: made = SortRanks.of(try values { URLNormalizer.display($0.string("url") ?? "") })
-        case .page: made = SortRanks.of(rows.map { Double(CompareStatus.allCases.firstIndex(of: status($0))!) })
-        case .status: made = SortRanks.of(try values { Double($0.int("status") ?? 0) })
-        case .inlinks: made = SortRanks.of(try values { Double($0.int("unique_inlinks") ?? 0) })
-        case .depth: made = SortRanks.of(try values { Double($0.int("depth") ?? -1) })
-        case .weight: made = SortRanks.of(try values { $0.int("weight_rank") == nil ? -1 : $0.double("weight") })
-        }
-        lock.withLock { ranks[column] = made }
-        return made
-    }
-
     private func status(_ row: Int32) -> CompareStatus {
         if let id = Self.beforeId(row) { return old.partner[Int(id)] == -1 ? .missing : .merged }
         return new.partner[Int(row)] < 0 ? .added : .both
     }
 
-    /// Строки таблицы в том же порядке.
-    public func rows(_ ids: some Sequence<Int32>) throws -> [CompareRow] {
-        try lock.withLock {
-            let c = try main ?? Connections(self)
-            main = c
-            return try ids.compactMap { try row($0, c) }
-        }
-    }
-
-    private func row(_ id: Int32, _ c: Connections) throws -> CompareRow? {
+    func row(_ id: Int32, _ c: Connections) throws -> CompareRow? {
         let status = status(id)
         if let page = Self.beforeId(id) {
             guard let was = try self.page(page, c.before) else { return nil }
@@ -921,17 +894,18 @@ public final class CrawlComparison: @unchecked Sendable {
 
     public static let pagesFile = "compare-pages.csv", issuesFile = "compare-issues.csv"
 
-    /// Обе таблицы в папку.
+    /// Обе таблицы в папку. Нет её – создаётся.
     public func writeAll(to directory: URL, delimiter: CSVDelimiter = .semicolon) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try writePages(to: directory.appendingPathComponent(Self.pagesFile), delimiter: delimiter)
         try writeIssues(to: directory.appendingPathComponent(Self.issuesFile), delimiter: delimiter)
     }
 
-    /// Страницы под `query`, по умолчанию – все, у которых есть отличия.
-    public func writePages(_ query: CompareQuery = CompareQuery(), to url: URL, delimiter: CSVDelimiter = .semicolon) throws {
+    /// Страницы, у которых есть отличия.
+    public func writePages(to url: URL, delimiter: CSVDelimiter = .semicolon) throws {
         let c = try Connections(self)
         try CSVWriter.write(columns: Self.columns(withFields: comparesFields), delimiter: delimiter, to: url) { write in
-            for id in try order(query) { if let r = try row(id, c) { try write(r) } }
+            for id in rows where matches(.different, id) { if let r = try row(id, c) { try write(r) } }
         }
     }
 

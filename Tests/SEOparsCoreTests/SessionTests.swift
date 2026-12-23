@@ -30,7 +30,7 @@ extension CrawlSessionTests {
                 return r
             }
             #expect(rows == expected, "\(seed)")
-            for f in [PageFilter.indexable, .inSitemap, .canonicalOther, .clientError] { #expect(try draft.order(filter: f) == p.reader.order(filter: f), "\(seed) \(f)") }
+            for f in [PageFilter.indexable, .inSitemap, .canonicalOther, .clientError, .blocked] { #expect(try draft.order(filter: f) == p.reader.order(filter: f), "\(seed) \(f)") }
             #expect(try draft.order(sort: [.init(.title, descending: true)]) == p.reader.order(sort: [.init(.title, descending: true)]))
             for i in [IssueID.titleMissing, .redirect3xx] { #expect(try draft.order(issue: i).isEmpty) }
             #expect(try draft.redirectOrder().isEmpty)

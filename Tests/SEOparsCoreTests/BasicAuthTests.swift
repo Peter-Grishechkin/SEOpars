@@ -29,7 +29,7 @@ import Testing
 
     static func config(_ server: MiniServer, login: String = login, robots: Bool = false) -> CrawlConfig {
         var cfg = CrawlConfig()
-        (cfg.startURL, cfg.login, cfg.respectRobots, cfg.delayMs) = (server.url("/"), login, robots, 0)
+        (cfg.startURL, cfg.login, cfg.robotsMode, cfg.delayMs) = (server.url("/"), login, robots ? .respect : .ignore, 0)
         return cfg
     }
 

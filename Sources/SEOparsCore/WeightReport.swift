@@ -40,26 +40,26 @@ extension CrawlAnalyzer {
 // MARK: - Отчёт по весам для списка URL (P-18)
 
 /// Строка отчёта: адрес из списка и всё о его весе и входящих ссылках.
-public struct WeightReportRow: Sendable {
+struct WeightReportRow: Sendable {
     /// Адрес как в файле.
-    public var input: String
+    var input: String
     /// Адрес в обходе, пусто – не найден.
-    public var url = ""
-    public var note = ""
-    public var status = ""
-    public var weight: Double?
-    public var rank: Int?
-    public var depth: Int?
-    public var inlinks: Int?
-    public var uniqueInlinks: Int?
-    public var contentDonors: Int?
-    public var viaRedirect: Int?
-    public var toHTTP: Int?
-    public var emptyAnchors: Int?
-    public var nonDescriptiveAnchors: Int?
+    var url = ""
+    var note = ""
+    var status = ""
+    var weight: Double?
+    var rank: Int?
+    var depth: Int?
+    var inlinks: Int?
+    var uniqueInlinks: Int?
+    var contentDonors: Int?
+    var viaRedirect: Int?
+    var toHTTP: Int?
+    var emptyAnchors: Int?
+    var nonDescriptiveAnchors: Int?
     /// Главные доноры и их вклад в вес.
-    public var topDonors: [(url: String, weight: Double)] = []
-    public var anchors = ""
+    var topDonors: [(url: String, weight: Double)] = []
+    var anchors = ""
 }
 
 public enum WeightReport {
@@ -72,23 +72,17 @@ public enum WeightReport {
             .filter { !$0.isEmpty && !$0.hasPrefix("#") }
     }
 
-    /// Строки отчёта в порядке списка. Входящие считаются по внутренним ссылкам `<a>` (текстовым и картинкам)
-    /// с других страниц; анкоры, «через редирект» и «на http» – и по ссылкам, которые доходят до страницы через редирект.
-    public static func build(_ list: [String], data: CrawlData, analysis a: CrawlAnalysis) -> [WeightReportRow] {
-        var idOfURL: [String: Int32] = [:]
-        idOfURL.reserveCapacity(data.urls.count)
-        for (i, u) in data.urls.enumerated() where !u.isEmpty { idOfURL[u] = Int32(i) }
-        let site = data.startId.map { data.url($0) } ?? data.config.startURL
-        let ids = list.map { input in spellings(input, site: site, data.config).lazy.compactMap { idOfURL[$0] }.first }
-        let stats = inbound(Set(ids.compactMap { $0 }), data: data, analysis: a)
-        return zip(list, ids).map { input, id in
-            guard let id else { return row(input, url: nil, page: nil) }
-            return row(input, url: data.url(id), page: data.page(id), redirect: a.redirects[id], metrics: a.metrics[id], total: a.pageRank?.graph.nodeCount,
-                       inbound: stats[id] ?? Inbound(), topDonors: topDonors(id, data: data, analysis: a))
-        }
+    /// То же из файла, в любой кодировке: список из Excel бывает в windows-1251 и UTF-16 (P-747-37). Одна функция для окна, отчёта по весам и CLI.
+    public static func readList(contentsOf file: URL) throws -> [String] {
+        let text = HTMLTextDecoder.decode(try Data(contentsOf: file), contentType: nil).text
+        // Нулевых символов в тексте не бывает: это .xlsx, другой двоичный файл или UTF-16 без BOM.
+        if text.utf8.contains(0) { throw StoreError(description: "Это не текстовый файл: \(file.lastPathComponent). Нужны адреса по одному в строке") }
+        return readList(text)
     }
 
-    /// То же по файлу обхода. Входящие каждого адреса – по индексу цели, поэтому короткий список не читает все ссылки, а длинный – не больше двух раз.
+    /// Строки отчёта в порядке списка. Входящие считаются по внутренним ссылкам `<a>` (текстовым и картинкам)
+    /// с других страниц; анкоры, «через редирект» и «на http» – и по ссылкам, которые доходят до страницы через редирект.
+    /// Входящие каждого адреса – по индексу цели, поэтому короткий список не читает все ссылки, а длинный – не больше двух раз.
     static func build(_ list: [String], _ c: CrawlConnection) throws -> [WeightReportRow] {
         let site = c.context.startURL.isEmpty ? c.context.config.startURL : c.context.startURL
         let candidates = list.map { spellings($0, site: site, c.context.config) }
@@ -112,13 +106,13 @@ public enum WeightReport {
 
     /// Как искать адрес в обходе: сначала как написан, затем после нормализации. Адрес без схемы дополняется схемой сайта:
     /// «site.ru/a» на http-сайте – http://site.ru/a.
-    private static func spellings(_ s: String, site: String, _ config: CrawlConfig) -> [String] {
+    static func spellings(_ s: String, site: String, _ config: CrawlConfig) -> [String] {
         let lower = s.lowercased()
         let full = lower.hasPrefix("http://") || lower.hasPrefix("https://") ? s : (site.lowercased().hasPrefix("http://") ? "http://" : "https://") + s
         return [s] + (URLNormalizer(config).normalize(full).map { [$0] } ?? [])
     }
 
-    private static func row(_ input: String, url: String?, page: PageRecord?, redirect: RedirectInfo? = nil, metrics m: PageMetrics? = nil, total: Int? = nil,
+    static func row(_ input: String, url: String?, page: PageRecord?, redirect: RedirectInfo? = nil, metrics m: PageMetrics? = nil, total: Int? = nil,
                             inbound s: Inbound = Inbound(), topDonors: [(url: String, weight: Double)] = []) -> WeightReportRow {
         var r = WeightReportRow(input: input)
         guard let url else {
@@ -175,27 +169,6 @@ public enum WeightReport {
         }
     }
 
-    /// Один проход по ссылкам: для каждой нужной страницы – ссылки на неё и на редиректы, которые к ней ведут.
-    static func inbound(_ wanted: Set<Int32>, data: CrawlData, analysis a: CrawlAnalysis) -> [Int32: Inbound] {
-        var out: [Int32: Inbound] = [:]
-        guard !wanted.isEmpty else { return out }
-        let site = data.startId.map { data.url($0) } ?? data.config.startURL
-        let phrases = AnchorText.phrases(data.config.thresholds.nonDescriptiveAnchors)
-        func add(_ l: LinkRecord, to target: Int32, via: Bool) {
-            guard l.source != target else { return }
-            out[target, default: Inbound()].add(source: l.source, zone: l.zone, anchor: l.anchor, key: AnchorText.normalized(l.anchor), via: via,
-                                                isInsecure: CrawlAnalyzer.isInsecureLink(target: data.url(l.target), site: site), phrases: phrases)
-        }
-        for l in data.links where (l.kind == .anchor || l.kind == .image) && !l.external {
-            // Ссылка на редирект идёт в обе строки, если в списке и редирект, и его конечная страница.
-            if wanted.contains(l.target) { add(l, to: l.target, via: false) }
-            if data.page(l.target)?.isRedirect == true, let f = a.redirects[l.target]?.finalId, f != l.target, wanted.contains(f) {
-                add(l, to: f, via: true)
-            }
-        }
-        return out
-    }
-
     /// Входящие одной страницы по файлу: прямые и пришедшие через редирект вперемешку, по порядку записи (от него зависит, как написан анкор).
     /// Заодно доноры – `topDonors`: рёбра графа веса из этих же ссылок, по одному на страницу-источник, по самому короткому пути.
     /// `keys` – уже разобранные анкоры: у ссылок меню он один на всех страницах, а разбор дороже чтения ссылки.
@@ -237,18 +210,6 @@ public enum WeightReport {
         return parts.joined(separator: " | ")
     }
 
-    /// Доноры по вкладу в вес страницы: d × вес донора / число его уникальных целей, × 0,9 за каждый шаг
-    /// редиректа. В тех же единицах, что «Вес».
-    static func topDonors(_ id: Int32, data: CrawlData, analysis a: CrawlAnalysis) -> [(url: String, weight: Double)] {
-        guard let pr = a.pageRank, let node = pr.graph.node(ofPage: id) else { return [] }
-        let g = pr.graph
-        let donors = (Int(g.inStart[node])..<Int(g.inStart[node + 1])).map { k -> (Int, Double) in
-            let s = Int(g.from[k])
-            return (s, PageRank.damping * pr.weight[s] / Double(g.outDegree[s]) * g.factor(k))
-        }.sorted { $0.1 != $1.1 ? $0.1 > $1.1 : g.pages[$0.0] < g.pages[$1.0] }
-        return donors.prefix(topDonorCount).map { (URLNormalizer.display(data.url(g.pages[$0.0])), $0.1) }
-    }
-
     static func columns(scale: WeightScale, graphPages: Int) -> [CSVColumn<WeightReportRow>] {
         @Sendable func n(_ v: Int?) -> String { v.map(String.init) ?? "" }
         return [
@@ -271,14 +232,5 @@ public enum WeightReport {
             }),
             .init("Анкоры") { $0.anchors },
         ]
-    }
-
-    /// Файл со списком → CSV. Возвращает число строк и сколько адресов не нашлось.
-    @discardableResult
-    public static func write(list: [String], data: CrawlData, analysis: CrawlAnalysis,
-                             delimiter: CSVDelimiter = .semicolon, scale: WeightScale = .average, to url: URL) throws -> (rows: Int, notFound: Int) {
-        let rows = build(list, data: data, analysis: analysis)
-        try CSVWriter.write(rows, columns: columns(scale: scale, graphPages: analysis.pageRank?.graph.nodeCount ?? 0), delimiter: delimiter, to: url)
-        return (rows.count, rows.filter { $0.url.isEmpty }.count)
     }
 }

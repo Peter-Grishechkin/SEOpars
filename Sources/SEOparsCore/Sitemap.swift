@@ -6,6 +6,10 @@ public enum SitemapParser {
     public struct Result: Sendable, Equatable {
         public var urls: [String] = []
         public var sitemaps: [String] = []
+        /// Строка с ошибкой XML, дальше файл не прочитан (P-747-33). `nil` – разобран целиком.
+        public var errorLine: Int?
+        /// false – адресов нет, и корня sitemap тоже: страница сайта вместо файла или простой текст.
+        public var isSitemap = true
     }
 
     public static func parse(_ data: Data) -> Result {
@@ -13,7 +17,12 @@ public enum SitemapParser {
         let parser = XMLParser(data: data)
         parser.delegate = delegate
         parser.shouldProcessNamespaces = true
-        parser.parse()
+        // Без ошибки в делегате разбор не удаётся только у пустого файла.
+        if !parser.parse(), delegate.result.errorLine == nil, !delegate.isComplete { delegate.result.errorLine = 1 }
+        if delegate.result.urls.isEmpty, delegate.result.sitemaps.isEmpty {
+            // По тексту, а не по корню: до него разбор с ошибкой в начале файла не доходит.
+            delegate.result.isSitemap = ["urlset", "sitemapindex"].contains { data.range(of: Data($0.utf8)) != nil }
+        }
         return delegate.result
     }
 
@@ -21,6 +30,8 @@ public enum SitemapParser {
         var result = Result()
         var stack: [String] = []
         var text = ""
+        /// Корень закрыт: дальше адресов не бывает, и ошибка там чтению не мешает.
+        var isComplete = false
 
         func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes: [String: String] = [:]) {
             stack.append(elementName.lowercased())
@@ -28,6 +39,11 @@ public enum SitemapParser {
         }
 
         func parser(_ parser: XMLParser, foundCharacters string: String) { text += string }
+
+        // Строка берётся здесь: после `parse()` в `lineNumber` бывает уже конец файла.
+        func parser(_ parser: XMLParser, parseErrorOccurred parseError: Error) {
+            if result.errorLine == nil, !isComplete { result.errorLine = parser.lineNumber }
+        }
 
         func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
             let name = elementName.lowercased()
@@ -40,6 +56,7 @@ public enum SitemapParser {
                 }
             }
             _ = stack.popLast()
+            isComplete = stack.isEmpty
             text = ""
         }
     }

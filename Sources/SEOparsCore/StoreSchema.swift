@@ -14,7 +14,13 @@ enum SchemaV2 {
         ("anchor_ids", "BLOB"), ("fragment_links", "TEXT"),  // P-747-9, формат – PageAnchors и JSON [{"t": id цели, "f": якорь}]
         ("schema_types", "TEXT"), ("schema_faults", "TEXT"), ("jsonld_errors", "TEXT"),  // P-1065: SchemaTypes.packed (пусто – разметки нет), JSON SchemaFault и JSONLDError
         ("custom_fields", "TEXT"),  // P-1066: JSON FieldValue в порядке полей из настроек обхода
+        ("robots_rule", "TEXT"),  // P-747-32: NULL – и у страницы, которая не закрыта
     ]
+
+    /// Условие «закрыта в robots.txt», как `PageRecord.isClosedByRobots`. `missing` – колонки, которых в файле нет.
+    static func isClosedByRobots(missing: Set<String>) -> String {
+        "(state = '\(PageState.blockedByRobots.rawValue)'" + (missing.contains("robots_rule") ? "" : " OR robots_rule IS NOT NULL") + ")"
+    }
 
     /// Дописывает в `pages` колонки из `addedColumns`, которых в файле нет. Вызывать внутри транзакции.
     static func addMissingColumns(_ db: SQLiteDB) throws {
@@ -126,7 +132,7 @@ enum SchemaV2 {
             "total_words": h?.totalWords, "content_area_empty": h?.contentAreaIsEmpty, "text_sketch": h?.textSketch,
             "anchor_ids": h?.anchorIds, "fragment_links": try json(h?.fragmentLinks),
             "schema_types": h?.schemaTypes?.packed, "schema_faults": try json(h?.schemaFaults), "jsonld_errors": try json(h?.jsonLDErrors),
-            "custom_fields": try json(h?.customFields),
+            "custom_fields": try json(h?.customFields), "robots_rule": p.robotsRule,
 
             "url_key": key(CrawlAnalyzer.variantKey(p.url)),
             "title_length": h?.title?.count, "title_key": textKey(h?.title),
@@ -149,9 +155,13 @@ enum SchemaV2 {
     /// Ключ дубля: FNV-1a, 64 бита. Одинаковые тексты дают одинаковое число, случайное совпадение разных
     /// на 500 тысячах страниц – порядка 10⁻⁸.
     static func key(_ text: String?) -> Int64? {
-        guard let text else { return nil }
+        guard var text else { return nil }
+        return text.withUTF8(key)
+    }
+    /// То же по байтам UTF-8 из файла обхода: анкоров миллионы, строка на каждый не нужна.
+    static func key(_ bytes: UnsafeBufferPointer<UInt8>) -> Int64 {
         var h: UInt64 = 0xcbf2_9ce4_8422_2325
-        for b in text.utf8 { h = (h ^ UInt64(b)) &* 0x100_0000_01b3 }
+        for b in bytes { h = (h ^ UInt64(b)) &* 0x100_0000_01b3 }
         return Int64(bitPattern: h)
     }
 
@@ -178,6 +188,7 @@ enum SchemaV2 {
         p.discoveryDepth = r.int("discovery_depth") ?? 0
         p.crawledAt = Date(timeIntervalSinceReferenceDate: r.double("crawled_at"))
         p.headers = try r.string("headers").map { try decoder.decode([String: String].self, from: Data($0.utf8)) } ?? [:]
+        p.robotsRule = r.string("robots_rule")
         guard let words = r.int("word_count") else { return p }
 
         var h = HTMLInfo()

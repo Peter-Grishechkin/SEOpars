@@ -192,65 +192,41 @@ import Testing
     }
 }
 
-/// Старые обходы и черновик настроек записаны без новых полей — они должны читаться.
+/// Настройки старых обходов и черновика записаны без новых полей – они должны читаться, а новые поля – не теряться.
 @Suite struct CompatibilityTests {
-    /// JSON значения без перечисленных ключей (по пути «ключ.ключ»).
-    func json<T: Encodable>(_ value: T, removing paths: [String]) throws -> Data {
-        var obj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) as! [String: Any]
-        for path in paths {
-            let parts = path.split(separator: ".").map(String.init)
-            if parts.count == 1 { obj.removeValue(forKey: parts[0]) }
-            else if var inner = obj[parts[0]] as? [String: Any] {
-                inner.removeValue(forKey: parts[1])
-                obj[parts[0]] = inner
-            }
-        }
-        return try JSONSerialization.data(withJSONObject: obj)
+    /// Все настройки, у каждой значение не по умолчанию.
+    static func fullConfig() -> CrawlConfig {
+        var t = Thresholds()
+        (t.titleMin, t.titleMax, t.descriptionMin, t.descriptionMax) = (1, 2, 3, 4)
+        (t.maxClickDepth, t.minWords, t.slowResponseMs, t.fewInlinksMax) = (5, 6, 7, 8)
+        (t.h1Max, t.h2Max, t.altMax, t.outInternalMax, t.outExternalMax, t.urlMax) = (9, 11, 12, 13, 14, 15)
+        // Пустой список – тоже ответ: умолчание вместо него не подставляется.
+        (t.nearDuplicatePercent, t.nearDuplicateIndexableOnly, t.nonDescriptiveAnchors) = (16, false, [])
+        var c = CrawlConfig()
+        (c.startURL, c.mode, c.listURLs, c.scope) = ("https://e.com/", .list, ["https://e.com/a"], .subfolder)
+        (c.maxDepth, c.concurrency, c.delayMs, c.timeoutSeconds, c.maxBodyBytes) = (1, 2, 4, 5, 6)
+        (c.userAgentPreset, c.customUserAgent, c.customHeaders, c.login) = (.custom, "Робот", [CustomHeader(name: "X-Token")], "demo")
+        (c.acceptCookies, c.robotsMode, c.useSitemap, c.sitemapURL, c.crawlSitemapURLs) = (true, .warn, false, "/s.xml", false)
+        (c.includePatterns, c.excludePatterns, c.ignoredParams, c.skipExtensions) = (["/a"], ["/b"], [], [])
+        (c.rewriteRules, c.lowercaseURLs) = ([URLRewriteRule(pattern: "a", replacement: "b")], true)
+        (c.thresholds, c.zoneRules, c.contentExclusion) = (t, [ZoneRule(zone: .header, selector: ".top")], ContentExclusion(list: "nav, .menu"))
+        c.customFields = [CustomField(name: "Цена", pattern: ".price")]
+        return c
     }
 
-    @Test func configWithoutNewThresholds() throws {
-        var cfg = CrawlConfig()
-        cfg.thresholds.minWords = 150
-        let data = try json(cfg, removing: ["thresholds.h1Max", "thresholds.h2Max", "thresholds.altMax"])
-        let back = try JSONDecoder().decode(CrawlConfig.self, from: data)
-        #expect(back.thresholds.minWords == 150)
-        #expect(back.thresholds.h1Max == 70 && back.thresholds.h2Max == 70 && back.thresholds.altMax == 100)
+    /// `init(from:)` у настроек – список, и забытую строку компилятор не заметит: после открытия файла настройка молча стала бы
+    /// умолчанием (P-747-43). Новое поле нужно дописать и сюда: незаполненное тест тоже не пропустит.
+    @Test func everySettingIsRead() throws {
+        let full = Self.fullConfig()
+        StoreFormatTests.expectFilled(full, CrawlConfig())
+        StoreFormatTests.expectFilled(full.thresholds, Thresholds())
+        #expect(try JSONDecoder().decode(CrawlConfig.self, from: JSONEncoder().encode(full)) == full)
     }
 
-    @Test func pageWithoutNewHTMLFields() throws {
-        var p = PageRecord(id: 7, url: "https://e.com/", state: .fetched)
-        var info = HTMLInfo()
-        info.titles = ["Старый обход"]
-        info.imagesWithoutAlt = 2
-        p.html = info
-        let data = try json(p, removing: ["html.imagesEmptyAlt", "html.imagesEmptyAltSamples", "html.altLengths", "html.longestAlts"])
-        let back = try JSONDecoder().decode(PageRecord.self, from: data)
-        #expect(back.html?.titles == ["Старый обход"])
-        #expect(back.html?.imagesWithoutAlt == 2)
-        #expect(back.html?.imagesEmptyAlt == 0 && back.html?.altLengths == [])
-    }
-
-    /// № 103 и № 112: записи страниц до 2026-11-12 без новых полей читаются, проверки head по ним молчат.
-    @Test func pageWithoutHeadAndContentTypeFields() throws {
-        var p = PageRecord(id: 0, url: "https://e.com/", state: .fetched)
-        p.statusCode = 200
-        p.contentType = "text/html"
-        p.sniffedHTML = true
-        var info = HTMLInfo()
-        info.titles = ["Старый обход"]
-        info.headCount = 1
-        info.bodyCount = 1
-        info.headHiddenTags = ["canonical"]
-        p.html = info
-        let data = try json(p, removing: ["sniffedHTML", "html.headCount", "html.bodyCount", "html.headHiddenTags"])
-        let back = try JSONDecoder().decode(PageRecord.self, from: data)
-        #expect(back.sniffedHTML == nil && back.html?.headCount == nil && back.html?.bodyCount == nil && back.html?.headHiddenTags == [])
-        var d = CrawlData(config: CrawlConfig())
-        d.urls = [back.url]
-        d.pages = [back]
-        d.pageIndex = [0: 0]
-        let issues = CrawlAnalyzer.analyze(d).metrics[0]?.issues ?? []
-        #expect(!issues.contains(.headBodyMissing) && !issues.contains(.headBodyMultiple) && !issues.contains(.nonHTMLContentType))
+    @Test func configWithoutNewFields() throws {
+        var expected = CrawlConfig()
+        expected.thresholds.minWords = 150
+        #expect(try JSONDecoder().decode(CrawlConfig.self, from: Data(#"{"thresholds":{"minWords":150}}"#.utf8)) == expected)
     }
 }
 

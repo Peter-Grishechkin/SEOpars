@@ -33,8 +33,11 @@ import Testing
         return try r.differences(from: CrawlAnalyzer.analyze(d), d)
     }
 
-    /// Обход → файл → оба анализа, с записью результатов в файл и во временную базу, в один и в несколько потоков.
-    static func check(_ d: CrawlData, _ label: String = "", grouped: Bool = true, sourceLocation: SourceLocation = #_sourceLocation) throws {
+    /// Обход → файл → оба анализа, с записью результатов в файл и во временную базу, в один и в несколько потоков. Возвращает ответ `CrawlAnalyzer`
+    /// на самом `d`, а не на прочитанном из файла: ожидания сценарных тестов, записанные для него, верны и для рабочего движка (P-747-40).
+    @discardableResult
+    static func check(_ d: CrawlData, _ label: String = "", grouped: Bool = true, sourceLocation: SourceLocation = #_sourceLocation) throws -> CrawlAnalysis {
+        let a = CrawlAnalyzer.analyze(d)
         try inTemporaryDirectory { dir in
             let file = try save(d, in: dir, grouped: grouped)
             // Второй раз – кусками по нескольку строк: границы проходят посреди страниц.
@@ -43,10 +46,11 @@ import Testing
                 let r = try StoreAnalyzer.analyze(file, preliminary: preliminary, threads: preliminary ? 1 : 4, onStage: { stage, _ in stages.append(stage) }, sizes: sizes) {}
                 #expect((r.notSaved != nil) == preliminary, sourceLocation: sourceLocation)
                 #expect(grouped != stages.contains("ссылки не подряд"), "\(label)", sourceLocation: sourceLocation)
-                #expect(try differences(r) == [], "\(label)", sourceLocation: sourceLocation)
+                #expect(try r.differences(from: a, d) == [], "\(label)", sourceLocation: sourceLocation)
             }
             #expect(try CrawlResults.saved(in: file) != nil, sourceLocation: sourceLocation)
         }
+        return a
     }
 
     // MARK: Случайные обходы
@@ -164,6 +168,13 @@ import Testing
                 d.sitemapFiles[id] = chance(20) ? ["/1.xml", "/2.xml"] : ["/1.xml"]
             }
         }
+        // P-747-32: правило есть и у загруженных страниц, и у закрытых, а у части обходов – только состояние, как в 0.15.0. Без случайных чисел: остальной обход
+        // от этого не меняется.
+        if seed % 3 > 0 {
+            for i in d.pages.indices where d.pages[i].state == .blockedByRobots || seed % 3 == 2 && (Int(d.pages[i].id) + Int(seed)) % 7 == 0 {
+                d.pages[i].robotsRule = "Disallow: /\(d.pages[i].id % 3) (User-agent: *)"
+            }
+        }
         return d
     }
 
@@ -172,17 +183,16 @@ import Testing
         var seen: Set<IssueID> = []
         var answers = ""
         for seed in 0..<150 {
-            let d = Self.random(UInt64(seed)), a = CrawlAnalyzer.analyze(d)
+            let d = Self.random(UInt64(seed)), a = try Self.check(d, "seed \(seed)")
             seen.formUnion(a.issues.keys)
             for p in d.pages {
                 let m = a.metrics[p.id]!
                 answers += "\(p.id) \(m.depth ?? -1) \(m.inlinks) \(m.uniqueInlinks) \(m.weightRank ?? -1) \(m.indexability.code) \(m.issues.map(\.rawValue).sorted())\n"
             }
-            try Self.check(d, "seed \(seed)")
         }
         #expect(Set(IssueID.allCases).subtracting(seen) == [])
         // Правила изменились, а отметка прежняя – приложение показывало бы старые результаты из файлов обхода.
-        #expect(StoreAnalyzer.rulesVersion == 2 && SchemaV2.key(answers) == -854247620765650920,
+        #expect(StoreAnalyzer.rulesVersion == 3 && SchemaV2.key(answers) == 2325410176126006013,
                 "Ответы проверок изменились: поднимите StoreAnalyzer.rulesVersion и впишите сюда \(SchemaV2.key(answers) ?? 0)")
         // Проблемы страницы хранятся в 128 битах.
         #expect(IssueID.allCases.count <= 128)

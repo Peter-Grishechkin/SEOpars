@@ -199,20 +199,3 @@ final class NearDuplicateSearch: @unchecked Sendable {
         }
     }
 }
-
-extension CrawlAnalyzer {
-    /// Почти дубли по страницам, не ниже порога. `pages` – индексы в `data.pages`.
-    static func nearDuplicates(_ data: CrawlData, pages: [Int]) -> [Int32: NearDuplicate] {
-        let pages = pages.filter { data.pages[$0].html?.textSketch?.count == TextSketch.size }
-        let search = NearDuplicateSearch(ids: pages.map { data.pages[$0].id })
-        for (slot, i) in pages.enumerated() {
-            guard let h = data.pages[i].html, let sketch = h.textSketch else { continue }
-            sketch.withUnsafeBytes { search.set(slot, hash: NearDuplicateSearch.hash(h.contentHash), sketch: $0) }
-        }
-        var found: [Int32: NearDuplicate] = [:]
-        for (id, near) in zip(search.ids, search.find()) {
-            if let near, near.percent >= data.config.thresholds.nearDuplicatePercent { found[id] = near }
-        }
-        return found
-    }
-}

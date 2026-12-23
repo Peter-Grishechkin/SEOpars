@@ -7,15 +7,13 @@ import SEOparsCore
 // результаты прошлых стадий при этом живы: разница между снимками – цена стадии.
 
 let usage = """
-seopars-bench parts <файл.seocrawl>     память по частям: адреса, страницы, ссылки
-seopars-bench pipeline <файл.seocrawl>  весь обход в памяти: загрузка, анализ, строки таблиц и CSV по шагам, как в приложении до P-432
 seopars-bench open <файл.seocrawl> [--resume]
                                         обход открыт, как в окне: время до первых 100 строк, до счётчиков и до готовых проверок; с --resume –
                                         ещё и восстановление обходчика (обход при этом продолжится, если есть очередь)
-seopars-bench analyze <файл.seocrawl> [--threads N] [--temporary] [--reuse] [--compare]
+seopars-bench analyze <файл.seocrawl> [--threads N] [--temporary] [--reuse]
                                         анализ по файлу обхода (P-430, P-431) по шагам. Результаты пишутся в файл обхода,
                                         с --temporary – во временную базу. --reuse – взять из файла готовые метрики, как после
-                                        смены порогов, без него – полный пересчёт. --compare – сверка с CrawlAnalyzer
+                                        смены порогов, без него – полный пересчёт
 seopars-bench read <файл.seocrawl> [--search текст]
                                         чтение для окна (P-433): порядок страниц по колонкам, фильтрам и поиску, порции строк, инспектор,
                                         ссылки. Каждая колонка – с нуля, затем в обратную сторону по готовым местам
@@ -23,7 +21,7 @@ seopars-bench export <файл.seocrawl> [--only имя]
                                         выгрузки CSV по одной: время и прирост памяти. Файлы пишутся во временную папку и удаляются.
                                         Кроме таблиц целиком – показанные (⌘E): shown-pages, shown-links (внутренние), sorted-links (по анкору)
 seopars-bench compare <до.seocrawl> <после.seocrawl>
-                                        сравнение двух обходов (P-1064) по шагам, затем порядок и порции строк, как в окне
+                                        сравнение двух обходов (P-1064) по шагам
 seopars-bench graph <файл.seocrawl> [--limit N] [--root /раздел/]
                                         вкладка «Граф» (P-432): страницы и разделы, структура и подсказки, они же после смены порогов, снимок
                                         графа с раскладкой
@@ -36,10 +34,11 @@ seopars-bench live <адрес> [--threads N] [--delay MS] [--dir папка]
 """
 
 var args = Array(CommandLine.arguments.dropFirst())
-guard let command = args.first, args.count >= 2 else {
+guard !args.isEmpty else {
     print(usage)
     exit(1)
 }
+let command = args.removeFirst()
 
 func fail(_ msg: String) -> Never {
     FileHandle.standardError.write(Data((msg + "\n").utf8))
@@ -96,56 +95,28 @@ func stage<T>(_ name: String, _ body: () throws -> T) rethrows -> T {
     guard let n = Int(v), n >= min else { fail("Неверное значение \(name): \(v). Нужно целое число не меньше \(min).") }
     return n
 }
+@MainActor func flag(_ name: String) -> Bool {
+    guard let i = args.firstIndex(of: name) else { return false }
+    args.remove(at: i)
+    return true
+}
+
+/// Что осталось после ключей: адрес или файлы, `names` – как их назвать в ошибке. Команда берёт их только отсюда, поэтому незнакомый ключ
+/// и лишний аргумент – ошибка в каждой, а не замер не того (P-747-42).
+@MainActor func positionals(_ names: String...) -> [String] {
+    if let key = args.first(where: { $0.hasPrefix("-") }) { fail("Неизвестный ключ: \(key).") }
+    if args.count > names.count { fail("Лишний аргумент: \(args[names.count]).") }
+    if args.count < names.count { fail("Не указан \(names[args.count]).") }
+    return args
+}
+@MainActor func file() -> URL { URL(fileURLWithPath: positionals("файл")[0]) }
 
 switch command {
-case "parts":
-    let store = try CrawlStore.open(at: URL(fileURLWithPath: args[1]), readOnly: true)
-    print("размер в памяти одной записи (stride): String \(MemoryLayout<String>.stride), PageRecord \(MemoryLayout<PageRecord>.stride), "
-        + "LinkRecord \(MemoryLayout<LinkRecord>.stride), PageRow \(MemoryLayout<PageRow>.stride), LinkRow \(MemoryLayout<LinkRow>.stride), "
-        + "PageMetrics \(MemoryLayout<PageMetrics>.stride) байт")
-    let urls = try stage("адреса (urls)") { try store.urls() }
-    let pages = try stage("страницы (PageRecord)") { try store.pages() }
-    let links = try stage("ссылки (LinkRecord)") { try store.links() }
-    let longAnchors = links.reduce(0) { $0 + ($1.anchor.utf8.count > 15 ? 1 : 0) }
-    print("адресов \(urls.count), страниц \(pages.count), ссылок \(links.count), анкоров длиннее 15 байт UTF-8 (лежат в куче): \(longAnchors)")
-    print("пик: \(mb(footprint().peak)) МБ")
-
-case "pipeline":
-    let url = URL(fileURLWithPath: args[1])
-    let stored = try stage("CrawlStore.load (весь файл)") { try CrawlStore.open(at: url, readOnly: true).load() }
-    let data = stage("CrawlData(stored:)") { CrawlData(stored: stored) }
-    let analysis = stage("CrawlAnalyzer.analyze") { CrawlAnalyzer.analyze(data) }
-    // P-18: вес отдельно – он уже посчитан внутри analyze, здесь замер его доли.
-    let pr = stage("PageRank.run (граф и вес, внутри analyze)") { PageRank.run(data, analysis: analysis) }
-    print("  граф: \(pr.graph.nodeCount) страниц, \(pr.graph.from.count) рёбер, \(pr.iterations) итераций")
-    let rows = stage("PageRow.build (таблица страниц)") { PageRow.build(data, analysis) }
-    let redirects = stage("RedirectRow.build") { RedirectRow.build(data, analysis) }
-    let display = stage("читаемые адреса (displayCache)") { data.urls.map(URLNormalizer.display) }
-    let linkRows = stage("LinkRow для всех ссылок") {
-        data.links.enumerated().map { LinkRow.make($0.offset, $0.element, data, display: display) }
-    }
-    // Запись потоком в файл (P-426). Ссылки – как в выгрузке: строка строится перед записью, а не берётся из linkRows.
-    let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("seopars-bench-\(UUID().uuidString)")
-    try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
-    defer { try? FileManager.default.removeItem(at: tmp) }
-    let pagesFile = tmp.appendingPathComponent("pages.csv"), linksFile = tmp.appendingPathComponent("links.csv")
-    try stage("CSV страниц в файл") { try CSVWriter.write(rows, columns: CSVColumns.pages, to: pagesFile) }
-    try stage("CSV ссылок в файл") {
-        try CSVWriter.write(data.links.indices.lazy.map { LinkRow.make($0, data.links[$0], data, display: display) },
-                            columns: CSVColumns.links, to: linksFile)
-    }
-    func size(_ u: URL) -> Int { (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0 }
-    print("страниц \(data.pages.count), ссылок \(data.links.count), редиректов \(redirects.count), CSV страниц \(mb(size(pagesFile))) МБ, "
-        + "CSV ссылок \(mb(size(linksFile))) МБ")
-    print("пик: \(mb(footprint().peak)) МБ")
-    withExtendedLifetime((analysis, rows, display, linkRows)) {}
-
 case "open":
-    let resume = args.contains("--resume")
-    args.removeAll { $0 == "--resume" }
+    let resume = flag("--resume"), url = file()
     let t0 = clock.now
     func mark(_ name: String) { print("\(name): \(secs(clock.now - t0)) с от начала, \(mb(footprint().now)) МБ") }
-    let session = try await CrawlSession.open(URL(fileURLWithPath: args[1]))
+    let session = try await CrawlSession.open(url)
     mark("настройки прочитаны")
     while session.reader == nil { try await Task.sleep(for: .milliseconds(5)) }
     let first = session.reader!
@@ -167,15 +138,9 @@ case "open":
     print("пик \(mb(footprint().peak)) МБ")
 
 case "analyze":
-    func flag(_ name: String) -> Bool {
-        guard let i = args.firstIndex(of: name) else { return false }
-        args.remove(at: i)
-        return true
-    }
     let threads = intOption("--threads", min: 1) ?? ProcessInfo.processInfo.activeProcessorCount
-    let temporary = flag("--temporary"), reuse = flag("--reuse"), compare = flag("--compare")
-    if let key = args.first(where: { $0.hasPrefix("-") }) { fail("Неизвестный ключ: \(key).") }
-    let url = URL(fileURLWithPath: args[1])
+    let temporary = flag("--temporary"), reuse = flag("--reuse")
+    let url = file()
     let t0 = clock.now
     let results = try StoreAnalyzer.analyze(url, preliminary: temporary, fresh: !reuse, threads: threads) { name, time in
         malloc_zone_pressure_relief(nil, 0)
@@ -189,16 +154,9 @@ case "analyze":
         let t1 = clock.now
         print("готовые результаты: \(try CrawlResults.saved(in: url) == nil ? "НЕ НАШЛИСЬ" : "есть"), \(secs(clock.now - t1)) с")
     }
-    if compare {
-        let data = CrawlData(stored: try CrawlStore.open(at: url, readOnly: true).load())
-        let off = try results.differences(from: CrawlAnalyzer.analyze(data), data)
-        print(off.isEmpty ? "с CrawlAnalyzer совпадает" : "отличий от CrawlAnalyzer: \(off.count)\n" + off.prefix(20).joined(separator: "\n"))
-        if !off.isEmpty { exit(1) }
-    }
 
 case "read":
-    let q = option("--search") ?? "а"
-    let url = URL(fileURLWithPath: args[1])
+    let q = option("--search") ?? "а", url = file()
     let results = try CrawlResults.saved(in: url) ?? StoreAnalyzer.analyze(url)
     let reader = try stage("CrawlReader") { try CrawlReader(results) }
     let ids = try stage("страницы по порядку id") { try reader.order() }
@@ -231,8 +189,7 @@ case "read":
     print("пик: \(mb(footprint().peak)) МБ")
 
 case "export":
-    let only = option("--only")
-    let url = URL(fileURLWithPath: args[1])
+    let only = option("--only"), url = file()
     let results = try stage("результаты анализа") { try CrawlResults.saved(in: url) ?? StoreAnalyzer.analyze(url) }
     let export = CrawlExport(try stage("CrawlReader") { try CrawlReader(results) })
     var jobs: [(name: String, write: (URL) throws -> Void)] = CrawlExport.Table.allCases.map { t in (t.rawValue, { try export.write(t, to: $0) }) }
@@ -252,24 +209,16 @@ case "export":
     }
 
 case "compare":
+    let files = positionals("файл «до»", "файл «после»").map { URL(fileURLWithPath: $0) }
     let before = footprint().now
     let start = clock.now
     func mark(_ name: String) { print("\(secs(clock.now - start)) с, \(mb(footprint().now)) МБ, пик \(mb(footprint().peak)) МБ – \(name)") }
-    let c = try CrawlComparison.make(before: URL(fileURLWithPath: args[1]), after: URL(fileURLWithPath: args[2])) { mark($0) }
+    let c = try CrawlComparison.make(before: files[0], after: files[1]) { mark($0) }
     mark("готово; прибавка к пику +\(mb(footprint().peak - before)) МБ")
     print("  новых \(c.summary.count(.added)), пропало \(c.summary.count(.missing)), изменилось \(c.summary.count(.changed)), проверок с отличиями \(c.summary.changedIssues.count)")
-    let all = try stage("все страницы по порядку") { try c.order(CompareQuery(list: .all)) }
-    _ = try stage("200 строк") { try c.rows(all.prefix(200)) }
-    for column in CompareColumn.allCases { _ = try stage("порядок: \(column.rawValue)") { try c.order(CompareQuery(list: .all, sort: [ColumnSort(column)])) } }
-    _ = try stage("поиск") { try c.order(CompareQuery(list: .all, search: "12")) }
-    if let issue = IssueID.allCases.max(by: { c.after.summary.count($0) < c.after.summary.count($1) }) {
-        _ = try stage("проверка \(issue.rawValue)") { try c.order(CompareQuery(list: .all, issue: issue)) }
-    }
-    print("пик \(mb(footprint().peak)) МБ")
 
 case "graph":
-    let limit = intOption("--limit", min: 1) ?? 500, root = option("--root") ?? "/"
-    let url = URL(fileURLWithPath: args[1])
+    let limit = intOption("--limit", min: 1) ?? 500, root = option("--root") ?? "/", url = file()
     let results = try stage("результаты анализа") { try CrawlResults.saved(in: url) ?? StoreAnalyzer.analyze(url) }
     let before = footprint().now
     guard let graph = try stage("страницы и разделы", { try SiteGraph(results) }) else { fail("Графа нет: режим списка URL.") }
@@ -289,8 +238,7 @@ case "during":
     cfg.delayMs = 0
     let analysisThreads = intOption("--analysis-threads", min: 0) ?? 2, pauseFactor = intOption("--pause", min: 0) ?? 4, limit = intOption("--pages", min: 1) ?? .max
     let dir = URL(fileURLWithPath: option("--dir") ?? NSTemporaryDirectory(), isDirectory: true)
-    guard args.count == 2 else { fail(args.count < 2 ? "Не указан адрес." : "Лишний аргумент: \(args[2]).") }
-    cfg.startURL = args[1]
+    cfg.startURL = positionals("адрес")[0]
     let file = CrawlLibrary.newFileURL(for: cfg, in: dir)
     let crawler = Crawler(config: cfg, store: try CrawlStore.create(at: file, config: cfg))
     let t0 = clock.now
@@ -315,7 +263,7 @@ case "during":
             do {
                 let r = try StoreAnalyzer.analyze(file, preliminary: true, threads: analysisThreads)
                 passes.append("\(r.summary.pages): \(secs(clock.now - start))")
-            } catch { print("  анализ: \(error)") }
+            } catch { print("  анализ: \(error.localizedDescription)") }
         }
         return passes
     }
@@ -334,9 +282,7 @@ case "live":
     if let v = intOption("--threads", min: 1) { cfg.concurrency = v }
     if let v = intOption("--delay", min: 0) { cfg.delayMs = v }
     let dir = URL(fileURLWithPath: option("--dir") ?? NSTemporaryDirectory(), isDirectory: true)
-    if let key = args.first(where: { $0.hasPrefix("-") }) { fail("Неизвестный ключ: \(key).") }
-    guard args.count == 2 else { fail(args.count < 2 ? "Не указан адрес." : "Лишний аргумент: \(args[2]).") }
-    cfg.startURL = args[1]
+    cfg.startURL = positionals("адрес")[0]
     if let problem = Crawler.startProblem(cfg) { fail(problem) }
     let session = CrawlSession(config: cfg)
     let t0 = clock.now

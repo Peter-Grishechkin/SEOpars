@@ -68,16 +68,9 @@ public final class CrawlReader: @unchecked Sendable {
         }) { try body($0.1, $0.0, $1) }.map(\.1)
     }
 
-    private final class Collected<T> { var chunks: [(Int, [T])] = [] }
-
     /// Строки таблицы по порядку id: `read` дописывает в массив свой диапазон id.
     func collect<T>(upTo last: Int, _ read: @Sendable (CrawlConnection, Range<Int>, inout [T]) throws -> Void) throws -> [T] {
-        let size = max(500, last / 256 + 1)
-        return try parallel(last / size + 1, { _ in Collected<T>() }) { w, c, i in
-            var items: [T] = []
-            try read(c, i * size..<(i + 1) * size, &items)
-            w.chunks.append((i, items))
-        }.flatMap(\.chunks).sorted { $0.0 < $1.0 }.flatMap(\.1)
+        try Parallel.collect(ids: last, { try separate() }, read)
     }
 
     private func pages<T>(_ sources: Set<String>, _ value: @Sendable (PageFields) throws -> T) throws -> [T] {
@@ -218,6 +211,8 @@ public final class CrawlReader: @unchecked Sendable {
         /// Ответ на canonical; nil – адрес не загружался.
         public var canonicalState: PageState?
         public var canonicalStatus: Int
+        /// Canonical ведёт на адрес, закрытый в robots.txt, – в том числе загруженный.
+        public var canonicalIsClosed: Bool
         /// Ссылок всех видов, включая ссылки на себя: столько строк на вкладках «Входящие» и «Исходящие» (`metrics.inlinks` – только `<a>`
         /// с других страниц).
         public var incoming: Int, outgoing: Int
@@ -229,11 +224,10 @@ public final class CrawlReader: @unchecked Sendable {
             let canonical = try m.canonicalTarget.flatMap { try c.record($0) }
             return PageDetails(
                 page: page, metrics: m,
-                robotsRule: page.state == .blockedByRobots
-                    ? context.robots?.blockingRule(for: page.url, start: context.startURL, preset: context.config.userAgentPreset) ?? "" : "",
+                robotsRule: context.robotsRule(page.robotsRule, page.state, page.url),
                 redirects: try c.redirectChain(id), inSitemap: try c.count("SELECT COUNT(*) FROM sitemap WHERE id = ?", [id]) > 0, sitemapFiles: try c.sitemapFiles(id),
                 canonicalURL: try m.canonicalTarget.map(c.url), nearDuplicateURL: try m.nearDuplicate.map { try c.url($0.page) },
-                canonicalState: canonical?.state, canonicalStatus: canonical?.statusCode ?? 0,
+                canonicalState: canonical?.state, canonicalStatus: canonical?.statusCode ?? 0, canonicalIsClosed: canonical?.isClosedByRobots ?? false,
                 incoming: try c.count(Self.count(.incoming(id)), [id, context.lastLink]), outgoing: try c.count(Self.count(.outgoing(id)), [id, context.lastLink]))
         }
     }
@@ -245,7 +239,7 @@ public final class CrawlReader: @unchecked Sendable {
         var counts: [String: Int] = [:]
         for w in try scanLinks("anchor, kind", .incoming(id), { Anchors() }, { w, st in
             guard [LinkKind.anchor, .image].contains(LinkKind(rawValue: UInt8(st.int(1)))) else { return }
-            w.known[LinkScan.hash(st.bytes(0)), default: (st.string(0) ?? "", 0)].count += 1
+            w.known[SchemaV2.key(st.bytes(0)), default: (st.string(0) ?? "", 0)].count += 1
         }) {
             for a in w.known.values { counts[a.anchor.isEmpty ? "(пустой анкор)" : a.anchor, default: 0] += a.count }
         }
@@ -271,10 +265,9 @@ public final class CrawlReader: @unchecked Sendable {
         var starts: [Int32] = []
         try separate().each(CrawlConnection.chainStarts) { starts.append(Int32($0.int("id") ?? 0)) }
         let ids = starts
-        let slots = try parallel((ids.count + 999) / 1000, { _ in Collected<ChainRow>() }) { w, c, i in
-            w.chunks.append((i, try ids[(i * 1000)..<min(ids.count, (i + 1) * 1000)].compactMap(c.chainRow)))
+        let rows: [ChainRow] = try Parallel.collect((ids.count + 999) / 1000, { try separate() }) { c, i, out in
+            out += try ids[(i * 1000)..<min(ids.count, (i + 1) * 1000)].compactMap(c.chainRow)
         }
-        let rows = slots.flatMap(\.chunks).sorted { $0.0 < $1.0 }.flatMap(\.1)
         return SortRanks.order(rows.count, by: sort.map { s in (SortRanks.of(rows.map { $0.key(s.column) }), s.descending) }).map { rows[Int($0)].id }
     }
 
@@ -290,10 +283,14 @@ public final class CrawlReader: @unchecked Sendable {
         public var content = 0
         /// Внутренних `<a>`.
         public var internalLinks = 0
-        /// Среднее время ответа, мс.
+        /// Среднее время ответа, мс: по запрошенным страницам, без закрытых в robots.txt.
         public var responseMs = 0
         public var sitemapURLs = 0
         public var robotsText: String?
+        /// «robots.txt не загрузился (код 503)»: страницы обойдены без его правил (P-747-32), здесь – обо всех хостах. nil – загрузился или его нет.
+        public var robotsNote: String?
+        /// robots.txt стартового сайта, как его показывает «Обзор»: текст или почему его нет. nil – до него обход не дошёл.
+        public var robotsShown: String?
         /// Слова и хеши обхода – по всему тексту страницы, без области контента (P-5): обход старше 2026-12-21 или список исключений пуст.
         /// nil – страниц с HTML ещё нет.
         public var countsWholeText: Bool?
@@ -313,14 +310,18 @@ public final class CrawlReader: @unchecked Sendable {
     public func overview() throws -> Overview {
         let c = try separate()
         var o = Overview()
-        o.robotsText = context.robotsText
+        (o.robotsText, o.robotsNote) = (context.robotsText, context.robotsNote)
+        o.robotsShown = context.robotsText.map { $0.isEmpty ? context.robotsNote(of: context.startOrigin) ?? "(пусто или не найден)" : $0 }
         o.stats = try CrawlStore.open(at: results.file, readOnly: true).stats()
         o.sitemapURLs = try c.count("SELECT COUNT(*) FROM sitemap")
         o.internalLinks = try c.count("SELECT SUM(out_internal) FROM metrics")
-        var time = 0
-        try c.pages(["status", "noindex", "response_ms", "word_count", "total_words", "content_area_empty"], 0, .max) { f in
+        var time = 0, requested = 0
+        try c.pages(["state", "status", "noindex", "response_ms", "word_count", "total_words", "content_area_empty"], 0, .max) { f in
             try Task.checkCancellation()
-            time += f.r.int("response_ms") ?? 0
+            if f.state != .blockedByRobots {
+                requested += 1
+                time += f.r.int("response_ms") ?? 0
+            }
             guard f.r.int("word_count") != nil else { return }
             if f.status == 200 {
                 o.content += 1
@@ -329,7 +330,7 @@ public final class CrawlReader: @unchecked Sendable {
             if o.countsWholeText == nil { o.countsWholeText = f.r.int("total_words") == nil || context.config.contentExclusion.summary.isEmpty }
             if f.r.int("content_area_empty") == 1 { o.contentAreaEmpty += 1 }
         }
-        o.responseMs = pageCount == 0 ? 0 : time / pageCount
+        o.responseMs = requested == 0 ? 0 : time / requested
         return o
     }
 }
@@ -528,7 +529,7 @@ extension CrawlReader {
             final class Anchors { var known: [Int64: String] = [:] }
             var all: [Int64: String] = [:]
             for w in try scanLinks("anchor", scope, { Anchors() }, { w, st in
-                let hash = LinkScan.hash(st.bytes(0))
+                let hash = SchemaV2.key(st.bytes(0))
                 if w.known[hash] == nil { w.known[hash] = st.string(0) ?? "" }
             }) { all.merge(w.known) { a, _ in a } }
             let hashes = Array(all.keys)
@@ -572,7 +573,7 @@ struct LinkMatch: Sendable {
     }
 
     private mutating func inAnchor(_ st: Statement) -> Bool {
-        let hash = LinkScan.hash(st.bytes(2)), slot = Int(truncatingIfNeeded: (hash ^ (hash >> 32)) & 4095)
+        let hash = SchemaV2.key(st.bytes(2)), slot = Int(truncatingIfNeeded: (hash ^ (hash >> 32)) & 4095)
         if let k = known[slot], k.hash == hash { return k.found }
         let found = (st.string(2) ?? "").lowercased().contains(search)
         known[slot] = (hash, found)
@@ -610,7 +611,7 @@ private struct LinkPlace: Sendable {
             let place: Int32 = switch c.values {
             case .source(let v): Self.at(v, st.int(0))
             case .target(let v): Self.at(v, st.int(1))
-            case .anchor(let v): v[LinkScan.hash(st.bytes(2))] ?? 0
+            case .anchor(let v): v[SchemaV2.key(st.bytes(2))] ?? 0
             case .rel(let v): v[Int(UInt8(st.int(3)))]
             case .kind(let v): v[Int(UInt8(st.int(4)))]
             case .zone(let v): v[Int(UInt8(st.int(5)))]
@@ -635,13 +636,6 @@ private final class LinkScan {
     init(match: LinkMatch, place: LinkPlace, after: UInt128?, limit: Int) {
         (self.match, self.place, self.after) = (match, place, after)
         smallest = Smallest(limit: limit)
-    }
-
-    /// FNV-1a, как `SchemaV2.key`.
-    static func hash(_ bytes: UnsafeBufferPointer<UInt8>) -> Int64 {
-        var h: UInt64 = 0xcbf2_9ce4_8422_2325
-        for b in bytes { h = (h ^ UInt64(b)) &* 0x100_0000_01b3 }
-        return Int64(bitPattern: h)
     }
 
     /// Поля запроса: как у `LinkMatch.matches`, затем rowid.

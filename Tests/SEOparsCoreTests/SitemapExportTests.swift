@@ -148,7 +148,7 @@ import Testing
         try StoreAnalyzerTests.inTemporaryDirectory { dir in
             var d = CompareTests.site([Page("/a")])
             #expect(try Self.export(d, in: dir).sitemapPlan().warnings == [])
-            (d.config.maxDepth, d.config.scope, d.config.excludePatterns, d.config.respectRobots) = (3, .subfolder, ["/x/"], false)
+            (d.config.maxDepth, d.config.scope, d.config.excludePatterns, d.config.robotsMode) = (3, .subfolder, ["/x/"], .ignore)
             let file = try StoreAnalyzerTests.save(d, in: dir)
             try CrawlStore.open(at: file).write(StoreWrite(newURLs: [URLEntry(id: 5, url: "https://e.com/later")], queueAdd: [QueueItem(id: 5, depth: 1, priority: 0, seq: 0)]))
             let warnings = try CrawlExport(CrawlReader(StoreAnalyzer.analyze(file, preliminary: true))).sitemapPlan().warnings

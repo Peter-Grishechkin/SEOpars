@@ -69,7 +69,7 @@ import Testing
         #expect(r.links.map(\.rel.title) == ["", "nofollow", "", "", "ugc", "", ""])
     }
 
-    @Test func linkChecks() {
+    @Test func linkChecks() throws {
         let d = Self.crawl([
             "https://e.com/": """
             <a href="https://e.org/a" target="_blank" rel="noopener">А</a><a href="/blank" target="_blank">Своя страница</a>
@@ -78,7 +78,7 @@ import Testing
             "https://e.com/slashes": #"<a href="//e.org/x">Внешняя</a><a href="//e.com/">Главная</a>"#,
             "https://e.com/local": #"<a href="http://localhost:3000/dev">А</a><a href="http://127.0.0.1/">Б</a><a href="https://localhost.example.org/">В</a>"#,
         ])
-        let a = CrawlAnalyzer.analyze(d)
+        let a = try StoreAnalyzerTests.check(d)
         #expect((0...3).map { Self.issues(a, $0) } == [[], [.blankWithoutNoopener], [.protocolRelativeLinks], [.localhostLinks]])
         let details = IssueDetails(d, a)
         #expect(details.text(.blankWithoutNoopener, page: 1) == "2: https://e.org/a | https://e.org/b")
@@ -90,22 +90,22 @@ import Testing
     }
 
     /// Сайт открыт по локальному адресу: его собственные ссылки – не «ссылка на localhost».
-    @Test func localSiteIsNotLocalhostLink() {
-        let a = CrawlAnalyzer.analyze(Self.crawl([
+    @Test func localSiteIsNotLocalhostLink() throws {
+        let a = try StoreAnalyzerTests.check(Self.crawl([
             "http://127.0.0.1:18990/": #"<a href="/x">X</a><a href="http://127.0.0.1:8080/">Другой порт</a>"#,
             "http://127.0.0.1:18990/x": #"<a href="http://localhost:3000/">Тестовая копия</a>"#,
         ]))
         #expect(a.issues[.localhostLinks] == [1])
     }
 
-    @Test func outlinkThresholds() {
+    @Test func outlinkThresholds() throws {
         func links(_ n: Int, _ url: String) -> String { (1...n).map { "<a href=\"\(url)\($0)\">Ссылка \($0)</a>" }.joined() }
         var d = Self.crawl([
             "https://e.com/": links(1000, "/p") + links(10, "https://e.org/"),
             "https://e.com/menu": links(1001, "/p"),
             "https://e.com/partners": links(11, "https://e.org/"),
         ])
-        var a = CrawlAnalyzer.analyze(d)
+        var a = try StoreAnalyzerTests.check(d)
         // «Больше», а не «не меньше».
         #expect((0...2).map { Self.issues(a, $0) } == [[], [.tooManyInternalOutlinks], [.tooManyExternalOutlinks]])
         let details = IssueDetails(d, a)
@@ -114,13 +114,13 @@ import Testing
         #expect(IssueID.tooManyInternalOutlinks.title(d.config.thresholds).contains("1000"))
         d.config.thresholds.outInternalMax = 50
         d.config.thresholds.outExternalMax = 9
-        a = CrawlAnalyzer.analyze(d)
+        a = try StoreAnalyzerTests.check(d)
         #expect(a.issues[.tooManyInternalOutlinks] == [0, 1] && a.issues[.tooManyExternalOutlinks] == [0, 2])
     }
 
     // MARK: P-747-11
 
-    @Test func emptyAndNonDescriptiveAnchors() {
+    @Test func emptyAndNonDescriptiveAnchors() throws {
         var d = Self.crawl([
             "https://e.com/": """
             <a href="/a"><img src="i.png" alt="Телефоны"></a><a href="/a"><img src="1.png" alt=""><img src="2.png" alt="Чай"></a>
@@ -134,7 +134,7 @@ import Testing
             "https://e.com/arrows": (1...12).map { "<a href=\"/p\($0)\">»</a>" }.joined(),
         ])
         #expect(d.links.filter { $0.source == 0 }.map(\.anchor) == ["Телефоны", "Чай", "Корзина", "Профиль", "Москва", "Подробнее о доставке", "", "здесь"])
-        var a = CrawlAnalyzer.analyze(d)
+        var a = try StoreAnalyzerTests.check(d)
         #expect((0...2).map { Self.issues(a, $0) } == [[], [.emptyAnchors, .nonDescriptiveAnchors], [.emptyAnchors]])
         let details = IssueDetails(d, a)
         #expect(details.text(.emptyAnchors, page: 1) == "2: https://e.com/a | https://e.com/b")
@@ -146,7 +146,7 @@ import Testing
 
         // Список из настроек: сравнение то же, что у анкора, пустые строки не в счёт.
         d.config.thresholds.nonDescriptiveAnchors = ["  Подробнее О ДОСТАВКЕ… ", "", "→"]
-        a = CrawlAnalyzer.analyze(d)
+        a = try StoreAnalyzerTests.check(d)
         #expect(a.issues[.nonDescriptiveAnchors] == [0] && a.issues[.emptyAnchors] == [1, 2])
     }
 
@@ -181,7 +181,7 @@ import Testing
     }
 
     /// Проверяются HTML-страницы с кодом 200, а не файлы, ошибки и редиректы.
-    @Test func addressChecksOnlyForPages() {
+    @Test func addressChecksOnlyForPages() throws {
         let page = SFChecksTests.page(0, "https://e.com/a_b/%D1%87%D0%B0%D0%B9/%D1%87%D0%B0%D0%B9/?x=1") { $0.metaRobots = ["noindex"] }
         var file = PageRecord(id: 1, url: "https://e.com/price_list.pdf", state: .fetched)
         file.statusCode = 200
@@ -189,7 +189,7 @@ import Testing
         var missing = SFChecksTests.page(2, "https://e.com/no_page")
         missing.statusCode = 404
         let d = SFChecksTests.crawl([page, file, missing])
-        let a = CrawlAnalyzer.analyze(d)
+        let a = try StoreAnalyzerTests.check(d)
         #expect((0...2).map { Self.issues(a, $0) } == [[.urlUnderscore, .urlRepeatedSegment, .urlParameters], [], []])
         let details = IssueDetails(d, a)
         #expect(details.text(.urlRepeatedSegment, page: 0) == "повтор: чай")
@@ -220,7 +220,7 @@ import Testing
         let h = try #require(d.page(1)?.html)
         #expect(Set(h.insecureResourceSamples.map { $0.lowercased() }) == Set(Self.mixedResources.map { $0.lowercased() }))
         #expect(h.insecureResources == 7 && d.page(0)?.html?.insecureResources == 0 && d.page(2)?.html?.insecureResources == 0)
-        let a = CrawlAnalyzer.analyze(d)
+        let a = try StoreAnalyzerTests.check(d)
         #expect((0...2).map { Self.issues(a, $0) } == [[], [.insecureLinks, .mixedContent], []])
         let details = IssueDetails(d, a)
         #expect(details.text(.insecureLinks, page: 1) == "1: http://e.com/old")
@@ -242,25 +242,12 @@ import Testing
 
     // MARK: Старые обходы
 
-    /// Настройки и страницы без новых полей читаются: пороги и список фраз – по умолчанию, смешанный контент молчит.
-    @Test func oldRecordsWithoutNewFields() throws {
-        func without<T: Codable>(_ value: T, _ object: String, _ keys: [String]) throws -> T {
-            var json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) as! [String: Any]
-            var inner = json[object] as! [String: Any]
-            for k in keys { #expect(inner.removeValue(forKey: k) != nil, "\(k)") }
-            json[object] = inner
-            return try JSONDecoder().decode(T.self, from: JSONSerialization.data(withJSONObject: json))
-        }
-        var cfg = CrawlConfig()
-        cfg.thresholds.outInternalMax = 5
-        cfg.thresholds.nonDescriptiveAnchors = []
-        #expect(try JSONDecoder().decode(CrawlConfig.self, from: JSONEncoder().encode(cfg)) == cfg)
-        #expect(try without(cfg, "thresholds", ["outInternalMax", "outExternalMax", "urlMax", "nonDescriptiveAnchors"]).thresholds == Thresholds())
-        let page = SFChecksTests.page(0, "https://e.com/") { $0.insecureResources = 1; $0.insecureResourceSamples = ["http://e.com/a.js"] }
-        let old = try without(page, "html", ["insecureResources", "insecureResourceSamples"])
-        #expect(old.html?.insecureResources == nil && old.html?.titles == page.html?.titles)
-        #expect(CrawlAnalyzer.analyze(SFChecksTests.crawl([page])).issues[.mixedContent] == [0])
-        #expect(CrawlAnalyzer.analyze(SFChecksTests.crawl([old])).issues[.mixedContent] == nil)
+    /// Страница из обхода, где смешанный контент ещё не считали: проверка молчит.
+    @Test func oldPageHasNoMixedContent() throws {
+        var page = SFChecksTests.page(0, "https://e.com/") { $0.insecureResources = 1 }
+        #expect(try StoreAnalyzerTests.check(SFChecksTests.crawl([page])).issues[.mixedContent] == [0])
+        page.html?.insecureResources = nil
+        #expect(try StoreAnalyzerTests.check(SFChecksTests.crawl([page])).issues[.mixedContent] == nil)
     }
 }
 
@@ -296,7 +283,8 @@ extension CrawlSessionTests {
         let read = try CrawlStore.open(at: file, readOnly: true).load()
         #expect(read.pages.count == 6 && read.pages.allSatisfy { $0.html?.insecureResources == nil && $0.html?.schemaTypes == nil })
         #expect(CrawlStore.summary(at: file)?.pages == 6)
-        #expect(CrawlAnalyzer.analyze(CrawlData(stored: read)).issues[.mixedContent] == nil)
+        let old = try StoreAnalyzer.analyze(file, preliminary: true)
+        #expect(try old.summary.count(.mixedContent) == 0 && StoreAnalyzerTests.differences(old) == [])
         #expect(try columns() == bare)
 
         // На запись: колонки появляются один раз, обход продолжается, новые страницы проверяются, старые молчат.

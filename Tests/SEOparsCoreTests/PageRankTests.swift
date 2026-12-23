@@ -101,14 +101,14 @@ import Testing
         // На /a – прямая ссылка и через редирект /r3: одно ребро, прямое. На /b – цепочка /r4 → /r5 → /b.
         let d = T.crawl(pages, links: [Self.link(0, 1), Self.link(0, 3), Self.link(0, 4), Self.link(1, 0), Self.link(2, 0)])
         let g = try #require(CrawlAnalyzer.analyze(d).pageRank?.graph)
-        func edge(_ s: Int32, _ t: Int32) throws -> Int {
-            let n = try #require(g.node(ofPage: t))
-            return try #require((Int(g.inStart[n])..<Int(g.inStart[n + 1])).first { g.pages[Int(g.from[$0])] == s })
+        func edge(_ s: Int32, _ t: Int32) -> Int? {
+            g.node(ofPage: t).flatMap { n in (Int(g.inStart[n])..<Int(g.inStart[n + 1])).first { g.pages[Int(g.from[$0])] == s } }
         }
+        let direct = try #require(edge(0, 1)), chain = try #require(edge(0, 2))
         #expect(g.outDegree[try #require(g.node(ofPage: 0))] == 2)
-        #expect(g.hops[try edge(0, 1)] == 0)
-        #expect(g.hops[try edge(0, 2)] == 2)
-        #expect(abs(g.factor(try edge(0, 2)) - 0.81) < 1e-12)
+        #expect(g.hops[direct] == 0)
+        #expect(g.hops[chain] == 2)
+        #expect(abs(g.factor(chain) - 0.81) < 1e-12)
     }
 
     @Test func equalPagesShareRank() {

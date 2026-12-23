@@ -3,6 +3,43 @@ import Foundation
 import Testing
 @testable import SEOparsCore
 
+extension CompareRow {
+    /// Изменения одной строкой.
+    var changesText: String {
+        if status == .merged { return "с \(mergedInto)" }
+        return changed.map { $0 == .customFields ? change($0) : "\($0.title): \(change($0))" }.joined(separator: "; ")
+    }
+}
+
+/// Какие страницы показать.
+struct CompareQuery: Sendable {
+    var list: CompareList
+    /// Только страницы с этим статусом в проверке.
+    var issue: IssueID?
+    var issueStatus: CompareIssueStatus
+
+    init(list: CompareList = .different, issue: IssueID? = nil, issueStatus: CompareIssueStatus = .appeared) {
+        (self.list, self.issue, self.issueStatus) = (list, issue, issueStatus)
+    }
+}
+
+extension CrawlComparison {
+    /// Строки сравнения под фильтр: страницы «после» по порядку обхода, затем те, что есть только «до».
+    func order(_ q: CompareQuery) throws -> [Int32] {
+        let list = rows.filter { matches(q.list, $0) }
+        guard let issue = q.issue else { return list }
+        var found: Set<Int32> = []
+        _ = try pages(issue, Connections(self)) { if $0 == q.issueStatus { found.insert($1) } }
+        return list.filter(found.contains)
+    }
+
+    /// Строки сравнения в том же порядке.
+    func rows(_ ids: some Sequence<Int32>) throws -> [CompareRow] {
+        let c = try Connections(self)
+        return try ids.compactMap { try row($0, c) }
+    }
+}
+
 /// Сравнение двух обходов (P-1064): SPEC, «Сравнение двух обходов».
 @Suite struct CompareTests {
     // MARK: Сайт
@@ -102,7 +139,7 @@ import Testing
                 #expect(c.summary.count(list) == expected[list]?.count ?? 0, "\(list)")
             }
             #expect(c.summary.count(.all) == 36)
-            #expect(c.summary.notes == [] && c.summary.settings == [] && !c.summary.isUnfinished)
+            #expect(c.summary.notes == [] && c.summary.settings == [])
 
             #expect(try Self.paths(c, .h1Missing, .fixed) == ["/h1"])
             #expect(try Self.paths(c, .redirect3xx, .appeared) == ["/moved"])
@@ -112,9 +149,9 @@ import Testing
 
             let rows = try c.rows(c.order(CompareQuery()))
             #expect(rows.map(\.status) == [.both, .added, .both, .both, .missing])
-            #expect(rows[0].changesText() == "Title: Чай /title – каталог китайского чая с доставкой → Улун – новый заголовок страницы каталога чая")
-            #expect(rows[2].changesText() == "Код: 200 → 301; Конечный адрес редиректа: нет → https://e.com/p1; Индексируемость: Индексируется → Редирект 301")
-            #expect(rows[3].changesText(only: .h1) == "нет → Чай /h1")
+            #expect(rows[0].changesText == "Title: Чай /title – каталог китайского чая с доставкой → Улун – новый заголовок страницы каталога чая")
+            #expect(rows[2].changesText == "Код: 200 → 301; Конечный адрес редиректа: нет → https://e.com/p1; Индексируемость: Индексируется → Редирект 301")
+            #expect(rows[3].change(.h1) == "нет → Чай /h1")
             #expect(rows[4].after == nil && rows[4].before?.statusText == "200" && rows[4].before?.uniqueInlinks == 1)
         }
     }
@@ -157,7 +194,7 @@ import Testing
         let pages = [Page("/a?x=1"), Page("/a"), Page("/a?x=2"), Page("/b?x=1") { $0.html.titles = [] }, Page("/b?x=2") { $0.html.titles = [] }, Page("/c?x=1"), Page("/c?x=2")]
         try Self.compare(Self.site(pages), Self.site([Page("/a"), Page("/b")]), Self.rules(("\\?x=\\d$", ""))) { c throws in
             #expect(try c.rows(c.order(CompareQuery(list: .merged))).map(\.url) == ["https://e.com/a?x=1", "https://e.com/a?x=2", "https://e.com/b?x=2"])
-            #expect(try c.rows(c.order(CompareQuery(list: .merged)))[2].changesText() == "с https://e.com/b")
+            #expect(try c.rows(c.order(CompareQuery(list: .merged)))[2].changesText == "с https://e.com/b")
             #expect(try c.rows([1, 2]).map(\.urlBefore) == ["", "https://e.com/b?x=1"])
             // Пары нет ни у одной – пропали обе.
             #expect(try c.rows(c.order(CompareQuery(list: .missing))).map(\.url) == ["https://e.com/c?x=1", "https://e.com/c?x=2"])
@@ -171,8 +208,6 @@ import Testing
     }
 
     @Test func brokenRuleIsReported() throws {
-        #expect(Self.rules(("^http://(.+)$", "https://$1")).preview("http://e.com/a")?.after == "https://e.com/a")
-        #expect(Self.rules(("^https://", "://")).preview("e.com/a").map { $0.before == $0.after && $0.problem != nil } == true)
         try Self.compare(Self.site([]), Self.site([]), Self.rules(("^https://", "://"))) { c throws in
             #expect(c.summary.count(.different) == 0)
             #expect(c.summary.notes.contains { $0.contains("сопоставляются без правил") }, "\(c.summary.notes)")
@@ -218,7 +253,7 @@ import Testing
         ]
         let after = Self.site(edits.enumerated().map { i, edit in Page("/\(i)", edit) })
         try Self.compare(Self.site(edits.indices.map { Page("/\($0)") }), after) { c throws in
-            #expect(try c.rows(c.order(CompareQuery(list: .changed))).map { $0.changesText() } == [
+            #expect(try c.rows(c.order(CompareQuery(list: .changed))).map { $0.changesText } == [
                 "Индексируемость: Индексируется → noindex; Meta robots: нет → noindex", "Слов: 500 → 551", "Слов: 500 → 449", "Текст: изменился",
                 "Description: \(Page("/5").html.descriptions[0]) → (пусто)", "Title: Чай /6 – каталог китайского чая с доставкой → чай /6 – Каталог китайского чая с доставкой",
             ])
@@ -264,20 +299,6 @@ import Testing
         }
     }
 
-    @Test func sortingAndSearch() throws {
-        try Self.compare(Self.before, Self.after) { c throws in
-            func sorted(_ column: CompareColumn, _ descending: Bool = false) throws -> [String] {
-                try Self.paths(c, CompareQuery(sort: [ColumnSort(column, descending: descending)]))
-            }
-            #expect(try sorted(.url) == ["/fresh", "/gone", "/h1", "/moved", "/title"])
-            #expect(try sorted(.page) == ["/title", "/moved", "/h1", "/fresh", "/gone"])
-            #expect(try sorted(.status, true) == ["/moved", "/title", "/fresh", "/h1", "/gone"])
-            #expect(try Self.paths(c, CompareQuery(search: " GON ")) == ["/gone"])
-            #expect(try Self.paths(c, CompareQuery(list: .all, search: "e.com/p1", sort: [ColumnSort(.url)])).count == 11)
-            #expect(try c.order(CompareQuery(list: .all, sort: [ColumnSort(.weight, descending: true)])).first == 0)
-        }
-    }
-
     // MARK: Старые обходы
 
     /// Обход прежней версии: колонок нет, признаков ссылок нет. `half` – начат прежней, продолжен новой.
@@ -310,7 +331,7 @@ import Testing
         for i in d.links.indices where d.links[i].kind == .anchor { d.links[i].rel = [.protocolRelative] }
         for oldIsBefore in [true, false] {
             try Self.compare(d, d, prepare: { try Self.makeOld(oldIsBefore ? $0 : $1, half: half) }) { c throws in
-                #expect(try c.rows(c.order(CompareQuery())).map { $0.changesText() } == [])
+                #expect(try c.rows(c.order(CompareQuery())).map { $0.changesText } == [])
                 for issue in c.summary.changedIssues {
                     let diff = c.summary.diff(issue)
                     #expect(!diff.isChanged && Self.newIssues.contains(issue), "\(issue) \(diff)")
@@ -396,7 +417,7 @@ import Testing
         try Self.compare(before, after) { c throws in
             let rows = try c.rows(c.order(CompareQuery()))
             #expect(rows.map(\.changed) == [[.customFields], [.customFields]] && c.summary.count(.changed) == 2)
-            #expect(rows.map { $0.changesText() } == ["Цена: 100 ₽ → 120 ₽; Код: A → B", "Цена: 5 ₽ → нет"])
+            #expect(rows.map { $0.changesText } == ["Цена: 100 ₽ → 120 ₽; Код: A → B", "Цена: 5 ₽ → нет"])
             #expect(c.summary.settings == [] && c.summary.notes == [])
             try StoreAnalyzerTests.inTemporaryDirectory { dir in
                 try c.writeAll(to: dir)
@@ -427,7 +448,7 @@ import Testing
         (b.concurrency, b.delayMs, b.thresholds.titleMax) = (1, 5000, 10)
         #expect(CrawlComparison.differences(a, b, start: ("", ""), comparesText: true) == [])
         b = CrawlConfig()
-        (b.mode, b.scope, b.maxDepth, b.userAgentPreset, b.respectRobots, b.useSitemap, b.login, b.acceptCookies) = (.spider, .subfolder, 3, .googlebot, false, false, "demo", true)
+        (b.mode, b.scope, b.maxDepth, b.userAgentPreset, b.robotsMode, b.useSitemap, b.login, b.acceptCookies) = (.spider, .subfolder, 3, .googlebot, .ignore, false, "demo", true)
         (b.includePatterns, b.excludePatterns, b.ignoredParams, b.skipExtensions, b.maxBodyBytes, b.timeoutSeconds, b.lowercaseURLs) = (["/a"], ["/b"], [], ["jpg"], 1024 * 1024, 5, true)
         b.contentExclusion = ContentExclusion(list: "")
         let found = CrawlComparison.differences(a, b, start: ("https://e.com/", "https://e.com/a/"), comparesText: true)
@@ -462,7 +483,6 @@ import Testing
         try Self.compare(Self.before, Self.after, prepare: { _, after in
             try CrawlStore.open(at: after).write(StoreWrite(newURLs: [URLEntry(id: 500, url: "https://e.com/later")], queueAdd: [QueueItem(id: 500, depth: 1, priority: 0, seq: 0)]))
         }) { c throws in
-            #expect(c.summary.isUnfinished)
             #expect(c.summary.notes == ["Обход «после» не закончен: обойдено 35, в очереди 1. «Пропала» и проверки по ссылкам и дублям – предварительно."])
         }
     }

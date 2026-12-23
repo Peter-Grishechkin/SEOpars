@@ -89,7 +89,7 @@ import Testing
         #expect(Self.record("text/plain", "<header>не HTML-документ</header>").sniffedHTML == nil)
     }
 
-    @Test func metaRefreshAndContentTypeChecks() {
+    @Test func metaRefreshAndContentTypeChecks() throws {
         let clean = Self.page(0, "https://e.com/")
         let refresh = Self.page(1, "https://e.com/r") { $0.metaRefresh = "0; url=/about/"; $0.metaRefreshURL = "https://e.com/about/" }
         let reload = Self.page(2, "https://e.com/live") { $0.metaRefresh = "60" }
@@ -100,7 +100,7 @@ import Testing
         var untyped = Self.page(4, "https://e.com/untyped")
         untyped.sniffedHTML = true
         let ignored = Self.page(5, "https://e.com/empty-refresh") { $0.metaRefresh = "" }
-        let a = CrawlAnalyzer.analyze(Self.crawl([clean, refresh, reload, plain, untyped, ignored]))
+        let a = try StoreAnalyzerTests.check(Self.crawl([clean, refresh, reload, plain, untyped, ignored]))
         #expect(Self.ids(a, .metaRefresh) == [1, 2])
         #expect(Self.ids(a, .nonHTMLContentType) == [3, 4])
         #expect(refresh.html?.metaRefreshSummary == "переход на https://e.com/about/ через 0 с")
@@ -110,7 +110,7 @@ import Testing
 
     // MARK: № 104, п. 1.5
 
-    @Test func sitemapChecks() {
+    @Test func sitemapChecks() throws {
         let pages = [
             Self.page(0, "https://e.com/"), Self.page(1, "https://e.com/out"), Self.page(2, "https://e.com/twice"),
             Self.page(3, "https://e.com/closed") { $0.metaRobots = ["noindex"] },
@@ -122,14 +122,14 @@ import Testing
             SitemapEntry(id: 2, file: "https://e.com/b.xml"), SitemapEntry(id: 2, file: "https://e.com/b.xml"),
         ])
         #expect(d.sitemapFiles[2] == ["https://e.com/a.xml", "https://e.com/b.xml"])
-        var a = CrawlAnalyzer.analyze(d)
+        var a = try StoreAnalyzerTests.check(d)
         // Закрытая noindex страница вне sitemap — не проблема.
         #expect(Self.ids(a, .notInSitemap) == [1])
         #expect(Self.ids(a, .inMultipleSitemaps) == [2])
         #expect(IssueID.notInSitemap.severity == .notice && IssueID.inMultipleSitemaps.severity == .notice)
         // Sitemap не загрузился — «не в sitemap» молчит.
         d.sitemapIds = []
-        a = CrawlAnalyzer.analyze(d)
+        a = try StoreAnalyzerTests.check(d)
         #expect(Self.ids(a, .notInSitemap).isEmpty)
     }
 
@@ -160,7 +160,7 @@ import Testing
         #expect(r.breaker == nil)
     }
 
-    @Test func headChecks() {
+    @Test func headChecks() throws {
         func page(_ id: Int32, head: Int, body: Int, breaker: String? = nil) -> PageRecord {
             Self.page(id, "https://e.com/\(id)") {
                 $0.headCount = head
@@ -169,9 +169,11 @@ import Testing
                 $0.headHiddenTags = breaker == nil ? [] : ["canonical"]
             }
         }
-        let a = CrawlAnalyzer.analyze(Self.crawl([
+        let a = try StoreAnalyzerTests.check(Self.crawl([
             page(0, head: 1, body: 1), page(1, head: 1, body: 1, breaker: "<img>"),
             page(2, head: 1, body: 2), page(3, head: 2, body: 1), page(4, head: 0, body: 1), page(5, head: 1, body: 0),
+            // Не считалось – не «нет <head>».
+            Self.page(6, "https://e.com/6"),
         ]))
         #expect(Self.ids(a, .headInvalidElement) == [1])
         #expect(Self.ids(a, .headBodyMultiple) == [2, 3])
@@ -196,7 +198,7 @@ import Testing
         #expect(r.info.longestAlts.first == ImageAltSample(src: "d.png", length: 101))
     }
 
-    @Test func altChecksFollowThreshold() {
+    @Test func altChecksFollowThreshold() throws {
         let bad = Self.page(1, "https://e.com/img") {
             $0.imagesWithoutAlt = 1
             $0.imagesEmptyAlt = 1
@@ -204,20 +206,20 @@ import Testing
         }
         let clean = Self.page(0, "https://e.com/") { $0.altLengths = [20] }
         var d = Self.crawl([clean, bad])
-        var a = CrawlAnalyzer.analyze(d)
+        var a = try StoreAnalyzerTests.check(d)
         #expect(Self.ids(a, .imagesWithoutAlt) == [1])
         #expect(Self.ids(a, .imagesEmptyAlt) == [1])
         #expect(Self.ids(a, .imagesLongAlt) == [1])
         #expect(IssueID.imagesWithoutAlt.severity == .warning)
         #expect(IssueID.imagesEmptyAlt.severity == .notice)
         d.config.thresholds.altMax = 120
-        a = CrawlAnalyzer.analyze(d)
+        a = try StoreAnalyzerTests.check(d)
         #expect(Self.ids(a, .imagesLongAlt).isEmpty)
     }
 
     // MARK: № 106, п. 2.2
 
-    @Test func h1AndH2Checks() {
+    @Test func h1AndH2Checks() throws {
         let long = String(repeating: "з", count: 71)
         let pages = [
             Self.page(0, "https://e.com/"),
@@ -228,7 +230,7 @@ import Testing
             Self.page(5, "https://e.com/dup-b") { $0.headings += [Heading(level: 2, text: "Другой")]; $0.headings[1].text = "похожие товары " },
         ]
         var d = Self.crawl(pages)
-        var a = CrawlAnalyzer.analyze(d)
+        var a = try StoreAnalyzerTests.check(d)
         #expect(Self.ids(a, .h1TooLong) == [1])
         #expect(Self.ids(a, .h2Missing) == [2])
         #expect(Self.ids(a, .h2TooLong) == [3])
@@ -236,13 +238,13 @@ import Testing
         #expect(IssueID.h2Duplicate.needsFullCrawl)
         d.config.thresholds.h1Max = 80
         d.config.thresholds.h2Max = 80
-        a = CrawlAnalyzer.analyze(d)
+        a = try StoreAnalyzerTests.check(d)
         #expect(Self.ids(a, .h1TooLong).isEmpty && Self.ids(a, .h2TooLong).isEmpty)
     }
 
     // MARK: № 102, п. 1.3
 
-    @Test func linkGraphChecks() {
+    @Test func linkGraphChecks() throws {
         let u = ["", "about", "nofollow-only", "noindex", "from-noindex", "dead-end", "mixed", "canonicalized"]
         let pages = u.enumerated().map { i, path in
             Self.page(Int32(i), "https://e.com/" + path) { info in
@@ -264,7 +266,7 @@ import Testing
             link(7, 1, kind: .canonical), link(7, 4),
         ]
         var d = Self.crawl(pages, links: links)
-        var a = CrawlAnalyzer.analyze(d)
+        var a = try StoreAnalyzerTests.check(d)
         #expect(a.metrics[7]?.indexability == .canonicalized)
         // 3 (noindex) тоже связана только через nofollow, но неиндексируемой странице вес не нужен.
         #expect(Self.ids(a, .nofollowInlinksOnly) == [2])
@@ -279,14 +281,14 @@ import Testing
 
         // Список URL: входящие неполные, проверки по ним молчат; тупик виден по самой странице.
         d.config.mode = .list
-        a = CrawlAnalyzer.analyze(d)
+        a = try StoreAnalyzerTests.check(d)
         #expect(Self.ids(a, .nofollowInlinksOnly).isEmpty && Self.ids(a, .nonIndexableInlinksOnly).isEmpty)
         #expect(Self.ids(a, .noInternalOutlinks) == [5])
     }
 
     // MARK: № 100, п. 1.1
 
-    @Test func canonicalChecks() {
+    @Test func canonicalChecks() throws {
         let u = ["https://e.com/", "https://e.com/none", "https://e.com/same", "https://e.com/diff", "https://e.com/rel"]
         let pages = [
             Self.page(0, u[0]) { $0.canonicals = [u[0]] },
@@ -300,7 +302,7 @@ import Testing
         }
         // Так их записывает обходчик: после нормализации `/same` и полный адрес — один id.
         let links = [canonical(0, 0), canonical(2, 2), canonical(2, 2), canonical(3, 3), canonical(3, 0), canonical(4, 4)]
-        let a = CrawlAnalyzer.analyze(Self.crawl(pages, links: links))
+        let a = try StoreAnalyzerTests.check(Self.crawl(pages, links: links))
         #expect(Self.ids(a, .canonicalMissing) == [1])
         #expect(Self.ids(a, .canonicalMultipleSame) == [2])
         #expect(Self.ids(a, .canonicalMultipleDifferent) == [3])
@@ -311,7 +313,7 @@ import Testing
 
     // MARK: № 105, п. 2.1
 
-    @Test func robotsRuleForBlockedPages() {
+    @Test func robotsRuleForBlockedPages() throws {
         let r = RobotsTxt(text: "User-agent: *\nDisallow: /admin/\nAllow: /admin/public/\n\nUser-agent: Yandex\nDisallow: /search\n")
         #expect(r.decisiveRule("/admin/x", token: "seopars")?.rule.line == "Disallow: /admin/")
         #expect(r.decisiveRule("/admin/public/x", token: "seopars")?.rule.line == "Allow: /admin/public/")
@@ -323,7 +325,7 @@ import Testing
         let otherHost = PageRecord(id: 2, url: "https://shop.e.com/admin/x", state: .blockedByRobots)
         var d = Self.crawl([ok, blocked, otherHost])
         d.robotsText = r.raw
-        let rows = Dictionary(uniqueKeysWithValues: PageRow.build(d, CrawlAnalyzer.analyze(d)).map { ($0.id, $0) })
+        let rows = try Dictionary(uniqueKeysWithValues: PageRow.build(d, StoreAnalyzerTests.check(d)).map { ($0.id, $0) })
         #expect(rows[1]?.robotsRule == "Disallow: /admin/ (User-agent: *)")
         #expect(rows[0]?.robotsRule == "")
         // robots.txt другого хоста в обходе не хранится — правило не угадываем.
@@ -371,7 +373,7 @@ import Testing
         }
     }
 
-    @Test func hreflangChecks() {
+    @Test func hreflangChecks() throws {
         let base = "https://e.com/hreflang/"
         let names = ["", "ru/", "en/", "no-return", "no-self-ru", "no-self-en", "no-xdefault", "broken", "missing-en", "bad-code"]
         // Аннотации страниц: (код, id цели).
@@ -399,7 +401,7 @@ import Testing
             pages.append(Self.page(id, base + name) { $0.hreflang = set.map { Hreflang(lang: $0.0, href: base + names[Int($0.1)]) } })
             links += set.map { LinkRecord(source: id, target: $0.1, anchor: $0.0, rel: [], kind: .hreflang, zone: .other, external: false) }
         }
-        let a = CrawlAnalyzer.analyze(Self.crawl(pages, links: links))
+        let a = try StoreAnalyzerTests.check(Self.crawl(pages, links: links))
         #expect(Self.ids(a, .hreflangNoReturn) == [3])
         #expect(Self.ids(a, .hreflangNoSelf) == [4])
         #expect(Self.ids(a, .hreflangNoXDefault) == [6])
@@ -409,7 +411,7 @@ import Testing
         #expect(a.metrics[2]?.uniqueInlinks == 0)
 
         // Старый обход: аннотации есть, связей hreflang нет — проверки по целям не срабатывают.
-        let old = CrawlAnalyzer.analyze(Self.crawl(pages))
+        let old = try StoreAnalyzerTests.check(Self.crawl(pages))
         #expect(Self.ids(old, .hreflangNoSelf).isEmpty && Self.ids(old, .hreflangNoReturn).isEmpty)
         #expect(Self.ids(old, .hreflangNoXDefault) == [6] && Self.ids(old, .hreflangInvalidCode) == [9])
     }
