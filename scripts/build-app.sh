@@ -11,7 +11,7 @@ source scripts/sdk.sh
 swift build -c release --product SEOpars
 swift build -c release --product seopars-cli
 BIN="$(swift build -c release --show-bin-path)"
-VERSION="0.15.0"
+VERSION="0.16.0"
 NAME="SEOpars"
 BUNDLE_ID="local.petergrish.seopars"
 SHORT_VERSION="$VERSION"

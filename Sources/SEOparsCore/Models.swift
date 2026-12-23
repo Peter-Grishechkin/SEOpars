@@ -119,7 +119,7 @@ public enum UserAgentPreset: String, Codable, Sendable, CaseIterable {
     case seopars, googlebot, yandexbot, custom
 
     /// Версия SEOpars без последней цифры: в User-Agent и в шапке ТЗ. Полная – в scripts/build-app.sh.
-    static let version = "0.15"
+    static let version = "0.16"
 
     public var title: String {
         switch self {
