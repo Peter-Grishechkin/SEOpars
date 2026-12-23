@@ -3,6 +3,36 @@
   <channel>
     <title>SEOpars</title>
     <item>
+      <title>SEOpars 0.16.0</title>
+      <description>&lt;h2&gt;Что нового&lt;/h2&gt;&lt;div style="white-space: pre-wrap"&gt;- **robots.txt – три режима.** «Соблюдать», «Игнорировать» и новый «Игнорировать, но предупреждать»: закрытые страницы загружаются, но у каждой записано правило, которое её запрещает. В `seopars-cli` – `--robots respect`, `ignore` или `warn`; `--no-robots` работает как раньше.
+- **Если robots.txt не загрузился,** об этом говорят журнал, шапка ТЗ и окно создания sitemap.xml.
+- **«Стоп», выход и удаление обхода** прерывают чтение sitemap и ожидание Crawl-delay. Обход, прерванный до первой страницы, можно продолжить.
+- **Настройки проверяются до старта.** Окно и `seopars-cli` не начинают обход с настройкой, которая не сработает, и одинаково читают файл со списком адресов, в том числе в windows-1251 и UTF-16.
+- **`seopars-cli compare`** не выдаёт смену режима robots.txt за появившиеся и исправленные ошибки: в таких строках «нет данных».
+
+Исправлено:
+
+- приложение падало на огромном Crawl-delay и на битом домене `xn--`;
+- старт с `/blog` без слэша и границей «Только подпапка» завершал обход с 0 страниц, а «Список URL» с той же границей молча терял адреса;
+- удаление обхода не ждало, пока он остановится, и не сообщало о сбое;
+- sitemap с ошибкой XML или больше 50 МБ обрывался молча – теперь в журнале файл и строка;
+- фильтры и «Обзор» считали не те страницы, что проверки;
+- не читался canonical из заголовка `Link`, страница с `charset=utf-16` в `&amp;lt;meta&amp;gt;` разбиралась неверно, а длина правил robots.txt с кириллицей считалась не по стандарту;
+- ⌘E была активна там, где выгружать нечего.
+
+**Совместимость.**
+
+- При первом открытии обхода из 0.10–0.15 проверки пересчитаются один раз.
+- Обход, который прервали или поставили на паузу, когда обходить уже нечего, теперь показан как «Завершён».
+- Колонки CSV не изменились.&lt;/div&gt;</description>
+      <sparkle:version>0.16.0</sparkle:version>
+      <sparkle:shortVersionString>0.16.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+      <pubDate>Wed, 23 Dec 2026 17:14:18 +0000</pubDate>
+      <link>https://github.com/Peter-Grishechkin/SEOpars/releases/tag/v0.16.0</link>
+      <enclosure url="https://github.com/Peter-Grishechkin/SEOpars/releases/download/v0.16.0/SEOpars-0.16.0-macos-arm64.zip" sparkle:edSignature="Xm8ccx7BXkgoWfWj5llpYNB/PBUCoDHH3toobcK4b4EoiYI1mZ/LG/A8WNMSZUUw30jr/D1XiTCbSjU3RRkMCw==" length="9351651" type="application/octet-stream" />
+    </item>
+    <item>
       <title>SEOpars 0.15.0</title>
       <description>&lt;h2&gt;Что нового&lt;/h2&gt;&lt;div style="white-space: pre-wrap"&gt;- **Большие сайты.** Окно читает обход из файла, а не держит весь сайт в памяти. Тестовый сайт на 500 тысяч страниц: открывается за 2 с, сортировка и фильтр – до 1,3 с, память приложения во время обхода – до 673 МБ. Таблицу страниц можно долистать до последней строки.
 - **Быстрее вкладки.** Переход между вкладками – около 0,1 с вместо 0,25 с.
