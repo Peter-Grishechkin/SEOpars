@@ -1,0 +1,24 @@
+# Те же тесты, что локально: ./scripts/test.sh. swift test собирает все цели, поэтому ловит и ошибки сборки окна.
+name: Тесты
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    # Xcode 27, как на Mac разработчика. Состав образа – github.com/actions/runner-images.
+    runs-on: xcode-27
+    timeout-minutes: 40
+    env:
+      # scripts/sdk.sh узнаёт Xcode по пути с Xcode.app, а в образе у каждой версии своё имя папки.
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v7
+      - run: swift --version
+      - run: ./scripts/test.sh
