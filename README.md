@@ -18,7 +18,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/pages-dark.png">
-    <img src="docs/images/pages-light.png" width="1392" alt="SEOpars: таблица страниц обхода и инспектор выбранной страницы">
+    <img src="docs/images/pages-light.png" width="1552" alt="SEOpars: таблица страниц обхода и инспектор выбранной страницы">
   </picture>
 </p>
 <p align="center"><sub>Обход демо-сайта: таблица страниц и инспектор выбранной страницы. Сайт и цифры на снимках иллюстративные.</sub></p>

@@ -19,7 +19,7 @@ ROOT=$PWD
 PORT=18991
 OUT=${OUT:-$ROOT/docs/images}
 BUNDLE=local.seopars.screenshots
-WIN_W=1280
+WIN_W=1440  # уже – колонки «Зона» и «Вес» обрезаны (P-735)
 WIN_H=800
 WORK=$(mktemp -d -t seopars-shots)
 APP=""
@@ -134,7 +134,7 @@ select_row_once() {
 }
 
 shot() {
-  ax "set position of window 1 to {80, 40}
+  ax "set position of window 1 to {10, 40}
       set size of window 1 to {$WIN_W, $WIN_H}
       delay 0.5" >/dev/null
   local wid
