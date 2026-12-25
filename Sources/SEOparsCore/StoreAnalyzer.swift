@@ -79,7 +79,7 @@ enum Parallel {
 
 /// Анализ обхода по файлу формата v2 (P-430, P-431): страницы и ссылки в памяти не лежат. Образец, с которым его сверяют
 /// тесты, – `CrawlAnalyzer.analyze` в Tests/SEOparsCoreTests/MemoryAnalyzer.swift.
-/// Правила страницы общие – `PageRules`, результаты – `CrawlResults`, устройство – SCALE-PLAN-2026-12-09.md, «Анализ по файлу».
+/// Правила страницы общие – `PageRules`, результаты – `CrawlResults`, устройство – docs/SCALE-PLAN-2026-12-09.md, «Анализ по файлу».
 public enum StoreAnalyzer {
     /// Поднять, если меняется смысл проверок, `PageFlags` или колонок результатов: сохранённые в файлах обхода результаты устареют.
     static let rulesVersion = 3

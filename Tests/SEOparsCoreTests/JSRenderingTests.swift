@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import SEOparsCore
 
-/// Признаки отрисовки JavaScript по HTML ответа сервера (2026-12-02, DEBUG-2026-12-02-H1-H2-orphans.md).
+/// Признаки отрисовки JavaScript по HTML ответа сервера (2026-12-02, docs/DEBUG-2026-12-02-H1-H2-orphans.md).
 @Suite struct JSRenderingTests {
     /// Меню и ссылки лежат данными в скрипте, ссылкой `<a>` стоит только одна.
     static let html = """

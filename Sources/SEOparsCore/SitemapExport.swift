@@ -1,6 +1,6 @@
 import Foundation
 
-// sitemap.xml из индексируемых страниц обхода (P-1068). Правила – SPEC-2026-11-09.md, «Создание sitemap.xml»: sitemaps.org/protocol.html, справки Google
+// sitemap.xml из индексируемых страниц обхода (P-1068). Правила – docs/SPEC-2026-11-09.md, «Создание sitemap.xml»: sitemaps.org/protocol.html, справки Google
 // и Яндекса, проверены 2026-12-22.
 
 /// Что попадёт в sitemap. Считается до записи: предупреждения нужны раньше файла.

@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import SEOparsCore
 
-/// Проверки из разбора Screaming Frog (SPEC п. 1.8, TASKS-SF-2026-11-09.md).
+/// Проверки из разбора Screaming Frog (SPEC п. 1.8, docs/TASKS-SF-2026-11-09.md).
 @Suite struct SFChecksTests {
     /// HTML-страница с кодом 200 и нормальными title, description, H1.
     static func page(_ id: Int32, _ url: String, _ edit: (inout HTMLInfo) -> Void = { _ in }) -> PageRecord {
