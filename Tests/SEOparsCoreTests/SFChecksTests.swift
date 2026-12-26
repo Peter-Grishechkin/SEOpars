@@ -308,7 +308,8 @@ import Testing
         #expect(Self.ids(a, .canonicalMultipleDifferent) == [3])
         #expect(Self.ids(a, .canonicalRelative) == [2, 4])
         #expect(IssueID.canonicalMultipleDifferent.severity == .error)
-        #expect(CrawlAnalyzer.isRelativeURL("//e.com/x") && !CrawlAnalyzer.isRelativeURL("HTTPS://e.com/") && !CrawlAnalyzer.isRelativeURL(" "))
+        #expect(["//e.com/x", "/x", "x", "?a=1", "#a", "", " ", "http://", "https:///x", "http:x", "mailto:a@e.com"].allSatisfy(CrawlAnalyzer.isIncompleteURL))
+        #expect(!["HTTPS://e.com/", " https://e.com ", "http://чай.рф/улун?a=б", "https://e.com:8080/a b"].contains(where: CrawlAnalyzer.isIncompleteURL))
     }
 
     // MARK: № 105, п. 2.1

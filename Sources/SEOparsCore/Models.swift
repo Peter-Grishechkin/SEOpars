@@ -572,7 +572,8 @@ public enum ResponseClass: Sendable, Equatable {
             case 300..<400: return .redirect
             case 429: return .notChecked  // не проверено, в 4xx не входит (P-4)
             case 400..<500: return .clientError
-            case 500..<600: return .serverError
+            // Кодов от 600 в HTTP нет, но их отдают некоторые защиты от роботов. RFC 9110, раздел 15: считать ошибкой сервера (P-747-58).
+            case 500...: return .serverError
             default: return .other
             }
         }

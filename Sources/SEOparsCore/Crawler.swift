@@ -138,6 +138,8 @@ public actor Crawler {
     private var done = Set<Int32>()
     private var inFlight = Set<Int32>()
     private var sitemapSet = Set<Int32>()
+    /// nil – sitemap дочитан или ещё не читался. Пока он есть, его пишет каждая запись в файл.
+    private var sitemapProgress: SitemapProgress?
     private var seq = 0
     private var startId: Int32?
 
@@ -154,8 +156,8 @@ public actor Crawler {
     private var robotsCache: [String: RobotsTxt] = [:]
     private var robotsTasks: [String: Task<RobotsTxt, Never>] = [:]
     /// robots.txt стартового сайта, который уже действовал, – на случай, если при продолжении он не загрузится (P-747-13). Пустой – тоже ответ:
-    /// файла не было, и запретов нет. nil – не загружался ни разу.
-    private var savedRobots: (origin: String, robots: RobotsTxt)?
+    /// файла не было, и запретов нет. nil – не загружался ни разу. Других хостов – сразу в файле обхода (P-747-60).
+    private var savedRobots: RobotsTxt?
     private var robotsFailures: [String: RobotsFailure] = [:] { didSet { saveRobotsFailures() } }
 
     private var pendingBatch = CrawlBatch()
@@ -165,7 +167,7 @@ public actor Crawler {
     private var runTask: Task<Void, Never>?
     private var pauseRequested = false
     private var stopRequested = false
-    /// Прервать и чтение sitemap. Обычная «Пауза» его не прерывает: пришлось бы читать заново.
+    /// Прервать и чтение sitemap. Обычная «Пауза» ждёт его до конца.
     private var preparationCancelled = false
 
     // Ответы 429 (P-4, решение Петра 2026-12-16): адрес возвращается в очередь до `maxRateLimitRetries` раз,
@@ -212,7 +214,7 @@ public actor Crawler {
             let robots = RobotsTxt(text: text)
             if config.userAgentPreset == .yandexbot { normalizer.cleanParams = robots.cleanParams }
             // Обход оборвался на sitemap – стартового адреса в файле ещё нет, а robots.txt уже есть (P-747-54).
-            if let origin = (try? store?.startURL()).flatMap(CrawlScope.origin) ?? Self.startURLs(config).first.flatMap(CrawlScope.origin), robotsFailures[origin]?.isResolved != false { savedRobots = (origin, robots) }
+            if let origin = (try? store?.startURL()).flatMap(CrawlScope.origin) ?? Self.startURLs(config).first.flatMap(CrawlScope.origin), robotsFailures[origin]?.isResolved != false { savedRobots = robots }
         }
     }
 
@@ -231,6 +233,7 @@ public actor Crawler {
         }
         seen = done.union(p.queue.map(\.id))
         sitemapSet = Set(p.sitemapIds)
+        sitemapProgress = p.sitemapProgress
         stats = p.stats
         if p.hasWholeTextPages { contentExclusion = nil }
         needsRestore = false
@@ -413,8 +416,8 @@ public actor Crawler {
 
     // MARK: - Подготовка
 
-    /// false – чтение sitemap прервано. Стартовый адрес и очередь тогда не записаны, и «Продолжить» начинает подготовку заново: иначе страницы
-    /// из непрочитанных файлов не обошлись бы, а остальные числились бы «не в sitemap».
+    /// false – чтение sitemap прервано. Стартовый адрес и очередь тогда не записаны, и «Продолжить» возвращается к подготовке, sitemap – с места остановки:
+    /// иначе страницы из непрочитанных файлов не обошлись бы, а остальные числились бы «не в sitemap».
     private func prepare() async -> Bool {
         let normalized = Self.startURLs(config, normalizer: normalizer)
         guard let first = normalized.first else {
@@ -480,7 +483,7 @@ public actor Crawler {
         if config.userAgentPreset == .yandexbot { normalizer.cleanParams = robots.cleanParams }
         pendingWrite.meta["robots"] = Data(robots.raw.utf8)
         saveRobotsFailures()
-        savedRobots = robotsFailures[origin]?.isResolved == false ? nil : (origin, robots)
+        savedRobots = robotsFailures[origin]?.isResolved == false ? nil : robots
         let asked = config.robotsMode == .respect ? robots.crawlDelay(token: token) ?? 0 : 0
         let new = Duration.milliseconds(max(0, config.delayMs, Int(asked * 1000)))
         if new != delay, Int(asked * 1000) > config.delayMs {
@@ -500,33 +503,38 @@ public actor Crawler {
     /// Предел скачанного файла: столько же, сколько по протоколу.
     static let maxSitemapDownload = 50 * 1024 * 1024
 
-    /// false – чтение прервано, и прочитано не всё.
+    /// false – чтение прервано, и прочитано не всё. Прерванное раньше продолжается: `initial` тогда мог и смениться – вместе с robots.txt.
     private func loadSitemaps(_ initial: [String]) async -> Bool {
-        var queue = initial
-        var visited = Set<String>()
-        var files = 0
+        var progress = sitemapProgress ?? SitemapProgress()
+        progress.read.subtract(progress.failed)
+        progress.queue = initial + progress.failed + progress.queue
+        progress.failed = []
+        sitemapProgress = progress
         var isCancelled = false
-        // Число адресов – по всему обходу: часть могла прочитаться до прерванной подготовки.
-        while let sm = queue.first, files < Self.maxSitemapFiles, sitemapSet.count < Self.maxSitemapURLs {
-            guard !visited.contains(sm), let url = URL(string: sm) else {
-                queue.removeFirst()
+        // Файлы и адреса – по всему обходу: часть могла прочитаться до прерванной подготовки.
+        while let sm = progress.queue.first, progress.read.count < Self.maxSitemapFiles, sitemapSet.count < Self.maxSitemapURLs {
+            guard !progress.read.contains(sm), let url = URL(string: sm) else {
+                progress.queue.removeFirst()
                 continue
             }
             guard await waitForSlot(unless: { $0.preparationCancelled }) else {
                 isCancelled = true
                 break
             }
-            queue.removeFirst()
-            visited.insert(sm)
-            files += 1
             let res = await fetchFollowingRedirects(url, maxHops: 5, maxBytes: Self.maxSitemapDownload)
+            // Только теперь и до следующего ожидания: файл обхода запишется либо без этого файла sitemap, либо вместе со всеми его адресами.
+            progress.queue.removeFirst()
+            progress.read.insert(sm)
+            defer { sitemapProgress = progress }
             guard res.statusCode == 200, !res.body.isEmpty else {
+                progress.failed.append(sm)
                 pendingBatch.messages.append("sitemap \(URLNormalizer.display(sm)): \(res.error ?? "код \(res.statusCode)")")
                 continue
             }
             var body = res.body
             if Gzip.isGzip(body) {
                 guard let plain = Gzip.decompress(body, limit: Self.maxSitemapBytes) else {
+                    progress.failed.append(sm)
                     pendingBatch.messages.append("sitemap \(URLNormalizer.display(sm)): не удалось распаковать .gz (повреждён, обрезан или больше \(Self.maxSitemapBytes / 1_048_576) МБ)")
                     continue
                 }
@@ -534,7 +542,8 @@ public actor Crawler {
             }
             let parsed = SitemapParser.parse(body)
             if let problem = Self.sitemapProblem(sm, parsed, truncated: res.truncated) { pendingBatch.messages.append(problem) }
-            queue += parsed.sitemaps
+            if !parsed.isSitemap { progress.failed.append(sm) }
+            progress.queue += parsed.sitemaps
             var inThisFile = Set<Int32>()
             for u in parsed.urls {
                 guard let n = normalizer.normalize(u) else { continue }
@@ -548,11 +557,15 @@ public actor Crawler {
                 }
             }
         }
-        pendingBatch.messages.append("sitemap: \(sitemapSet.count) URL из \(files) файл(ов)")
-        let unread = Set(queue).subtracting(visited).count
+        pendingBatch.messages.append("sitemap: \(sitemapSet.count) URL из \(progress.read.count) файл(ов)")
+        let unread = Set(progress.queue).subtracting(progress.read).count
         if unread > 0 {
-            pendingBatch.messages.append("sitemap прочитан не весь: " + (isCancelled ? "обход остановлен, не прочитано файлов: \(unread). «Продолжить» прочитает его заново"
+            pendingBatch.messages.append("sitemap прочитан не весь: " + (isCancelled ? "обход остановлен, не прочитано файлов: \(unread). «Продолжить» прочитает остальное"
                 : "предел – \(Self.maxSitemapFiles) файлов или \(Self.maxSitemapURLs) URL"))
+        }
+        if !isCancelled {
+            sitemapProgress = nil
+            pendingWrite.meta[SitemapProgress.key] = Data()
         }
         return !isCancelled
     }
@@ -623,14 +636,16 @@ public actor Crawler {
                            cleanParam: "дальше действует его Clean-param, у уже найденных адресов параметры остались")
                 }
             }
+            // Стартового сайта – запишет `applyRobots`.
+            if !isStart { pendingWrite.meta[CrawlStore.robotsKey(origin)] = Data(robots.raw.utf8) }
             return robots
         }
-        if let saved = savedRobots, saved.origin == origin {
+        if let saved = isStart ? savedRobots : (try? store?.robotsText(of: origin)).map(RobotsTxt.init(text:)) {
             if config.robotsMode != .ignore {
                 pendingBatch.messages.append("\(name) сейчас не загружается (\(reason)): "
-                    + (saved.robots.raw.isEmpty ? "раньше запретов в нём не было, обход идёт дальше" : "действуют правила, сохранённые в файле обхода"))
+                    + (saved.raw.isEmpty ? "раньше запретов в нём не было, обход идёт дальше" : "действуют правила, сохранённые в файле обхода"))
             }
-            return saved.robots
+            return saved
         }
         robotsFailures[origin] = RobotsFailure(reason: reason)
         report("не загрузился (\(reason))", respect: "обход идёт без его правил", warn: "обход идёт без его правил, пометок у закрытых в нём страниц не будет",
@@ -1090,6 +1105,7 @@ public actor Crawler {
     private func save() {
         guard !pendingWrite.isEmpty || state != lastEmittedState else { return }
         pendingWrite.meta["state"] = Data(state.rawValue.utf8)
+        if let sitemapProgress { pendingWrite.meta[SitemapProgress.key] = try? JSONEncoder().encode(sitemapProgress) }
         do {
             try store?.write(pendingWrite)
             pendingWrite.pages.forEach { stats.add($0) }

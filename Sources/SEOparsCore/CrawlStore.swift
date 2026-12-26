@@ -184,6 +184,17 @@ struct QueueItem: Sendable, Equatable {
     var seq: Int
 }
 
+/// Где остановилось чтение sitemap: «Продолжить» не запрашивает прочитанное (P-747-61). Лежит в `meta`, пока sitemap не дочитан.
+struct SitemapProgress: Codable {
+    static let key = "sitemapProgress"
+    /// Ещё не прочитаны. Файл, который сейчас загружается, тоже здесь: он уходит в `read` вместе со своими адресами.
+    var queue: [String] = []
+    /// Запрошены: второй раз в этом прогоне не нужны.
+    var read: Set<String> = []
+    /// Из них не загрузились или оказались не sitemap: могла пропасть сеть, поэтому после «Продолжить» запрашиваются снова.
+    var failed: [String] = []
+}
+
 /// Что нужно обходчику, чтобы продолжить обход: без содержимого страниц и ссылок.
 struct StoredProgress {
     var startId: Int32?
@@ -191,6 +202,8 @@ struct StoredProgress {
     var crawled: [Int32]
     var queue: [QueueItem]
     var sitemapIds: [Int32]
+    /// nil – sitemap дочитан, ещё не читался или обход сделан в 0.16 и старше.
+    var sitemapProgress: SitemapProgress?
     var stats: CrawlStats
     /// Есть страницы, где слова посчитаны по всему тексту: обход начат до области контента (P-5).
     var hasWholeTextPages: Bool
@@ -422,9 +435,14 @@ public final class CrawlStore: @unchecked Sendable {
         let st = try db.prepare("SELECT url FROM urls WHERE id = ?").bind(try startId())
         return try st.step() ? st.string(0) ?? "" : ""
     }
-    /// Пусто – robots.txt на сайте нет, nil – до него обход не дошёл. Пустое значение SQLite хранит как NULL, поэтому смотрим и на саму строку `meta`.
-    func robotsText() throws -> String? {
-        let st = try db.prepare("SELECT value FROM meta WHERE key = 'robots'")
+    /// Ключ `meta`, где лежит robots.txt. Стартового сайта – без хоста: так его читают и прежние версии. Других хостов – каждый своей строкой (P-747-60):
+    /// в списке URL их бывают тысячи, и общий список пришлось бы переписывать из-за каждого.
+    static func robotsKey(_ origin: String? = nil) -> String { "robots" + (origin.map { ":" + $0 } ?? "") }
+
+    /// robots.txt стартового сайта или другого хоста `origin`. Пусто – файла на сайте нет, nil – до него обход не дошёл. Пустое значение SQLite хранит
+    /// как NULL, поэтому смотрим и на саму строку `meta`.
+    func robotsText(of origin: String? = nil) throws -> String? {
+        let st = try db.prepare("SELECT value FROM meta WHERE key = ?").bind(Self.robotsKey(origin))
         return try st.step() ? st.data(0).map { String(decoding: $0, as: UTF8.self) } ?? "" : nil
     }
     /// nil – обход сделан в 0.15 или старше: был ли сбой, там не записано.
@@ -472,7 +490,7 @@ public final class CrawlStore: @unchecked Sendable {
         let rule = try SchemaV2.missingColumns(db).contains { $0.0 == "robots_rule" } ? "NULL" : "robots_rule"
         let st = try db.prepare("""
             SELECT state, status, CASE WHEN special THEN (SELECT url FROM urls WHERE urls.id = p.id) END, CASE WHEN special THEN redirect_url END,
-            CASE WHEN special THEN headers END, \(rule) FROM (SELECT *, status IN (401, 403, 429, 503) OR status BETWEEN 300 AND 399 AS special FROM pages) AS p
+            CASE WHEN special THEN headers END, \(rule) FROM (SELECT *, status IN (401, 403, 429, 503) OR status BETWEEN 300 AND 399 OR status >= 600 AS special FROM pages) AS p
             """)
         while try st.step() {
             var p = PageRecord(id: 0, url: st.string(2) ?? "", state: st.string(0).flatMap(PageState.init(rawValue:)) ?? .failed)
@@ -488,7 +506,7 @@ public final class CrawlStore: @unchecked Sendable {
 
     func progress() throws -> StoredProgress {
         StoredProgress(startId: try startId(), urls: try urls(), crawled: try ids("pages"), queue: try queue(), sitemapIds: try ids("sitemap"),
-                       stats: try stats(),
+                       sitemapProgress: try meta(SitemapProgress.key).flatMap { try? decoder.decode(SitemapProgress.self, from: $0) }, stats: try stats(),
                        hasWholeTextPages: try number("SELECT EXISTS(SELECT 1 FROM pages WHERE word_count IS NOT NULL AND total_words IS NULL)") != 0)
     }
 

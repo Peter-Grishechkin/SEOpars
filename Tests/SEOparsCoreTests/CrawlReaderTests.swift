@@ -394,7 +394,7 @@ import Testing
             case .inMultipleSitemaps: return (p.data.sitemapFiles[r.id] ?? []).map(URLNormalizer.display).joined(separator: " | ")
             case .canonicalMultipleSame, .canonicalMultipleDifferent:
                 return (p.analysis.canonicalTargets[r.id] ?? []).map { URLNormalizer.display(p.data.url($0)) }.joined(separator: " | ")
-            case .canonicalRelative: return (page?.html?.canonicals ?? []).joined(separator: " | ")
+            case .canonicalRelative: return (page?.html?.canonicals ?? []).map { $0.isEmpty ? "(пустой)" : $0 }.joined(separator: " | ")
             case .blockedByRobots: return r.robotsRule.isEmpty ? r.indexability : r.robotsRule
             default: return r.canonicalState == "на другой" ? "\(r.indexability) → \(r.canonical)" : r.indexability
             }

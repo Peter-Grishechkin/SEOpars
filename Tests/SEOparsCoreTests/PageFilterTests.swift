@@ -73,9 +73,43 @@ import Testing
             try Self.checkPairs(r)
             #expect(try r.rows(Array(0...5)).map(\.canonicalState) == ["нет", "не разобран", "не разобран", "не разобран", "на себя", "на другой"])
             #expect(try r.order(filter: .noCanonical) == [0] && r.order(filter: .canonicalOther) == [])
-            // Пустой адрес и «http://» не ловит ни одна проверка canonical, «mailto:» – «относительный адрес».
-            #expect(try r.results.pages(with: .canonicalRelative) == [3])
+            #expect(try r.results.pages(with: .canonicalRelative) == [1, 2, 3] && r.results.pages(with: .canonicalMissing) == [0])
+            #expect(try CrawlExport(r).brief([.canonicalRelative]).contains("(пустой)"))
         }
+    }
+
+    /// Битый тег рядом с верным: колонка показывает верный, а проверка говорит о битом.
+    @Test func brokenCanonicalNextToGoodOne() throws {
+        let page = "<html><head><title>Т</title><link rel=canonical href=''><link rel=canonical href='https://e.ru/0'></head><body>текст</body></html>"
+        try Self.reader(Self.linked(try Self.crawl([(200, "text/html", page)]))) { r in
+            try Self.checkPairs(r)
+            #expect(try r.rows([0]).map(\.canonicalState) == ["на себя"] && r.results.pages(with: .canonicalRelative) == [0])
+        }
+    }
+
+    /// Кодов от 600 в HTTP нет, их отдают защиты от роботов. RFC 9110 велит считать их ошибкой сервера – и проверка, и фильтр, и счётчики (P-747-58).
+    @Test func nonstandardCodesAreServerErrors() throws {
+        let codes = [200, 500, 599, 600, 999, 404]
+        try Self.reader(try Self.crawl(codes.map { ($0, "text/html", "<title>Т</title>") })) { r in
+            try Self.checkPairs(r)
+            #expect(try r.order(filter: .serverError) == [1, 2, 3, 4] && r.order(filter: .errors) == [1, 2, 3, 4, 5])
+            let stats = try r.overview().stats
+            #expect(stats.status5xx == 4 && stats.status4xx == 1 && stats.status2xx == 1 && stats.crawled == 6)
+        }
+    }
+
+    /// Такой код доходит от сервера до файла как есть, а сайт, который отвечает только им, – закрыт от роботов.
+    @Test @MainActor func nonstandardCodeFromServer() async throws {
+        let server = try await MiniServer { r in r.path == "/robots.txt" ? nil : .init("", status: "999 Request Denied") }
+        let dir = CrawlEngineFixesTests.folder()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let session = try await CrawlEngineFixesTests.start(CrawlEngineFixesTests.config(server), in: dir)
+        await session.waitUntilIdle()
+        #expect(session.stats.status5xx == 1 && session.data.pages.map(\.statusCode) == [999])
+        #expect(session.accessNotice?.contains("защищён от роботов") == true && session.accessNotice?.contains("600 и выше – 1") == true, "\(session.accessNotice ?? "нет")")
+        let again = try await CrawlSession.open(try #require(session.fileURL))
+        await again.waitUntilIdle()
+        #expect(again.accessNotice == session.accessNotice, "\(again.accessNotice ?? "нет")")
     }
 
     /// Ссылки canonical, как их записал бы обходчик.

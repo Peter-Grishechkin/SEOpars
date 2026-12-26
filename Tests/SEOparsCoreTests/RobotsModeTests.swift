@@ -312,6 +312,41 @@ import Testing
         #expect(again.messages.contains("robots.txt сейчас не загружается (код 503): раньше запретов в нём не было, обход идёт дальше"))
     }
 
+    /// При продолжении robots.txt другого хоста не загрузился: действуют его правила из файла обхода, а не «запретов нет» (P-747-60). Не было файла – тоже
+    /// известно. Хосты – поддомены или сайты из списка: у стартового robots.txt свой.
+    @Test(arguments: [("200 " + closing, true), ("404 ", true), ("503 ", false)]) @MainActor func savedRobotsOfAnotherHost(_ first: String, _ isKnown: Bool) async throws {
+        let hook = Hook(), other = Mutex2(first)
+        let server = try await MiniServer { r in
+            let isOther = r.headers["host"]?.hasPrefix("localhost") == true
+            if r.path == "/robots.txt" { return isOther ? .init(String(other.value.dropFirst(4)), type: "text/plain", status: "\(other.value.prefix(3)) -") : .init("", type: "text/plain") }
+            if r.path == "/open", isOther { hook.fire() }
+            return .init("<title>\(r.path)</title>")
+        }
+        let dir = CrawlEngineFixesTests.folder()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let session = CrawlSession(config: CrawlEngineFixesTests.config(server) {
+            ($0.mode, $0.concurrency) = (.list, 1)
+            $0.listURLs = [server.url("/closed/a")] + ["/closed/a", "/open", "/closed/b", "/last"].map { Self.otherHost(server, $0) }
+        })
+        hook.set { [session] in await session.crawler?.pause() }
+        try await session.start(in: dir)
+        await session.waitUntilIdle()
+        #expect(session.state == .paused && session.stats.crawled == 3)
+
+        other.value = "503 "
+        let again = try await CrawlSession.open(try #require(session.fileURL)), isClosed = first.hasPrefix("200"), host = String(Self.otherHost(server, "/").dropLast())
+        again.resume()
+        await again.waitUntilIdle()
+        #expect(again.state == .finished && again.stats.crawled == 5 && server.paths.contains("/closed/b") == !isClosed)
+        let page = try Self.row(again, Self.otherHost(server, "/closed/b"))
+        #expect(page.robotsRule == (isClosed ? "Disallow: /closed (User-agent: *)" : "") && page.state == (isClosed ? .blockedByRobots : .fetched))
+        #expect(again.messages.filter { $0.contains("robots.txt") } == ["robots.txt на \(host) " + (!isKnown ? "не загрузился (код 503): обход идёт без его правил"
+            : "сейчас не загружается (код 503): " + (isClosed ? "действуют правила, сохранённые в файле обхода" : "раньше запретов в нём не было, обход идёт дальше"))])
+        #expect((again.overview?.robotsNote == nil) == isKnown)
+        // Стартовый сайт – по-прежнему отдельно: у него запретов нет.
+        #expect(try Self.row(again, server.url("/closed/a")).status == 200 && CrawlStore.open(at: try #require(again.fileURL), readOnly: true).robotsText() == "")
+    }
+
     /// Файл 0.15.0: у закрытой страницы правила нет, оно ищется в сохранённом robots.txt. Сайт сменил его к продолжению – прежнее правило остаётся, а не пропадает
     /// и не подменяется новым.
     @Test(arguments: ["User-agent: *\nDisallow: /a\n", "User-agent: *\nDisallow: /\n", ""]) @MainActor func oldPagesKeepTheirRule(_ text: String) async throws {

@@ -203,7 +203,7 @@ public enum IssueID: String, Sendable, CaseIterable, Hashable {
         case .canonicalMissing: "Нет canonical"
         case .canonicalMultipleSame: "Несколько одинаковых canonical"
         case .canonicalMultipleDifferent: "Несколько разных canonical"
-        case .canonicalRelative: "Canonical с относительным адресом"
+        case .canonicalRelative: "Canonical с неполным или неверным адресом"
         case .hreflangNoReturn: "Hreflang: нет обратной ссылки со страницы-перевода"
         case .hreflangNoSelf: "Hreflang: нет ссылки на саму страницу"
         case .hreflangNoXDefault: "Hreflang: нет x-default"
@@ -387,11 +387,9 @@ public enum CrawlAnalyzer {
         return parts.isEmpty
     }
 
-    /// Адрес без схемы: `/page`, `page`, `//example.ru/page`. Пустой не считается.
-    public static func isRelativeURL(_ href: String) -> Bool {
-        let s = href.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return !s.isEmpty && !s.hasPrefix("http://") && !s.hasPrefix("https://")
-    }
+    /// Адрес в canonical – не полный адрес страницы: неполный (`/page`, `//example.ru/page`), пустой, не разбирается (`http://`) или вообще не
+    /// страница (`mailto:`). Без базового адреса нормализация ни один из них не примет.
+    public static func isIncompleteURL(_ href: String) -> Bool { URLNormalizer().normalize(href) == nil }
 
     static func hasSkippedLevel(_ headings: [Heading]) -> Bool {
         var prev = 0

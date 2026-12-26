@@ -199,9 +199,9 @@ struct SummaryPane: View {
             add("H1", h.h1s.isEmpty ? "нет" : h.h1s.map { $0.isEmpty ? "(пусто)" : $0 }.joined(separator: " | "))
             add("Canonical", details.canonicalURL.map { url in
                 URLNormalizer.display(url) + (m.canonicalTarget == page.id ? " (на себя" : " (на другой URL") + ", код цели: \(canonicalStatus))"
-            } ?? "нет")
-            if h.canonicals.count > 1 || h.canonicals.contains(where: { CrawlAnalyzer.isRelativeURL($0) }) {
-                add("Canonical в коде", h.canonicals.joined(separator: "\n"))
+            } ?? (h.canonicals.isEmpty ? "нет" : "не разобран"))
+            if h.canonicals.count > 1 || h.canonicals.contains(where: CrawlAnalyzer.isIncompleteURL) {
+                add("Canonical в коде", h.canonicals.map { $0.isEmpty ? "(пусто)" : $0 }.joined(separator: "\n"))
             }
             if let values = h.customFields {
                 add("", "")

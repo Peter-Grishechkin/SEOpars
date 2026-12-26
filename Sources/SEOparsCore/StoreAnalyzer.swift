@@ -82,7 +82,7 @@ enum Parallel {
 /// Правила страницы общие – `PageRules`, результаты – `CrawlResults`, устройство – docs/SCALE-PLAN-2026-12-09.md, «Анализ по файлу».
 public enum StoreAnalyzer {
     /// Поднять, если меняется смысл проверок, `PageFlags` или колонок результатов: сохранённые в файлах обхода результаты устареют.
-    static let rulesVersion = 3
+    static let rulesVersion = 4
     /// Новая или переименованная проверка меняет отметку сама.
     static let rules = "\(rulesVersion).\(SchemaV2.key(IssueID.allCases.map(\.rawValue).joined(separator: ",")) ?? 0)"
 
@@ -949,7 +949,7 @@ private final class AnalysisRun: @unchecked Sendable {
 }
 
 extension PageFacts {
-    /// Из строки `pages`. Чего SQLite не посчитал при записи – порядок заголовков, относительный canonical,
+    /// Из строки `pages`. Чего SQLite не посчитал при записи – порядок заголовков, неполный canonical,
     /// x-default, длины alt, – берётся из JSON-списков, и только если они есть.
     init(_ r: NamedRow, decoder: JSONDecoder) throws {
         func list<T: Decodable>(_ name: String, _: T.Type) throws -> [T] { try r.data(name).map { try decoder.decode([T].self, from: $0) } ?? [] }
@@ -971,7 +971,7 @@ extension PageFacts {
         c.headings = HeadingFaults(try list("headings", Heading.self))
         let canonicals = try list("canonicals", String.self)
         c.hasCanonicalTag = !canonicals.isEmpty
-        c.canonicalRelative = canonicals.contains(where: CrawlAnalyzer.isRelativeURL)
+        c.canonicalRelative = canonicals.contains(where: CrawlAnalyzer.isIncompleteURL)
         let hreflang = try list("hreflang", Hreflang.self)
         c.hasHreflang = !hreflang.isEmpty
         c.hreflangInvalid = int("hreflang_invalid") != 0

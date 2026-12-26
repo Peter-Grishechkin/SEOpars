@@ -277,6 +277,11 @@ final class Hook: @unchecked Sendable {
         #expect(problem { $0.customUserAgent = "Робот/1" } == nil)
 
         #expect(problem { $0.zoneRules = [ZoneRule(zone: .nav, selector: ".menu"), ZoneRule(zone: .header, selector: "div::x")] } == "Зона ссылок «шапка»: ошибка в селекторе: div::x")
+        // Регулярку внутри селектора ограничить нечем (P-747-59): у зоны она под тем же запретом, что и у своего поля.
+        for selector in ["div:matches((a+)+$)", "p:matchesOwn(a)", "[class~=(a+)+$]"] {
+            #expect(problem { $0.zoneRules = [ZoneRule(zone: .header, selector: selector)] } == "Зона ссылок «шапка»: в селекторе нельзя регулярку (:matches, [атрибут~=…])")
+        }
+        #expect(problem { $0.zoneRules = [ZoneRule(zone: .header, selector: "[class~=menu] > a")] } == nil)
         // Пустая строка – ещё не заполненное правило, как и у переписывания адресов: оно ничего не делает.
         #expect(problem { $0.zoneRules = [ZoneRule(zone: .header, selector: " "), ZoneRule(zone: .nav, selector: "nav > ul")] } == nil)
     }
@@ -461,8 +466,8 @@ final class Hook: @unchecked Sendable {
         #expect(gaps.contains { $0 > 4.5 }, "\(gaps)")
     }
 
-    /// «Стоп» посреди индекса, на ожидании Crawl-delay, после «Паузы» и ещё на robots.txt: остальные файлы не читаются, а «Продолжить» читает sitemap заново –
-    /// и в этом окне, и после открытия файла. Иначе страницы из непрочитанных файлов не обошлись бы, а остальные числились бы «не в sitemap».
+    /// «Стоп» посреди индекса, на ожидании Crawl-delay, после «Паузы» и ещё на robots.txt: остальные файлы не читаются, а «Продолжить» читает только их
+    /// (P-747-61) – и в этом окне, и после открытия файла. Иначе страницы из них не обошлись бы, а остальные числились бы «не в sitemap».
     @Test(arguments: [("/robots.txt", false), ("/s3.xml", false), ("/s3.xml", true)]) @MainActor func stopInterruptsSitemap(_ path: String, _ afterPause: Bool) async throws {
         let hook = Hook(), server = try await Self.indexed(files: 20, at: path, hook: hook)
         for reopened in [false, true] {
@@ -486,11 +491,44 @@ final class Hook: @unchecked Sendable {
             let stopped = Self.sitemapRequests(server)
             session.resume()
             await session.waitUntilIdle()
-            #expect(Self.sitemapRequests(server) - stopped == 21)
+            #expect(Self.sitemapRequests(server) - stopped == (path == "/robots.txt" ? 21 : 17))
+            #expect(try CrawlStore.open(at: file, readOnly: true).meta(SitemapProgress.key) == nil)
             #expect(session.state == .finished && !session.canResume && session.stats.crawled == 41 && session.stats.status2xx == 41)
             #expect(session.messages.contains("sitemap: 40 URL из 21 файл(ов)"), "\(session.messages)")
             #expect(session.summary?.count(.notInSitemap) == 1)  // только главная
         }
+    }
+
+    /// Файл не загрузился, а потом обход остановили: «Продолжить» запрашивает его снова, но прочитанные – нет (P-747-61). Иначе пропавшая на минуту сеть
+    /// стоила бы страниц. Индекс к этому времени сменился в robots.txt – новый тоже прочитан.
+    @Test(arguments: ["503 Service Unavailable", "404 Not Found", "200 OK"]) @MainActor func failedSitemapIsReadAgain(_ status: String) async throws {
+        let hook = Hook(), isFixed = Mutex2(""), base = Mutex2("")
+        let server = try await MiniServer { r in
+            if r.path == "/s3.xml" { hook.fire() }
+            switch r.path {
+            case "/robots.txt": return .init("Sitemap: \(base.value)/sitemap.xml\n" + (isFixed.value.isEmpty ? "" : "Sitemap: \(base.value)/new.xml\n"), type: "text/plain")
+            case "/sitemap.xml": return .init(Self.index((1...4).map { "\(base.value)/s\($0).xml" }), type: "application/xml")
+            // Страница сайта вместо файла – тоже не прочитан.
+            case "/s2.xml" where isFixed.value.isEmpty: return .init("<html><body>Технические работы</body></html>", status: status)
+            case let p where p.hasSuffix(".xml"): return .init(Self.urlset([base.value + "/only" + p.dropFirst().dropLast(4)]), type: "application/xml")
+            default: return .init("<title>\(r.path)</title>")
+            }
+        }
+        base.value = String(server.url("/").dropLast())
+        let dir = Self.folder()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let session = CrawlSession(config: Self.config(server) { $0.useSitemap = true })
+        hook.set { [session] in await session.crawler?.stop() }
+        try await session.start(in: dir)
+        await session.waitUntilIdle()
+        #expect(session.state == .paused && server.paths.filter { $0.hasSuffix(".xml") } == ["/sitemap.xml", "/s1.xml", "/s2.xml", "/s3.xml"])
+        isFixed.value = "да"
+        let again = try await CrawlSession.open(try #require(session.fileURL))
+        again.resume()
+        await again.waitUntilIdle()
+        #expect(server.paths.filter { $0.hasSuffix(".xml") }.dropFirst(4).sorted() == ["/new.xml", "/s2.xml", "/s4.xml"])
+        #expect(Set(again.data.pages.map(\.url)) == Set(["/", "/onlys1", "/onlys2", "/onlys3", "/onlys4", "/onlynew"].map(server.url)))
+        #expect(again.messages.contains("sitemap: 5 URL из 6 файл(ов)"), "\(again.messages)")
     }
 
     /// Crawl-delay относится и к файлам sitemap: о нём сказано сразу, и ожидание прерывается.
@@ -507,7 +545,7 @@ final class Hook: @unchecked Sendable {
         #expect(ContinuousClock.now - begin < .seconds(60) && Self.sitemapRequests(server) == 1 && session.state == .paused && session.canResume)
     }
 
-    /// «Пауза» чтение sitemap не прерывает: его не придётся читать заново.
+    /// «Пауза» чтение sitemap не прерывает.
     @Test @MainActor func pauseLetsSitemapFinish() async throws {
         let hook = Hook(), server = try await Self.indexed(files: 6, at: "/s2.xml", hook: hook)
         let dir = Self.folder()
@@ -523,7 +561,7 @@ final class Hook: @unchecked Sendable {
         #expect(session.state == .finished && session.data.pages.count == 13 && Self.sitemapRequests(server) == 7)
     }
 
-    /// Обход удаляют, пока читается sitemap: он встаёт, не дочитывая, и больше ничего не запрашивает. Не удалился – его можно продолжить, и sitemap читается заново.
+    /// Обход удаляют, пока читается sitemap: он встаёт, не дочитывая, и больше ничего не запрашивает. Не удалился – его можно продолжить, и sitemap читается с места остановки.
     @Test @MainActor func deletionInterruptsSitemap() async throws {
         let robots = Mutex2("User-agent: *\nCrawl-delay: 5"), server = try await Self.indexed(files: 4, robots: robots)
         let dir = Self.folder()
@@ -554,6 +592,7 @@ final class Hook: @unchecked Sendable {
         await session.prepareForQuit(timeout: .seconds(50))
         #expect(session.state == .paused && Self.sitemapRequests(server) == 1)
         robots.value = ""
+        defer { #expect(Self.sitemapRequests(server) == 5) }  // индекс прочитан до выхода, остались четыре файла
         let again = try await CrawlSession.open(try #require(session.fileURL))
         #expect(again.state == .paused && again.canResume)
         again.resume()

@@ -238,7 +238,7 @@ extension CrawlConnection {
             case .inMultipleSitemaps: return try sitemapFiles(r.id).map(URLNormalizer.display).joined(separator: " | ")
             case .canonicalMultipleSame, .canonicalMultipleDifferent:
                 return try outlinks(r.id).filter { $0.kind == .canonical }.map { URLNormalizer.display(try url($0.target)) }.joined(separator: " | ")
-            case .canonicalRelative: return (try html()?.canonicals ?? []).joined(separator: " | ")
+            case .canonicalRelative: return (try html()?.canonicals ?? []).map { $0.isEmpty ? "(пустой)" : $0 }.joined(separator: " | ")
             // Правила может не быть только у обхода 0.15 и старше.
             case .blockedByRobots: return r.robotsRule.isEmpty ? r.indexability : r.robotsRule
             default: return r.canonicalState == "на другой" ? "\(r.indexability) → \(r.canonical)" : r.indexability

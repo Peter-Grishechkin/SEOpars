@@ -258,7 +258,7 @@ extension PageFacts {
         c.h2MaxLength = h.headings.lazy.filter { $0.level == 2 }.map(\.text.count).max() ?? 0
         c.headings = HeadingFaults(h.headings)
         c.hasCanonicalTag = !h.canonicals.isEmpty
-        c.canonicalRelative = h.canonicals.contains(where: CrawlAnalyzer.isRelativeURL)
+        c.canonicalRelative = h.canonicals.contains(where: CrawlAnalyzer.isIncompleteURL)
         c.hasHreflang = !h.hreflang.isEmpty
         c.hreflangInvalid = h.hreflang.contains { !CrawlAnalyzer.isValidHreflang($0.lang) }
         c.hreflangXDefault = h.hreflang.contains(where: \.isXDefault)

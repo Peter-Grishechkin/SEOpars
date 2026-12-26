@@ -195,11 +195,15 @@ extension CrawlSessionTests {
         let again = try await CrawlSession.open(cut, protocolClasses: [StubProtocol.self])
         await again.waitUntilIdle()
         #expect(again.state == .interrupted && again.canResume && again.unfinishedQueue == 0 && again.stats.crawled == 0)
+        StubProtocol.log = []
+        defer { StubProtocol.log = nil }
         again.resume()
         await again.waitUntilIdle()
         #expect(again.state == .finished && again.stats.crawled == 35 && !again.canResume && again.unfinishedQueue == nil && again.lastError == nil)
         try Self.checkMatchesFile(again)
         #expect(again.data.sitemapIds.count == 3)
+        // Второй файл в момент выхода загружался: он не прочитан, а индекс и первый – прочитаны (P-747-61).
+        #expect(StubProtocol.log?.filter { $0.hasSuffix(".xml") } == ["/s2.xml"])
     }
 
     /// Файл создан, а обход не начался. Нет значения заголовка – «Продолжить» остаётся, появилось – обход идёт.

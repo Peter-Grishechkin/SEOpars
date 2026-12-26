@@ -38,9 +38,9 @@ extension FetchResult {
 /// Отказы роботу среди ответов обхода. Только суммы: при открытии файла страницы идут в другом порядке, чем загружались,
 /// а вывод должен получиться тот же.
 struct RefusalTally: Sendable, Equatable {
-    /// 403, 429 (после всех повторов), 503 и повторная проверка cookie.
+    /// 403, 429 (после всех повторов), 503, коды от 600 и повторная проверка cookie.
     var total = 0
-    var forbidden = 0, rateLimited = 0, unavailable = 0, cookieChecks = 0
+    var forbidden = 0, rateLimited = 0, unavailable = 0, nonstandard = 0, cookieChecks = 0
     /// Первая проверка cookie у адреса: считается, только если сайт не отдал ни одной страницы.
     var firstChecks = 0
     /// Разделы первого уровня с отказами, до трёх: дальше число не важно.
@@ -68,6 +68,7 @@ struct RefusalTally: Sendable, Equatable {
         case 403: forbidden += 1
         case 429: rateLimited += 1
         case 503: unavailable += 1
+        case 600...: nonstandard += 1  // в HTTP таких нет, их отдаёт защита (P-747-58)
         case 300..<400 where p.headers["set-cookie"] != nil:
             switch p.redirectURL.flatMap({ CookieCheck.of(from: p.url, to: $0) }) {
             case .repeated: cookieChecks += 1
@@ -162,7 +163,7 @@ extension CrawlStats {
             guard r.total >= RefusalTally.minimum, r.total * 2 >= answers, r.sections.count >= 3 else { return nil }
         }
 
-        let codes = [("403", r.forbidden), ("429", r.rateLimited), ("503", r.unavailable), ("редирект на тот же адрес с cookie", r.cookieChecks + r.firstChecks)]
+        let codes = [("403", r.forbidden), ("429", r.rateLimited), ("503", r.unavailable), ("600 и выше", r.nonstandard), ("редирект на тот же адрес с cookie", r.cookieChecks + r.firstChecks)]
             .filter { $0.1 > 0 }.map { "\($0.0) – \($0.1)" }.joined(separator: ", ")
         if let bot = RefusalTally.searchBot(userAgent), r.forbidden * 2 >= r.total + r.firstChecks {
             return "Похоже, CDN\(r.cdn.map { " \($0)" } ?? " или защита сайта") проверяет робота по IP: User-Agent – \(bot), а адрес не его, и вместо страниц приходит отказ (\(codes)). "

@@ -667,10 +667,17 @@ public enum HTMLAnalyzer {
         return false
     }
 
-    /// Ошибка в CSS-селекторе правила зоны или `nil`, если селектор разбирается.
+    /// Есть ли в селекторе регулярка. Её выполняет сам SwiftSoup, без предела на перебор: `:matches((a+)+$)` повесил бы обход. Для него регулярка –
+    /// и значение в [атрибут~=…]: слово можно, выражение нет.
+    static func hasRegex(_ selector: String) -> Bool {
+        selector.lowercased().contains(":matches") || selector.range(of: #"~=\s*["']?[^\]"']*[^\]"'\p{L}\p{N}_\s-]"#, options: .regularExpression) != nil
+    }
+
+    /// Ошибка в CSS-селекторе правила зоны или своего поля; `nil` – селектор разбирается, и регулярки в нём нет.
     public static func selectorError(_ selector: String) -> String? {
         let s = selector.trimmingCharacters(in: .whitespaces)
         guard !s.isEmpty else { return "Пустой селектор" }
+        if hasRegex(s) { return "В селекторе нельзя регулярку (:matches, [атрибут~=…])" }
         do {
             _ = try SwiftSoup.parse("<p></p>").select(s)
             return nil

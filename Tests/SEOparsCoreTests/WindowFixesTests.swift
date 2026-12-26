@@ -123,7 +123,8 @@ import Testing
 
     @Test func zonePreviewShowsRulesAndHeuristic() {
         let html = "<body><nav><a href=\"/sale/\">Акции</a></nav><div class=\"promo\"><a href=\"/promo/\"></a></div></body>"
-        let rules = [ZoneRule(zone: .header, selector: "nav"), ZoneRule(zone: .aside, selector: "div::x")]
+        // Регулярка в селекторе перебирала бы варианты без предела (P-747-59): правило с ней не применяется, как и правило с ошибкой.
+        let rules = [ZoneRule(zone: .header, selector: "nav"), ZoneRule(zone: .aside, selector: "div::x"), ZoneRule(zone: .footer, selector: "div:matches(.*)")]
         #expect(ZoneRule.preview(rules, html: html) == [
             .init(link: "Акции – /sale/", zone: .header, heuristic: .nav),
             .init(link: "/promo/", zone: .other, heuristic: .other),

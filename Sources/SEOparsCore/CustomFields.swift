@@ -47,11 +47,9 @@ public struct CustomField: Codable, Sendable, Hashable, Identifiable {
         if query.isEmpty { return "Поле «\(title)»: не указано, что искать" }
         switch source {
         case .css:
-            // Регулярку внутри селектора выполняет сам SwiftSoup, без предела на перебор. Для него регулярка – и значение в [атрибут~=…]: слово можно, выражение нет.
-            if query.lowercased().contains(":matches") || query.range(of: #"~=\s*["']?[^\]"']*[^\]"'\p{L}\p{N}_\s-]"#, options: .regularExpression) != nil {
-                return "Поле «\(title)»: в селекторе нельзя регулярку (:matches, [атрибут~=…]), для неё есть поле с регулярным выражением"
+            if let error = HTMLAnalyzer.selectorError(query) {
+                return "Поле «\(title)»: \(error.prefix(1).lowercased() + error.dropFirst())" + (HTMLAnalyzer.hasRegex(query) ? ", для неё есть поле с регулярным выражением" : "")
             }
-            if let error = HTMLAnalyzer.selectorError(query) { return "Поле «\(title)»: \(error.prefix(1).lowercased() + error.dropFirst())" }
             if take == .attribute, attributeName.isEmpty || attributeName.contains(where: { $0.isWhitespace || "\"'<>/=@".contains($0) }) {
                 return "Поле «\(title)»: нужно имя HTML-атрибута, например content"
             }
@@ -246,9 +244,10 @@ extension ZoneRule {
         public var heuristic: LinkZone
     }
 
-    /// Первые 50 ссылок вставленного HTML – для проверки правил в настройках.
+    /// Первые 50 ссылок вставленного HTML – для проверки правил в настройках. Правило с ошибкой не применяется: с ним и обход не начать.
     public static func preview(_ rules: [ZoneRule], html: String) -> [Preview] {
-        zip(HTMLAnalyzer.parse(html, zoneRules: rules).links, HTMLAnalyzer.parse(html).links).prefix(50).map { r, h in
+        let rules = rules.filter { HTMLAnalyzer.selectorError($0.selector) == nil }
+        return zip(HTMLAnalyzer.parse(html, zoneRules: rules).links, HTMLAnalyzer.parse(html).links).prefix(50).map { r, h in
             Preview(link: r.anchor.isEmpty ? r.href : "\(r.anchor) – \(r.href)", zone: r.zone, heuristic: h.zone)
         }
     }

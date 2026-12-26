@@ -192,7 +192,7 @@ import Testing
         }
         #expect(Set(IssueID.allCases).subtracting(seen) == [])
         // Правила изменились, а отметка прежняя – приложение показывало бы старые результаты из файлов обхода.
-        #expect(StoreAnalyzer.rulesVersion == 3 && SchemaV2.key(answers) == 2325410176126006013,
+        #expect(StoreAnalyzer.rulesVersion == 4 && SchemaV2.key(answers) == -131469148942707789,
                 "Ответы проверок изменились: поднимите StoreAnalyzer.rulesVersion и впишите сюда \(SchemaV2.key(answers) ?? 0)")
         // Проблемы страницы хранятся в 128 битах.
         #expect(IssueID.allCases.count <= 128)
